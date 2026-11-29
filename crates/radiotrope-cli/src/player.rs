@@ -459,6 +459,11 @@ impl Player {
                 self.streams.played();
             }
             AudioEvent::CodecChanged(info) => {
+                // Measured as the station plays, when it gave none (or,
+                // for HLS, only a guess from its playlist)
+                if info.bitrate.is_some() {
+                    self.bitrate = info.bitrate;
+                }
                 if let Some(codec) = &mut self.codec {
                     codec.codec_name = info.codec_name;
                 }

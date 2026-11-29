@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use crate::config::audio::SPECTRUM_BANDS;
+use crate::stream::bitrate::HlsRates;
 use crate::stream::types::StreamType;
 use crate::stream::StreamCancel;
 
@@ -52,6 +53,9 @@ pub enum AudioCommand {
         bytes_received: Option<Arc<AtomicU64>>,
         /// Atomic counter tracking HLS segments downloaded (optional)
         segments_downloaded: Option<Arc<AtomicU64>>,
+        /// An HLS stream's segment sizes and times, for the data rate
+        /// (optional)
+        hls_rates: Option<Arc<HlsRates>>,
         /// Updated with how many bytes of `reader` the decoder has read, so
         /// song info can follow playback (optional)
         playback_position: Option<Arc<AtomicU64>>,
@@ -124,9 +128,10 @@ impl fmt::Debug for AudioCommand {
 pub enum AudioEvent {
     /// Playback started with codec info
     Playing(CodecInfo),
-    /// The playing station's codec name changed: an AAC stream moving
-    /// between AAC and AAC+, or a chained Ogg stream's next song in
-    /// another codec. The rest of the info is as `Playing` gave it.
+    /// The playing station's codec info changed. Its name: an AAC stream
+    /// moving between AAC and AAC+, or a chained Ogg stream's next song in
+    /// another codec. Or its bitrate, measured from the audio decoded for
+    /// a station that didn't give one. The rest is as `Playing` gave it.
     CodecChanged(CodecInfo),
     /// Playback stopped
     Stopped,
@@ -325,6 +330,7 @@ mod tests {
             bitrate: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             stream_type: None,
             cancel: StreamCancel::new(),
@@ -343,6 +349,7 @@ mod tests {
             bitrate: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             stream_type: None,
             cancel: StreamCancel::new(),

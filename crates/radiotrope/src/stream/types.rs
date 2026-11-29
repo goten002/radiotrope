@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crossbeam_channel::Receiver;
 
 use crate::audio::types::ReadSeek;
+use crate::stream::bitrate::HlsRates;
 use crate::stream::cancel::StreamCancel;
 use crate::stream::metadata::StreamMetadata;
 
@@ -27,6 +28,10 @@ pub struct StreamInfo {
     pub format_hint: Option<String>,
     pub content_type: Option<String>,
     pub station_name: Option<String>,
+    /// The audio's bitrate in kbps: the server's `icy-br`, or for HLS
+    /// measured from the first segment (see [`crate::stream::bitrate`]).
+    /// `None` when the station doesn't say; the engine then measures it as
+    /// the station plays (`AudioEvent::CodecChanged`).
     pub bitrate: Option<u32>,
 }
 
@@ -39,6 +44,9 @@ pub struct ResolvedStream {
     pub bytes_received: Option<Arc<AtomicU64>>,
     /// Atomic counter tracking HLS segments downloaded (None for non-HLS)
     pub segments_downloaded: Option<Arc<AtomicU64>>,
+    /// What an HLS stream's playlists and segments say about its bitrate
+    /// (None for non-HLS)
+    pub hls_rates: Option<Arc<HlsRates>>,
     /// Bytes of `reader`'s output the decoder has read. The stream's readers
     /// hold song changes until this reaches them, so pass it to the engine
     /// (`AudioEngine::play_with_stats`) for song info to follow playback.
@@ -141,6 +149,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -166,6 +175,7 @@ mod tests {
             metadata_rx: Some(rx),
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -203,6 +213,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -229,6 +240,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -257,6 +269,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -293,6 +306,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -322,6 +336,7 @@ mod tests {
             metadata_rx: None,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -351,6 +366,7 @@ mod tests {
             metadata_rx: Some(rx),
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {
@@ -392,6 +408,7 @@ mod tests {
             metadata_rx: Some(rx),
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: StreamCancel::new(),
             info: StreamInfo {

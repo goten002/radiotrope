@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Stations > Undo Favorites Import. The import dialog already shows what an import will do before it changes anything. Phones can still undo an import they sent.
 
 ### Fixed
+- HLS stations (BBC, Radio France and others) now show their bitrate: "AAC (HLS) · 320 kbps · 48 kHz · Stereo". It is measured from the stream itself, and so is the bitrate of any station whose server doesn't give one (shown after about 10 seconds of play). Phones listening and recordings set to Auto follow it.
+- Statistics: the data rate no longer jumps between 0 and several thousand kbps on HLS stations, or reads double the real rate. It is now a steady average, and the tile is named "Network Rate": what the station costs to receive, a little more than the audio's bitrate.
+- An HLS station that offers several qualities plays its best audio quality, not the first one listed (often the lowest).
+- `radiotrope-probe`: `advertised_kbps` is filled for HLS stations from the playlist, and the new `audio.bitrate_kbps` and `audio.audio_kbps` give the audio's bitrate for every station.
 - Favorite logos now update when a station changes its logo: a logo from a new address is downloaded at once, and every favorite's logo is downloaded again once a month. The old logo stays if the download fails.
 - Many streaming fixes: HLS segment timeouts, plain M3U versus HLS, SHOUTcast redirects, stale HLS playlists, and reconnects after network drops.
 - Logos landing on the wrong station, logo cache wipes after the id change, and caps on logo downloads.

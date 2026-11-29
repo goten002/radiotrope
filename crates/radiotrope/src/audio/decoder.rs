@@ -431,8 +431,9 @@ impl SymphoniaSource {
                             }
                             self.decoder_stats.record_frame();
                             self.demux_errors = 0;
+                            let micros = decoded.frames() as u64 * 1_000_000 / rate as u64;
+                            self.decoder_stats.record_audio(packet.data.len(), micros);
                             if let Some(time) = &self.decoded_time {
-                                let micros = decoded.frames() as u64 * 1_000_000 / rate as u64;
                                 time.fetch_add(micros, Ordering::Relaxed);
                             }
 

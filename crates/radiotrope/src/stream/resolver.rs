@@ -12,7 +12,7 @@ use crossbeam_channel::Receiver;
 use crate::config::network::{CONNECT_RETRY_MS, MAX_PLAYLIST_DEPTH};
 use crate::error::{RadioError, Result};
 use crate::stream::cancel::StreamCancel;
-use crate::stream::hls::{resolve_hls, HlsFound, HlsReader, HlsSegmentFormat};
+use crate::stream::hls::{resolve_hls, HlsFound, HlsReader, HlsSegmentFormat, MediaFound};
 use crate::stream::icy::{IcyReader, Opened};
 use crate::stream::metadata::StreamMetadata;
 use crate::stream::playlist::{first_that_works, read_playlist, PlaylistCheck, Step};
@@ -98,9 +98,7 @@ impl StreamResolver {
                 first_that_works(&entries, deadline, |entry| next(entry, None))
             }
             Step::Hls => match resolve_hls(address, cancel, deadline)? {
-                HlsFound::Media(media_url) => {
-                    Self::open_hls(url, address, &media_url, cancel, deadline)
-                }
+                HlsFound::Media(media) => Self::open_hls(url, address, &media, cancel, deadline),
                 // A plain list named like HLS (`.m3u8`)
                 HlsFound::Playlist(kind) => next(address, Some(kind)),
             },
@@ -157,6 +155,7 @@ impl StreamResolver {
             },
             bytes_received: Some(bytes_received),
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: Some(playback_position),
             cancel: cancel.clone(),
         }
@@ -167,7 +166,7 @@ impl StreamResolver {
     fn open_hls(
         url: &str,
         playlist_url: &str,
-        media_url: &str,
+        media: &MediaFound,
         cancel: &StreamCancel,
         deadline: Deadline,
     ) -> Result<ResolvedStream> {
@@ -176,7 +175,7 @@ impl StreamResolver {
         }
         let playback_position = Arc::new(AtomicU64::new(0));
         let (hls_reader, metadata_rx) = HlsReader::open_resolved(
-            media_url,
+            media,
             playlist_url,
             url,
             Some(playback_position.clone()),
@@ -191,21 +190,24 @@ impl StreamResolver {
 
         let bytes_received = hls_reader.bytes_received.clone();
         let segments_downloaded = hls_reader.segments_downloaded.clone();
+        // The first segment is in: its size over its time is the bitrate
+        let rates = hls_reader.rates.clone();
 
         Ok(ResolvedStream {
             reader: Box::new(hls_reader),
             metadata_rx: Some(metadata_rx),
             info: StreamInfo {
                 original_url: url.to_string(),
-                resolved_url: media_url.to_string(),
+                resolved_url: media.url.clone(),
                 stream_type: StreamType::Hls,
                 format_hint,
                 content_type: None,
                 station_name: None,
-                bitrate: None,
+                bitrate: rates.bitrate_kbps(),
             },
             bytes_received: Some(bytes_received),
             segments_downloaded: Some(segments_downloaded),
+            hls_rates: Some(rates),
             playback_position: Some(playback_position),
             cancel: cancel.clone(),
         })

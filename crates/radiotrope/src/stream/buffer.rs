@@ -32,6 +32,7 @@ use crate::config::buffer::{
     MIN_THROUGHPUT_INTERVAL_MS, PRODUCER_CHUNK_SIZE, RATE_SKIP_SECS, RATE_SPAN_SECS,
     REFILL_BUFFER_SECS, REFILL_STEP_SECS, START_BUFFER_SECS, START_MAX_WAIT_SECS,
 };
+use crate::stream::bitrate::AudioClockRate;
 use crate::stream::cancel::StreamCancel;
 
 /// Network throughput and jitter metrics (EMA-smoothed)
@@ -112,6 +113,10 @@ pub struct BufferStatus {
     pub throughput_kbps: f64,
     pub underrun_count: u32,
     pub effective_watermark: usize,
+    /// The stream's bytes per second of audio in kbps, as the decoder
+    /// reads and decodes them, over the last 30 s of audio. Steady however
+    /// the bytes arrive. `None` for the first seconds.
+    pub stream_kbps: Option<f64>,
 }
 
 impl Default for BufferStatus {
@@ -123,6 +128,7 @@ impl Default for BufferStatus {
             throughput_kbps: 0.0,
             underrun_count: 0,
             effective_watermark: (START_BUFFER_SECS * DEFAULT_BYTE_RATE) as usize,
+            stream_kbps: None,
         }
     }
 }
@@ -304,6 +310,7 @@ impl StreamBuffer {
             escalation_decay_secs: ESCALATION_DECAY_SECS,
             start_max_wait: Duration::from_secs_f64(START_MAX_WAIT_SECS),
             rate: ByteRate::new(),
+            stream_rate: AudioClockRate::default(),
         };
 
         (consumer, handle)
@@ -425,6 +432,9 @@ pub struct StreamBufferReader {
     /// Longest wait to start. Default: START_MAX_WAIT_SECS.
     start_max_wait: Duration,
     rate: ByteRate,
+    /// The stream's bytes per second of audio as a moving average, for
+    /// the Statistics
+    stream_rate: AudioClockRate,
 }
 
 impl StreamBufferReader {
@@ -519,6 +529,7 @@ impl StreamBufferReader {
             s.underrun_count = inner.metrics.underrun_count;
             s.is_buffering = self.buffering_active;
             s.effective_watermark = self.effective_watermark();
+            s.stream_kbps = self.stream_rate.kbps();
         }
     }
 }
@@ -526,6 +537,11 @@ impl StreamBufferReader {
 impl Read for StreamBufferReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let timeout = Duration::from_millis(CONSUMER_WAIT_TIMEOUT_MS);
+
+        // The decoder asks for more when it has used up what it read, so
+        // here its bytes and the audio decoded from them match
+        self.stream_rate
+            .record(self.rate.decoded.load(Ordering::Relaxed), self.read_pos);
 
         // A handle of its own, so `self` stays free to update while locked
         let state = self.state.clone();
@@ -842,6 +858,7 @@ mod tests {
             throughput_kbps: 128.0,
             underrun_count: 3,
             effective_watermark: start_watermark(),
+            stream_kbps: Some(128.0),
         };
         let c = s.clone();
         assert_eq!(c.level_bytes, 1024);
@@ -2501,6 +2518,34 @@ mod tests {
         assert_eq!(reader.effective_watermark(), 18_000, "3 s at 48 kbps");
 
         stop.cancel();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn the_stream_rate_is_steady_when_the_station_comes_in_a_burst() {
+        // A minute of a 128 kbps stream (16 000 bytes a second), all of it
+        // there at once: counted against the clock it would be megabits
+        let (mut reader, handle, _stop, status) = buffer_with_status(vec![0x55; 960_000]);
+        let decoded = reader.decoded_time();
+        assert_eq!(status.lock().unwrap().stream_kbps, None);
+
+        // The decoder reads 32 KiB when it has decoded what it read before
+        let mut block = vec![0u8; 32 * 1024];
+        let (mut read, mut seen) = (0u64, Vec::new());
+        loop {
+            decoded.store(read * 1_000_000 / 16_000, Ordering::Relaxed);
+            let n = reader.read(&mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            read += n as u64;
+            seen.extend(status.lock().unwrap().stream_kbps);
+        }
+        assert_eq!(read, 960_000);
+        assert!(seen.len() > 20, "{}", seen.len());
+        for kbps in seen {
+            assert!((kbps - 128.0).abs() < 0.01, "{kbps}");
+        }
         handle.join().unwrap();
     }
 

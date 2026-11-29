@@ -22,12 +22,15 @@ pub struct Stats {
     pub codec: Option<String>,
     /// "HLS" or "ICY"
     pub stream_type: Option<&'static str>,
+    /// The audio's bitrate: the station's own, or measured from the stream
     pub bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub received_bytes: Option<u64>,
     /// HLS segments downloaded; `None` for other streams
     pub segments: Option<u64>,
+    /// The network data rate, container and song info included, as a
+    /// steady average; `None` for the first seconds
     pub throughput_kbps: Option<u32>,
     pub buffer_bytes: Option<u64>,
     pub buffer_capacity_bytes: Option<u64>,
@@ -86,7 +89,8 @@ impl Stats {
             channels: codec.map(|c| c.channels).filter(|&c| c > 0),
             received_bytes: Some(s.bytes_received),
             segments: Some(s.segments_downloaded).filter(|&n| n > 0),
-            throughput_kbps: Some(s.throughput_kbps.round() as u32),
+            // 0 until the first seconds are averaged
+            throughput_kbps: Some(s.throughput_kbps.round() as u32).filter(|&kbps| kbps > 0),
             buffer_bytes: Some(s.buffer_level_bytes as u64),
             buffer_capacity_bytes: Some(s.buffer_capacity_bytes as u64),
             frames: Some(s.frames_played),

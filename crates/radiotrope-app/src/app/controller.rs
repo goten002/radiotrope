@@ -1073,6 +1073,11 @@ impl AppController {
             // AAC and AAC+, or a chained Ogg stream's next codec
             AudioEvent::CodecChanged(codec_info) => {
                 state.codec_name = codec_info.codec_name;
+                // Measured as the station plays, when it gave none (or,
+                // for HLS, only a guess from its playlist)
+                if codec_info.bitrate.is_some() {
+                    state.bitrate = codec_info.bitrate;
+                }
             }
             AudioEvent::Stopped => {
                 state.playback = PlaybackState::Stopped;
@@ -2038,6 +2043,31 @@ mod tests {
         assert_eq!(state.codec_name, "AAC+");
         assert_eq!(state.playback, PlaybackState::Playing);
         assert_eq!(state.status_text, "Playing");
+    }
+
+    #[test]
+    fn the_bitrate_measured_while_playing_is_shown() {
+        let (mut controller, state) = controller_playing();
+        state.lock().unwrap().bitrate = None;
+        let info = |kbps| radiotrope::audio::CodecInfo {
+            codec_name: "MP3".into(),
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: None,
+            bitrate: Some(kbps),
+        };
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(info(96))));
+        assert_eq!(state.lock().unwrap().bitrate, Some(96));
+
+        // A codec change that carries no bitrate keeps it
+        let mut renamed = info(0);
+        renamed.bitrate = None;
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(renamed)));
+        assert_eq!(state.lock().unwrap().bitrate, Some(96));
+
+        // An HLS playlist's guess is replaced by the measurement
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(info(32))));
+        assert_eq!(state.lock().unwrap().bitrate, Some(32));
     }
 
     #[test]
