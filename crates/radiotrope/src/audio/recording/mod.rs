@@ -40,8 +40,8 @@ mod part;
 mod wav;
 
 pub use listen::{
-    listen_opus_kbps, Listen, ListenError, ListenStream, LISTEN_CHANNELS, LISTEN_OPUS_FRAME,
-    LISTEN_OPUS_RATE, MAX_LISTENERS,
+    listen_opus_kbps, Listen, ListenError, ListenStream, LISTEN_CHANNELS, LISTEN_HIGH_KBPS,
+    LISTEN_ONE_COPY_FROM_KBPS, LISTEN_OPUS_FRAME, LISTEN_OPUS_RATE, MAX_LISTENERS,
 };
 #[cfg(test)]
 pub(crate) use opus::encode_ogg_opus;

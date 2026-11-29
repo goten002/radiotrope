@@ -143,6 +143,35 @@ impl OpusPackets {
         }
     }
 
+    /// Make every packet the same size (constant bitrate), or let the size
+    /// follow the sound around the bitrate (libopus's default, constrained
+    /// VBR). From the next packet on; the receiver needs no notice.
+    pub(super) fn set_constant(&mut self, constant: bool) {
+        // SAFETY: a live encoder; this request takes one opus_int32.
+        unsafe {
+            ffi::opus_encoder_ctl(
+                self.encoder.0,
+                ffi::OPUS_SET_VBR_REQUEST,
+                c_int::from(!constant),
+            );
+        }
+    }
+
+    /// Whether the packets are all the same size now
+    #[cfg(test)]
+    pub(super) fn constant(&self) -> bool {
+        let mut vbr: i32 = 1;
+        // SAFETY: a live encoder; this request takes an opus_int32 pointer.
+        unsafe {
+            ffi::opus_encoder_ctl(
+                self.encoder.0,
+                ffi::OPUS_GET_VBR_REQUEST,
+                &mut vbr as *mut i32,
+            );
+        }
+        vbr == 0
+    }
+
     /// Samples per channel in each packet
     pub(super) const FRAME: usize = FRAME;
 
@@ -661,6 +690,49 @@ mod tests {
         // The frames the last granule counts: all three seconds
         let frames = encoder.state.as_ref().map(|s| s.frames);
         assert_eq!(frames, Some(3 * 48_000));
+    }
+
+    /// Packet sizes of `seconds` of white noise then a quiet tone, which
+    /// make a variable bitrate swing the most
+    fn packet_sizes(encoder: &mut OpusPackets, seconds: usize) -> Vec<usize> {
+        let mut seed = 7u32;
+        let mut sizes = Vec::new();
+        for second in 0..seconds {
+            let pcm: Vec<f32> = (0..OPUS_RATE as usize)
+                .flat_map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let noise = (seed as f32 / u32::MAX as f32 - 0.5) * 0.8;
+                    let tone = (i as f32 * 0.05).sin() * 0.05;
+                    let v = if second % 2 == 0 { noise } else { tone };
+                    [v, -v]
+                })
+                .collect();
+            encoder
+                .encode(OPUS_RATE, 2, &pcm, |packet| sizes.push(packet.len()))
+                .unwrap();
+        }
+        sizes
+    }
+
+    #[test]
+    fn a_constant_bitrate_makes_every_packet_the_same_size() {
+        let mut encoder = OpusPackets::new(2, 256).unwrap();
+        assert!(!encoder.constant(), "libopus starts variable");
+        let variable = packet_sizes(&mut encoder, 4);
+        assert!(variable.iter().any(|&n| n != variable[0]));
+        encoder.set_constant(true);
+        assert!(encoder.constant());
+        // 256 kbps in 20 ms packets: 256000 / 8 / 50 = 640 bytes
+        let constant = packet_sizes(&mut encoder, 4);
+        assert_eq!(constant.len(), 200);
+        assert!(constant.iter().all(|&n| n == 640), "{constant:?}");
+        // And back
+        encoder.set_constant(false);
+        assert!(!encoder.constant());
+        let variable = packet_sizes(&mut encoder, 4);
+        assert!(variable.iter().any(|&n| n != 640));
     }
 
     #[test]
