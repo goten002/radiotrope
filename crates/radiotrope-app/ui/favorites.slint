@@ -799,6 +799,10 @@ export component Favorites inherits Rectangle {
     // up for each removal, which restarts the time the offer stays)
     in-out property <int> undo-offer;
     out property <bool> can-undo: root.undo-offer != 0;
+    // The offer's height, and the room it takes at the bottom of the pane
+    // (its gap to the controls bar, and the same again above it)
+    property <length> undo-height: Theme.control-button + 2 * Theme.space-4;
+    property <length> undo-room: root.undo-height + Theme.space-12;
     property <duration> undo-time: 6s;
     callback undo-requested();
     changed undo-offer => {
@@ -1028,8 +1032,12 @@ export component Favorites inherits Rectangle {
     // Empty state: what to do first, with the two ways to fill the list.
     // Centred in the pane. Where the pane is short (the smallest window)
     // the star gives up its room first; if even that is not enough, the
-    // block scrolls instead of spilling under the header.
+    // block scrolls instead of spilling under the header. While the Undo
+    // offer is up (the last favorite was just removed) the block keeps to
+    // the room above it, so the offer never covers Import Favorites.
     if favorites.length == 0: empty-scroll := Flickable {
+        y: 0;
+        height: root.height - (root.can-undo ? root.undo-room : 0px);
         viewport-width: self.width;
         viewport-height: max(self.height, empty-state.min-height);
         interactive: self.viewport-height > self.height;
@@ -1422,7 +1430,7 @@ export component Favorites inherits Rectangle {
         x: (root.width - self.width) / 2;
         y: root.height - self.height - Theme.space-12;
         width: min(undo-row.preferred-width, root.width - 2 * Theme.space-12);
-        height: Theme.control-button + 2 * Theme.space-4;
+        height: root.undo-height;
         accessible-role: none;
 
         undo-row := HorizontalLayout {

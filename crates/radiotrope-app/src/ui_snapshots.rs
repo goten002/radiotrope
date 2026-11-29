@@ -214,6 +214,18 @@ const SHOTS: &[Shot] = &[
         "No favorites, in the smallest window: the empty state still fits whole.",
     ),
     Shot::new(
+        "main-empty-schedule",
+        "main",
+        "empty-schedule",
+        "Nothing chosen yet, with a Scheduler entry coming up: its chip, and no status chip.",
+    ),
+    Shot::new(
+        "main-empty-undo-min",
+        "main",
+        "empty-undo",
+        "The last favorite was removed while it plays, in the smallest window: the offer to put it back, clear of the empty state.",
+    ),
+    Shot::new(
         "main-few-tall",
         "main",
         "few",
@@ -1787,7 +1799,7 @@ fn configure(ui: &App, shot: &Shot) {
     match shot.screen {
         "main" => match shot.state {
             "stopped" | "loading" | "reconnecting" | "waiting" | "error" | "error-long"
-            | "empty" => {
+            | "empty" | "empty-schedule" => {
                 ui.set_is_playing(false);
                 let viz = ui.global::<VizData>();
                 viz.set_active(false);
@@ -1819,7 +1831,7 @@ fn configure(ui: &App, shot: &Shot) {
                             "Can't connect to stream.harbour-jazz-radio.example".into(),
                         );
                     }
-                    "empty" => {
+                    "empty" | "empty-schedule" => {
                         ui.set_station_url("".into());
                         ui.set_station_name(crate::UNNAMED_STATION.into());
                         ui.set_status_text(status::READY.into());
@@ -1831,6 +1843,16 @@ fn configure(ui: &App, shot: &Shot) {
                     }
                     _ => {}
                 }
+                if shot.state == "empty-schedule" {
+                    configure_countdown(ui);
+                }
+            }
+            // The station plays on; the list is empty and the offer is up
+            "empty-undo" => {
+                ui.set_is_station_favorited(false);
+                ui.set_favorites_list(ModelRc::default());
+                ui.set_favorite_logos(ModelRc::default());
+                ui.set_favorite_undo(1);
             }
             // The first three favorites only, the first one playing
             "few" => {
