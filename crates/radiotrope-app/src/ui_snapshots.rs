@@ -201,7 +201,24 @@ const SHOTS: &[Shot] = &[
         "schedule",
         "Upcoming scheduled recording in the playback panel.",
     ),
-    Shot::new("main-empty", "main", "empty", "Empty favorites list."),
+    Shot::new(
+        "main-empty",
+        "main",
+        "empty",
+        "No favorites and nothing chosen yet: the idle header and the empty state.",
+    ),
+    Shot::new(
+        "main-empty-min",
+        "main",
+        "empty",
+        "No favorites, in the smallest window: the empty state still fits whole.",
+    ),
+    Shot::new(
+        "main-few-tall",
+        "main",
+        "few",
+        "Three favorites in a tall window: the controls stay at the bottom edge.",
+    ),
     Shot::new(
         "main-find",
         "main",
@@ -1272,7 +1289,14 @@ fn stage<W: Canvas>(
     ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: options.scale.unwrap_or(1.0),
     });
-    window.resize(match options.size {
+    // Some shots are about the window's size: they have their own, unless
+    // a size is asked for
+    let size = match options.size {
+        Size::Default if shot.name.ends_with("-min") => Size::Min,
+        Size::Default if shot.name.ends_with("-tall") => Size::Exact(800.0, 900.0),
+        size => size,
+    };
+    window.resize(match size {
         Size::Default => {
             LogicalSize::new(defaults.get_window_width(), defaults.get_window_height())
         }
@@ -1288,8 +1312,7 @@ fn stage<W: Canvas>(
     crate::window_settings::setup_hex_color(&ui);
     seed(&ui);
     configure(&ui, shot);
-    let needs_layout =
-        matches!(shot.screen, "menu" | "view-group" | "tools-group") || shot.name == "main-empty";
+    let needs_layout = matches!(shot.screen, "menu" | "view-group" | "tools-group");
     if !needs_layout {
         open_screen(&ui, shot);
     }
@@ -1808,6 +1831,11 @@ fn configure(ui: &App, shot: &Shot) {
                     }
                     _ => {}
                 }
+            }
+            // The first three favorites only, the first one playing
+            "few" => {
+                let favorites = ui.get_favorites_list();
+                ui.set_favorites_list(model(favorites.iter().take(3)));
             }
             "sleep" => {
                 configure_sleep(ui);

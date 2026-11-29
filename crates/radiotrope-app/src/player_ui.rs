@@ -862,18 +862,21 @@ pub(crate) const UNNAMED_STATION: &str = "Radiotrope";
 /// The status of a station that is starting (as the controller sets it)
 const STARTING_STATUS: &str = status::CONNECTING;
 
-/// The codec line of a station not playing yet
+/// The codec line of a station chosen and connecting, not playing yet
 const AWAITING_STREAM: &str = "Waiting for stream";
 
 /// The technical line under the station: what plays, and which of the
 /// station's streams when it isn't its default (the default didn't
-/// connect, so a backup took over)
+/// connect, so a backup took over). Empty when nothing is on its way
+/// (nothing chosen yet, stopped, failed): the header shows the station's
+/// country there, or what to do first.
 fn format_codec_line(s: &AppSnapshot) -> String {
     let backup = text::backup_stream(s.stream_index, s.stream_count);
     if s.codec_name.is_empty() {
         return match backup {
             Some(backup) => format!("Trying backup {backup}"),
-            None => AWAITING_STREAM.to_string(),
+            None if s.phase().is_active() => AWAITING_STREAM.to_string(),
+            None => String::new(),
         };
     }
     let mut parts = Vec::new();
@@ -909,6 +912,9 @@ mod tests {
     #[test]
     fn codec_line_joins_with_middle_dots() {
         let mut s = AppSnapshot::default();
+        // Nothing chosen or on its way: nothing to wait for
+        assert_eq!(format_codec_line(&s), "");
+        s.is_resolving = true;
         assert_eq!(format_codec_line(&s), "Waiting for stream");
         s.codec_name = "MP3".into();
         s.bitrate = Some(128);
@@ -944,7 +950,8 @@ mod tests {
         let view = PlayerView::of(&s);
         assert_eq!(view.station_name, UNNAMED_STATION);
         assert_eq!(view.station_url, None);
-        assert_eq!(view.codec_info, AWAITING_STREAM);
+        // Nothing chosen: no "Waiting for stream"
+        assert_eq!(view.codec_info, "");
         assert_eq!(view.now_playing, "");
         assert!(!view.is_playing && !view.is_loading);
 

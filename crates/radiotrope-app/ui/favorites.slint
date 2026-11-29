@@ -746,13 +746,11 @@ component FavoriteRow inherits Rectangle {
 }
 
 export component Favorites inherits Rectangle {
-    // The empty list's intrinsic size otherwise collapses the headless layout.
-    in-out property <length> snapshot-empty-height;
-    min-height: root.snapshot-empty-height;
-    // As tall as the whole list at most, also while Find shows fewer rows
-    max-height: max(2 * RowMetrics.list-padding + max(0px, root.favorites.length * RowMetrics.row-stride
-            - RowMetrics.row-spacing) + find-bar.height,
-        root.snapshot-empty-height);
+    // No max-height: the pane fills the window between the header and the
+    // controls bar, whatever the number of favorites, so the bar stays at
+    // the bottom edge. (Capped at the list's height, a short list pulled
+    // the bar up under its last row, and with no favorites at all the
+    // empty state spilled out of a thin strip under the header.)
 
     in-out property <[FavoriteStation]> favorites;
     in-out property <[image]> favorite-logos;
@@ -1027,66 +1025,84 @@ export component Favorites inherits Rectangle {
     property <length> drag-grab-y;
     background: Theme.surface;
 
-    // Empty state: what to do first, with the two ways to fill the list
-    if favorites.length == 0: VerticalLayout {
-        padding: Theme.space-16;
-        spacing: Theme.space-8;
-        alignment: center;
+    // Empty state: what to do first, with the two ways to fill the list.
+    // Centred in the pane. Where the pane is short (the smallest window)
+    // the star gives up its room first; if even that is not enough, the
+    // block scrolls instead of spilling under the header.
+    if favorites.length == 0: empty-scroll := Flickable {
+        viewport-width: self.width;
+        viewport-height: max(self.height, empty-state.min-height);
+        interactive: self.viewport-height > self.height;
 
-        HorizontalLayout {
+        empty-state := VerticalLayout {
+            width: empty-scroll.viewport-width;
+            height: empty-scroll.viewport-height;
+            padding: Theme.space-16;
+            spacing: Theme.space-8;
             alignment: center;
 
-            Icon {
-                width: 32px;
-                height: 32px;
-                source: @image-url("icons/star-regular.svg");
-                colorize: Theme.accent-graphic;
+            // The star's room: shrinks to nothing, and the star shows only
+            // when it fits whole
+            Rectangle {
+                min-height: 0px;
+                preferred-height: 32px;
+                max-height: 32px;
+
+                Icon {
+                    visible: parent.height >= self.height;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height;
+                    width: 32px;
+                    height: 32px;
+                    source: @image-url("icons/star-regular.svg");
+                    colorize: Theme.accent-graphic;
+                }
             }
-        }
 
-        Text {
-            text: "No favorites yet";
-            color: Theme.text-primary;
-            font-size: Theme.font-lg;
-            font-weight: Theme.weight-semibold;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-
-        Text {
-            text: "Search the directory, or open a stream address from Open > Network Stream.";
-            color: Theme.text-secondary;
-            font-size: Theme.font-base;
-            horizontal-alignment: center;
-            wrap: word-wrap;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            padding-top: Theme.space-8;
-
-            AccentButton {
-                label: "Search Stations";
-                icon: @image-url("icons/magnifying-glass.svg");
-                clicked => { root.search-requested(); }
+            Text {
+                text: "No favorites yet";
+                color: Theme.text-primary;
+                font-size: Theme.font-lg;
+                font-weight: Theme.weight-semibold;
+                horizontal-alignment: center;
+                wrap: word-wrap;
             }
-        }
 
-        if DesktopShortcuts.enabled: Text {
-            text: "or press \{DesktopShortcuts.label(ShortcutAction.search)}";
-            color: Theme.text-secondary;
-            font-size: Theme.font-sm;
-            horizontal-alignment: center;
-        }
+            Text {
+                text: "Search the directory, or open a stream address from Open > Network Stream.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-base;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
 
-        // Needs a file dialog, which the kiosk build lacks
-        if Platform.has-file-manager: HorizontalLayout {
-            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                padding-top: Theme.space-8;
 
-            TextButton {
-                label: "Import Favorites";
-                focusable: root.enabled;
-                clicked => { root.import-requested(); }
+                AccentButton {
+                    label: "Search Stations";
+                    icon: @image-url("icons/magnifying-glass.svg");
+                    clicked => { root.search-requested(); }
+                }
+            }
+
+            if DesktopShortcuts.enabled: Text {
+                text: "or press \{DesktopShortcuts.label(ShortcutAction.search)}";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                horizontal-alignment: center;
+            }
+
+            // Needs a file dialog, which the kiosk build lacks
+            if Platform.has-file-manager: HorizontalLayout {
+                alignment: center;
+
+                TextButton {
+                    label: "Import Favorites";
+                    focusable: root.enabled;
+                    clicked => { root.import-requested(); }
+                }
             }
         }
     }
