@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::config::timeouts::{MAX_BACKOFF_SECS, RESOLVE_TIMEOUT_SECS, RETRY_BASE_DELAY_SECS};
 use crate::error::{RadioError, Result};
 
+pub mod bitrate;
 pub mod buffer;
 pub mod cancel;
 pub mod hls;
@@ -27,6 +28,7 @@ pub mod types;
 #[cfg(test)]
 mod untrusted_input_tests;
 
+pub use bitrate::HlsRates;
 pub use buffer::{BufferStatus, SharedBufferStatus, StreamBuffer, StreamBufferReader};
 pub use cancel::StreamCancel;
 pub use metadata::{MetadataSink, MetadataSource, StreamMetadata};

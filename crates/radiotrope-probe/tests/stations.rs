@@ -69,6 +69,10 @@ fn a_live_mp3_station_is_up_with_its_details() {
     assert_eq!(audio.silent_s, 0.0);
     let kbps = audio.measured_kbps.unwrap();
     assert!(kbps > 100.0, "{audio:?}");
+    // The station's own bitrate is the one shown; the audio's is measured
+    assert_eq!(audio.bitrate_kbps, Some(128));
+    let audio_kbps = audio.audio_kbps.unwrap();
+    assert!((120.0..136.0).contains(&audio_kbps), "{audio:?}");
 
     let song = report.metadata.as_ref().expect("song info");
     assert_eq!(song.artist.as_deref(), Some("Daft Punk"));

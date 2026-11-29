@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use crate::audio::health::HealthState;
 use crate::audio::types::CodecInfo;
+use crate::stream::bitrate::{nominal_kbps, HlsRates};
 use crate::stream::types::StreamType;
 
 /// Snapshot of all stream statistics, updated by the engine on its 500ms tick.
@@ -29,6 +30,9 @@ pub struct StreamStats {
     pub buffer_level_bytes: usize,
     pub buffer_capacity_bytes: usize,
     pub is_buffering: bool,
+    /// What the station costs to receive, container included, per second
+    /// of audio as a steady average (see [`data_rate_kbps`]); 0 until it
+    /// is known
     pub throughput_kbps: f64,
     pub underrun_count: u32,
     pub effective_watermark: usize,
@@ -70,10 +74,42 @@ pub fn new_shared_stats() -> SharedStats {
     Arc::new(Mutex::new(StreamStats::default()))
 }
 
+/// The network data rate of the playing station in kbps, for the
+/// Statistics: what it costs to receive, container included, per second
+/// of audio.
+///
+/// The bytes received in a second of the clock say little: an HLS station
+/// downloads a whole segment of 6 or 10 s at once and then nothing, and
+/// every station sends a burst when it connects. So the rate is counted
+/// against the audio instead, as a moving average:
+///
+/// * HLS: the last segments' bytes over the seconds of audio in them
+///   ([`HlsRates::network_kbps`]).
+/// * Otherwise `stream_kbps`: the bytes the decoder reads over the audio
+///   it decodes from them (`BufferStatus::stream_kbps`). For an HLS
+///   station whose segments give no durations, with the segments'
+///   container added.
+pub fn data_rate_kbps(hls: Option<&HlsRates>, stream_kbps: Option<f64>) -> Option<f64> {
+    match hls {
+        Some(hls) => hls
+            .network_kbps()
+            .or_else(|| hls.network_kbps_for(stream_kbps?)),
+        None => stream_kbps,
+    }
+}
+
+/// Audio a bitrate measurement spans before it is used, in microseconds:
+/// long enough for an encoder's ups and downs to even out
+const BITRATE_MEASURED_MICROS: u64 = 10_000_000;
+
 /// Atomic counters for the hot decode path (lock-free)
 pub struct DecoderStats {
     pub frames_played: AtomicU64,
     pub decode_errors: AtomicU64,
+    /// Bytes of the packets decoded (the audio alone, without its container)
+    pub audio_bytes: AtomicU64,
+    /// Microseconds of audio decoded from them
+    pub audio_micros: AtomicU64,
 }
 
 impl Default for DecoderStats {
@@ -88,7 +124,29 @@ impl DecoderStats {
         Self {
             frames_played: AtomicU64::new(0),
             decode_errors: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            audio_micros: AtomicU64::new(0),
         }
+    }
+
+    /// A packet of `bytes` decoded to `micros` of audio
+    pub fn record_audio(&self, bytes: usize, micros: u64) {
+        self.audio_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.audio_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    /// The audio's bitrate in kbps as decoded so far: the packets' bytes
+    /// over the time they play for. `None` until enough is decoded.
+    pub fn measured_kbps(&self) -> Option<f64> {
+        let micros = self.audio_micros.load(Ordering::Relaxed);
+        let bytes = self.audio_bytes.load(Ordering::Relaxed);
+        (micros >= BITRATE_MEASURED_MICROS).then(|| bytes as f64 * 8000.0 / micros as f64)
+    }
+
+    /// The bitrate to show for a station that doesn't give one: the
+    /// standard bitrate the measured one stands for (see [`nominal_kbps`])
+    pub fn bitrate_kbps(&self) -> Option<u32> {
+        self.measured_kbps().and_then(nominal_kbps)
     }
 
     /// Increment the frames-played counter (called from decode loop)
@@ -170,7 +228,63 @@ mod tests {
         assert_eq!(stats.frames_played, 100);
     }
 
+    // --- the data rate ---
+
+    #[test]
+    fn an_hls_stations_data_rate_is_steady_from_its_first_segment() {
+        // BBC Radio 1: 6.4 s MPEG-TS segments of 268 276 bytes, three at
+        // once when it starts and then one every 6.4 s. Counted against
+        // the clock a second at a time, that read 0, or 2 100 kbps and more.
+        let hls = HlsRates::default();
+        let mut downloaded = 0u64;
+        let mut seen = Vec::new();
+        for tick in 0..240u64 {
+            let t = tick as f64 * 0.5;
+            let due = if t < 1.0 { 3 } else { 3 + (t / 6.4) as u64 };
+            while downloaded < due {
+                downloaded += 1;
+                hls.record_segment(6.4, 268_276, 258_080);
+            }
+            // The decoder's own rate isn't known for the first seconds
+            let stream_kbps = (t > 5.0).then_some(322.6);
+            seen.push(data_rate_kbps(Some(&hls), stream_kbps).unwrap());
+        }
+        for kbps in seen {
+            assert!((kbps - 335.3).abs() < 0.1, "{kbps}");
+        }
+    }
+
+    #[test]
+    fn hls_without_segment_times_adds_the_container_to_the_decoders_rate() {
+        let hls = HlsRates::default();
+        hls.record_segment(0.0, 188_000, 184_000);
+        assert_eq!(data_rate_kbps(Some(&hls), None), None);
+        let kbps = data_rate_kbps(Some(&hls), Some(128.0)).unwrap();
+        assert!((kbps - 130.78).abs() < 0.01, "{kbps}");
+    }
+
+    #[test]
+    fn other_stations_data_rate_is_the_decoders() {
+        assert_eq!(data_rate_kbps(None, None), None);
+        assert_eq!(data_rate_kbps(None, Some(128.4)), Some(128.4));
+    }
+
     // --- DecoderStats ---
+
+    #[test]
+    fn the_bitrate_is_measured_from_the_packets_decoded() {
+        let stats = DecoderStats::new();
+        assert_eq!(stats.bitrate_kbps(), None);
+        // 128 kbps MP3 at 44.1 kHz: 417 or 418 bytes every 26.122 ms
+        for i in 0..382 {
+            stats.record_audio(if i % 25 < 24 { 418 } else { 417 }, 26_122);
+        }
+        assert_eq!(stats.bitrate_kbps(), None, "under 10 s");
+        stats.record_audio(418, 26_122);
+        let measured = stats.measured_kbps().unwrap();
+        assert!((measured - 128.0).abs() < 0.1, "{measured}");
+        assert_eq!(stats.bitrate_kbps(), Some(128));
+    }
 
     #[test]
     fn decoder_stats_new() {

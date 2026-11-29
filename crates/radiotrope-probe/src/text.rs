@@ -1,6 +1,8 @@
 //! The output for people: a few labelled lines per station, or one
 
-use crate::report::{channels, format_description, khz, ErrorCode, Report, Status};
+use crate::report::{
+    channels, format_description, khz, shown_kbps, Audio, ErrorCode, Report, Status,
+};
 
 /// Colours for the status word on a terminal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub fn full(report: &Report, style: Style) -> String {
     }
     if let Some(audio) = &report.audio {
         let mut text = format_description(report, audio);
-        if let Some(kbps) = measured_worth_showing(report, audio.measured_kbps) {
+        if let Some(kbps) = measured_worth_showing(report, audio) {
             text.push_str(&format!(" (measured {kbps:.0} kbps)"));
         }
         line("Format", text);
@@ -92,11 +94,11 @@ const SAME_TIME_MS: u64 = 50;
 /// it is worth a word
 const KBPS_TOLERANCE: f64 = 0.15;
 
-/// The measured bitrate, when the text should show it: when the server
-/// advertises none, or one more than 15% off what really comes
-fn measured_worth_showing(report: &Report, measured: Option<f64>) -> Option<f64> {
-    let measured = measured?;
-    match report.station.as_ref().and_then(|s| s.advertised_kbps) {
+/// The measured bitrate, when the text should show it: when no bitrate is
+/// shown, or one more than 15% off what really comes
+fn measured_worth_showing(report: &Report, audio: &Audio) -> Option<f64> {
+    let measured = audio.measured_kbps?;
+    match shown_kbps(report, audio) {
         Some(advertised) => {
             let advertised = f64::from(advertised);
             ((measured - advertised).abs() > advertised * KBPS_TOLERANCE).then_some(measured)
@@ -113,7 +115,7 @@ pub fn quiet(report: &Report, style: Style) -> String {
         (Some(error), _) => parts.push(error.message.clone()),
         (None, Some(audio)) => {
             let mut text = audio.codec.clone();
-            if let Some(kbps) = report.station.as_ref().and_then(|s| s.advertised_kbps) {
+            if let Some(kbps) = shown_kbps(report, audio) {
                 text.push_str(&format!(" {kbps} kbps"));
             }
             parts.push(text);
@@ -357,6 +359,26 @@ mod tests {
         );
         report.station.as_mut().unwrap().advertised_kbps = None;
         assert!(format_line(&report).ends_with("MP3, 44.1 kHz stereo (measured 64 kbps)"));
+    }
+
+    #[test]
+    fn an_hls_station_shows_its_audio_bitrate() {
+        // The playlist advertises the whole stream (339), the audio is 320
+        // and 335 comes over the network
+        let mut report = playing();
+        report.station.as_mut().unwrap().advertised_kbps = Some(339);
+        let audio = report.audio.as_mut().unwrap();
+        audio.codec = "AAC".to_string();
+        audio.bitrate_kbps = Some(320);
+        audio.measured_kbps = Some(335.4);
+        let text = full(&report, Style::Plain);
+        assert!(text.contains("AAC 320 kbps, 44.1 kHz stereo\n"), "{text}");
+        assert!(quiet(&report, Style::Plain).contains("AAC 320 kbps"));
+
+        // A media playlist on its own advertises nothing
+        report.station.as_mut().unwrap().advertised_kbps = None;
+        let text = full(&report, Style::Plain);
+        assert!(text.contains("AAC 320 kbps, 44.1 kHz stereo\n"), "{text}");
     }
 
     #[test]

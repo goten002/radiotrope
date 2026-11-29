@@ -168,7 +168,7 @@ fn update_stats_ui(ui: &App, s: &StreamStats) {
         MISSING.into()
     };
     ui.set_segments(segments_str.into());
-    ui.set_throughput(format!("{:.0} kbps", s.throughput_kbps).into());
+    ui.set_throughput(data_rate(s.throughput_kbps).into());
 
     // Buffer section
     ui.set_buffer_level(format_bytes(s.buffer_level_bytes as u64).into());
@@ -286,6 +286,16 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The NETWORK RATE tile: missing until the first seconds are
+/// averaged
+fn data_rate(kbps: f64) -> String {
+    if kbps >= 0.5 {
+        format!("{kbps:.0} kbps")
+    } else {
+        MISSING.into()
+    }
+}
+
 fn format_number(n: u64) -> String {
     if n < 1_000 {
         n.to_string()
@@ -304,6 +314,13 @@ fn level_text(gain_db: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_data_rate_is_missing_until_it_is_measured() {
+        assert_eq!(data_rate(0.0), MISSING);
+        assert_eq!(data_rate(335.3), "335 kbps");
+        assert_eq!(data_rate(130.6), "131 kbps");
+    }
 
     #[test]
     fn the_level_reads_to_half_a_db() {

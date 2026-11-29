@@ -125,7 +125,9 @@ export component StatisticsDialog inherits Rectangle {
                     : Theme.accent-text;
             }
             StatTile { label: "PLAYING FOR"; value: StatsData.playtime; }
-            StatTile { label: "DATA RATE"; value: StatsData.throughput; }
+            // What comes over the network, container and song info included:
+            // a little more than the audio's own bitrate under AUDIO
+            StatTile { label: "NETWORK RATE"; value: StatsData.throughput; }
             StatTile { label: "BUFFER"; value: StatsData.buffer-level; }
         }
 

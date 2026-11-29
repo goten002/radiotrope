@@ -17,7 +17,7 @@ use radiotrope::audio::{CodecInfo, DecoderStats};
 use radiotrope::error::RadioError;
 use radiotrope::stream::buffer::PlaybackPositionReader;
 use radiotrope::stream::{
-    MetadataSource, StreamCancel, StreamInfo, StreamMetadata, StreamResolver, StreamType,
+    HlsRates, MetadataSource, StreamCancel, StreamInfo, StreamMetadata, StreamResolver, StreamType,
 };
 
 use crate::classify::classify;
@@ -66,6 +66,8 @@ enum Step {
         info: StreamInfo,
         metadata: Option<Receiver<StreamMetadata>>,
         bytes: Option<Arc<AtomicU64>>,
+        /// An HLS stream's playlist bandwidth and segment sizes
+        hls_rates: Option<Arc<HlsRates>>,
     },
     Opened {
         codec: CodecInfo,
@@ -167,6 +169,7 @@ fn work(url: &str, cancel: &StreamCancel, shared: &Shared, steps: &Sender<Step>)
         info: stream.info,
         metadata: stream.metadata_rx,
         bytes: stream.bytes_received,
+        hls_rates: stream.hls_rates,
     });
 
     // The readers hold song changes until the decoder reaches them, so the
@@ -232,11 +235,12 @@ fn follow(
 ) -> Result<(), ErrorInfo> {
     // The engine resolves once the first audio bytes are in
     let waited = || format!("No audio within {} s", options.timeout.as_secs());
-    let (metadata, bytes) = match next_step(steps, deadline, waited)? {
+    let (metadata, bytes, bitrate) = match next_step(steps, deadline, waited)? {
         Step::Resolved {
             info,
             metadata,
             bytes,
+            hls_rates,
         } => {
             report.timing_ms.resolve = Some(millis(started.elapsed()));
             report.stream = Some(StreamDetails {
@@ -249,9 +253,18 @@ fn follow(
             });
             report.station = Some(Station {
                 name: info.station_name,
-                advertised_kbps: info.bitrate,
+                // HLS has no `icy-br`: its master playlist says
+                advertised_kbps: match &hls_rates {
+                    Some(rates) => rates.advertised_kbps(),
+                    None => info.bitrate,
+                },
             });
-            (metadata, bytes)
+            // An HLS bitrate that its segments didn't give is a guess from
+            // the playlist, which the audio decoded corrects
+            let guessed = hls_rates
+                .as_ref()
+                .is_some_and(|rates| rates.measured_kbps() != info.bitrate);
+            (metadata, bytes, (info.bitrate, guessed))
         }
         Step::Failed(e) => return Err(classify(&e)),
         _ => return Err(out_of_order()),
@@ -281,6 +294,13 @@ fn follow(
     listen(options, deadline, steps, shared, bytes, metadata, report);
     if let Some(audio) = report.audio.as_mut() {
         audio.codec = lock(&label).clone();
+        // As the app does: the station's own bitrate, else the one measured
+        let (given, guessed) = bitrate;
+        audio.bitrate_kbps = match stats.bitrate_kbps() {
+            Some(measured) if given.is_none() || guessed => Some(measured),
+            _ => given,
+        };
+        audio.audio_kbps = audio_kbps(&stats);
         let (frames, errors) = stats.snapshot();
         audio.frames = frames;
         audio.decode_errors = errors;
@@ -447,6 +467,14 @@ const MIN_KBPS_AUDIO_S: f64 = 0.5;
 /// dividing by the time listened would.
 fn stream_kbps(bytes: u64, decoded_s: f64) -> Option<f64> {
     (decoded_s >= MIN_KBPS_AUDIO_S).then(|| round1(bytes as f64 * 8.0 / 1000.0 / decoded_s))
+}
+
+/// The audio's own bitrate: the bytes of the packets decoded over the
+/// time they play for
+fn audio_kbps(stats: &DecoderStats) -> Option<f64> {
+    let bytes = stats.audio_bytes.load(Ordering::Relaxed);
+    let secs = stats.audio_micros.load(Ordering::Relaxed) as f64 / 1e6;
+    stream_kbps(bytes, secs)
 }
 
 /// Song info seen during the listen

@@ -22,6 +22,7 @@ use crate::config::timeouts::{
     STREAM_STALL_TIMEOUT_SECS,
 };
 use crate::error::RadioError;
+use crate::stream::bitrate::HlsRates;
 use crate::stream::buffer::{PlaybackPositionReader, SharedBufferStatus, StreamBuffer};
 use crate::stream::types::StreamType;
 use crate::stream::{ResolvedStream, StreamCancel};
@@ -48,7 +49,7 @@ use super::health::{FailureReason, HealthState, StreamHealthMonitor};
 use super::output::{DefaultWatch, DeviceOutputs, Devices, Output, OutputPeak, SilentOutput};
 use super::pcm::{decode_ahead, PcmFeed, PcmOutput};
 use super::recording::{Listen, Recorder, RecordingTap, TapPoint};
-use super::stats::{new_shared_stats, DecoderStats, SharedStats, StreamStats};
+use super::stats::{data_rate_kbps, new_shared_stats, DecoderStats, SharedStats, StreamStats};
 use super::types::{AudioAnalysis, AudioCommand, AudioEvent, EngineEvent, PlaybackState, StreamId};
 
 /// How an [`AudioEngine`] plays, and how long it waits for things. The
@@ -460,6 +461,7 @@ struct PendingProbe {
     prod_handle: JoinHandle<()>,
     bytes_received: Option<Arc<AtomicU64>>,
     segments_downloaded: Option<Arc<AtomicU64>>,
+    hls_rates: Option<Arc<HlsRates>>,
     bitrate: Option<u32>,
     stream_type: Option<StreamType>,
     /// Audio decoded from the stream buffer, for its byte rate
@@ -640,6 +642,7 @@ impl AudioEngine {
             bitrate,
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             stream_type: None,
             cancel: StreamCancel::new(),
@@ -669,6 +672,7 @@ impl AudioEngine {
             bitrate,
             bytes_received,
             segments_downloaded,
+            hls_rates: None,
             playback_position,
             stream_type: None,
             cancel: StreamCancel::new(),
@@ -691,6 +695,7 @@ impl AudioEngine {
             bitrate: stream.info.bitrate,
             bytes_received: stream.bytes_received,
             segments_downloaded: stream.segments_downloaded,
+            hls_rates: stream.hls_rates,
             playback_position: stream.playback_position,
             stream_type: Some(stream.info.stream_type),
             cancel: stream.cancel,
@@ -910,6 +915,7 @@ impl AudioEngine {
         let mut current_decoder_stats: Option<Arc<DecoderStats>> = None;
         let mut current_bytes_received: Option<Arc<AtomicU64>> = None;
         let mut current_segments_downloaded: Option<Arc<AtomicU64>> = None;
+        let mut current_hls_rates: Option<Arc<HlsRates>> = None;
         let mut current_buffer_status: Option<SharedBufferStatus> = None;
         let mut was_buffering = false;
         let mut buffering_since: Option<Instant> = None;
@@ -919,8 +925,9 @@ impl AudioEngine {
         let mut analysis_active: Option<Arc<AtomicBool>> = None;
         let mut _producer_probing_flag: Option<Arc<AtomicBool>> = None;
         let mut _producer_handle: Option<JoinHandle<()>> = None;
-        let mut last_throughput_bytes: u64 = 0;
-        let mut last_throughput_time = Instant::now();
+        // The playing station gave no bitrate, or one that is a guess: it
+        // is measured as it plays
+        let mut bitrate_unsure = false;
         let mut pending_probe: Option<PendingProbe> = None;
         // What is playing, kept here so it can move to another device
         let mut playing_source: Option<Station> = None;
@@ -966,6 +973,7 @@ impl AudioEngine {
                         bitrate,
                         bytes_received,
                         segments_downloaded,
+                        hls_rates,
                         playback_position,
                         stream_type,
                         cancel,
@@ -1018,6 +1026,7 @@ impl AudioEngine {
                         codec_label = None;
                         current_bytes_received = None;
                         current_segments_downloaded = None;
+                        current_hls_rates = None;
                         current_buffer_status = None;
                         if state != PlaybackState::Stopped {
                             state = PlaybackState::Stopped;
@@ -1071,6 +1080,7 @@ impl AudioEngine {
                                     prod_handle,
                                     bytes_received,
                                     segments_downloaded,
+                                    hls_rates,
                                     bitrate,
                                     stream_type,
                                     decoded_time,
@@ -1150,6 +1160,7 @@ impl AudioEngine {
                         codec_label = None;
                         current_bytes_received = None;
                         current_segments_downloaded = None;
+                        current_hls_rates = None;
                         current_buffer_status = None;
                         analysis_active = None;
                         stream_cancel = None;
@@ -1346,6 +1357,13 @@ impl AudioEngine {
 
                                 let mut codec_info = source.codec_info();
                                 codec_info.bitrate = p.bitrate;
+                                // An HLS bitrate that isn't measured
+                                // from its segments is the playlist's
+                                // `BANDWIDTH`: a guess
+                                bitrate_unsure = p.bitrate.is_none()
+                                    || p.hls_rates
+                                        .as_ref()
+                                        .is_some_and(|rates| rates.measured_kbps() != p.bitrate);
                                 // Phones listening get a bitrate to suit
                                 recorder.listen().set_station_kbps(p.bitrate);
                                 let label = source.codec_label();
@@ -1437,12 +1455,11 @@ impl AudioEngine {
                                 codec_label = Some(label);
                                 current_bytes_received = p.bytes_received;
                                 current_segments_downloaded = p.segments_downloaded;
+                                current_hls_rates = p.hls_rates;
                                 current_buffer_status = Some(p.buf_status);
                                 was_buffering = false;
                                 buffering_since = None;
                                 prolonged_buffering_stall = false;
-                                last_throughput_bytes = 0;
-                                last_throughput_time = Instant::now();
                                 analysis_active = Some(active_flag);
                                 stream_cancel = Some(p.cancel);
                                 _producer_probing_flag = Some(p.probing_flag);
@@ -1525,6 +1542,7 @@ impl AudioEngine {
                         codec_label = None;
                         current_bytes_received = None;
                         current_segments_downloaded = None;
+                        current_hls_rates = None;
                         current_buffer_status = None;
                         analysis_active = None;
                         stream_cancel = None;
@@ -1565,8 +1583,10 @@ impl AudioEngine {
 
                     // Update shared stats on tick when playing
                     if state == PlaybackState::Playing {
+                        let mut stream_kbps = None;
                         let buf_snapshot = current_buffer_status.as_ref().and_then(|bs| {
                             bs.lock().ok().map(|buf| {
+                                stream_kbps = buf.stream_kbps;
                                 (
                                     buf.level_bytes,
                                     buf.capacity_bytes,
@@ -1588,18 +1608,15 @@ impl AudioEngine {
                             if let Some(ref sd) = current_segments_downloaded {
                                 stats.segments_downloaded = sd.load(Ordering::Relaxed);
                             }
-                            // Bytes received + throughput from delta
+                            // Bytes received
                             if let Some(ref br) = current_bytes_received {
-                                let now_bytes = br.load(Ordering::Relaxed);
-                                stats.bytes_received = now_bytes;
-                                let elapsed = last_throughput_time.elapsed().as_secs_f64();
-                                if elapsed >= 1.0 {
-                                    let delta = now_bytes.saturating_sub(last_throughput_bytes);
-                                    let bytes_per_sec = delta as f64 / elapsed;
-                                    stats.throughput_kbps = (bytes_per_sec * 8.0) / 1000.0;
-                                    last_throughput_bytes = now_bytes;
-                                    last_throughput_time = Instant::now();
-                                }
+                                stats.bytes_received = br.load(Ordering::Relaxed);
+                            }
+                            // The data rate, per second of audio
+                            if let Some(kbps) =
+                                data_rate_kbps(current_hls_rates.as_deref(), stream_kbps)
+                            {
+                                stats.throughput_kbps = kbps;
                             }
                             // Analysis data (sample count) — read above, no nested lock
                             stats.sample_count = sample_count;
@@ -1677,6 +1694,28 @@ impl AudioEngine {
                         }
                     }
 
+                    // A station that gave no bitrate gets the one measured
+                    // from the audio decoded, once there is enough of it
+                    if let Some(kbps) = current_decoder_stats
+                        .as_ref()
+                        .filter(|_| bitrate_unsure)
+                        .and_then(|stats| stats.bitrate_kbps())
+                    {
+                        bitrate_unsure = false;
+                        let changed = shared_stats.lock().ok().and_then(|mut stats| {
+                            let info = stats.codec_info.as_mut()?;
+                            (info.bitrate != Some(kbps)).then(|| {
+                                info.bitrate = Some(kbps);
+                                info.clone()
+                            })
+                        });
+                        if let Some(info) = changed {
+                            // Phones listening get a bitrate to suit
+                            recorder.listen().set_station_kbps(Some(kbps));
+                            events.send(AudioEvent::CodecChanged(info));
+                        }
+                    }
+
                     // The codec name can change as the station plays (AAC
                     // and AAC+, a chained Ogg stream's next song)
                     if let Some(name) = codec_label
@@ -1735,6 +1774,7 @@ impl AudioEngine {
                                         codec_label = None;
                                         current_bytes_received = None;
                                         current_segments_downloaded = None;
+                                        current_hls_rates = None;
                                         current_buffer_status = None;
                                         analysis_active = None;
                                         stream_cancel = None;
@@ -4386,6 +4426,95 @@ mod tests {
         engine.shutdown();
     }
 
+    /// An engine that looks at the station often enough to see 10 s of it
+    /// decoded well before a minute of it has played at the tests' speed
+    fn quick_engine() -> AudioEngine {
+        AudioEngine::with_config(EngineConfig {
+            tick: Duration::from_millis(20),
+            ..test_config()
+        })
+        .expect("the engine starts")
+    }
+
+    /// A minute of 8 kHz mono 16-bit PCM, which is 128 kbps
+    fn a_minute_at_128_kbps() -> Box<Cursor<Vec<u8>>> {
+        Box::new(Cursor::new(make_wav(8000, 1, &vec![1000i16; 8000 * 60])))
+    }
+
+    /// The bitrate the engine measures for the station it plays, if it
+    /// reports one within the first half of the minute
+    fn bitrate_measured(engine: &AudioEngine) -> Option<u32> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            match wait_for_event(engine, 50) {
+                Some(AudioEvent::CodecChanged(info)) => return info.bitrate,
+                Some(AudioEvent::Stopped) => panic!("the station ended"),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_station_without_a_bitrate_gets_the_one_measured() {
+        let engine = quick_engine();
+        let stats = engine.shared_stats();
+
+        engine.play(a_minute_at_128_kbps(), None, None);
+        match wait_for_event(&engine, 2000) {
+            Some(AudioEvent::Playing(info)) => assert_eq!(info.bitrate, None),
+            other => panic!("Expected Playing, got {:?}", other),
+        }
+        // Once 10 s of it are decoded
+        assert_eq!(bitrate_measured(&engine), Some(128));
+        let shown = stats.lock().unwrap().codec_info.as_ref().unwrap().bitrate;
+        assert_eq!(shown, Some(128));
+
+        engine.shutdown();
+    }
+
+    /// Play a minute of 128 kbps PCM as an HLS station with these rates
+    /// and this bitrate, and return the bitrate measured for it, if any
+    fn measured_for(rates: HlsRates, bitrate: Option<u32>) -> Option<u32> {
+        let engine = quick_engine();
+        engine.send(AudioCommand::Play {
+            id: engine.next_stream(),
+            reader: a_minute_at_128_kbps(),
+            format_hint: None,
+            bitrate,
+            bytes_received: None,
+            segments_downloaded: None,
+            hls_rates: Some(Arc::new(rates)),
+            playback_position: None,
+            stream_type: Some(StreamType::Hls),
+            cancel: StreamCancel::new(),
+        });
+        match wait_for_event(&engine, 2000) {
+            Some(AudioEvent::Playing(info)) => assert_eq!(info.bitrate, bitrate),
+            other => panic!("Expected Playing, got {:?}", other),
+        }
+        let measured = bitrate_measured(&engine);
+        engine.shutdown();
+        measured
+    }
+
+    #[test]
+    fn a_bitrate_guessed_from_the_playlist_is_replaced_by_the_one_measured() {
+        // The playlist says 64 kbps and the segments have no times
+        let rates = HlsRates::with_bandwidth(Some(64_000));
+        assert_eq!(rates.bitrate_kbps(), Some(64));
+        assert_eq!(measured_for(rates, Some(64)), Some(128));
+    }
+
+    #[test]
+    fn a_bitrate_measured_from_the_segments_stays() {
+        // 96 kbps by its segments: the engine has nothing to add
+        let rates = HlsRates::default();
+        rates.record_segment(6.0, 75_000, 72_000);
+        assert_eq!(rates.bitrate_kbps(), Some(96));
+        assert_eq!(measured_for(rates, Some(96)), None);
+    }
+
     #[test]
     fn shared_stats_with_bitrate() {
         let engine = test_engine();
@@ -4571,6 +4700,7 @@ mod tests {
             },
             bytes_received: None,
             segments_downloaded: None,
+            hls_rates: None,
             playback_position: None,
             cancel: cancel.clone(),
         }
