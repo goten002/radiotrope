@@ -314,9 +314,10 @@ export component Controls inherits Rectangle {
     height: 64px;
     background: Theme.panel;
 
-    // Same soft accent glow from the left as the header
+    // Same soft accent glow from the left as the header, also only with a
+    // station chosen
     Rectangle {
-        visible: Theme.panel-gradient;
+        visible: Theme.panel-gradient && root.has-station;
         background: @linear-gradient(90deg, Theme.accent-glow 0%, Theme.accent-glow.with-alpha(0) 45%);
     }
 

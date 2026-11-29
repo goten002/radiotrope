@@ -286,11 +286,14 @@ export component Playback inherits Rectangle {
                 overflow: elide;
             }
 
-            // The live codec line, or the station's country until there is one
+            // The live codec line, or the station's country until there is
+            // one. With no station chosen yet: what to do first, and no
+            // status chip (nothing is waiting or ready yet)
             Text {
-                text: root.codec-info != "" ? root.codec-info
+                text: !root.has-station ? "Choose a station to start"
+                    : root.codec-info != "" ? root.codec-info
                     : root.station-country != "" ? root.station-country : " ";
-                color: root.codec-info != "" ? Theme.text-secondary : Theme.text-tertiary;
+                color: !root.has-station || root.codec-info != "" ? Theme.text-secondary : Theme.text-tertiary;
                 font-size: Theme.font-md;
                 overflow: elide;
             }
@@ -299,7 +302,9 @@ export component Playback inherits Rectangle {
             // chips than can fit even shortened (rare: a long recording with
             // three notices in the smallest window) are cut at its end,
             // instead of pushing the star and the visualizer out.
-            Rectangle {
+            if root.has-station || root.is-recording || root.save-error != ""
+                || root.recording-notice != "" || root.sleep-left != ""
+                || root.schedule-label != "": Rectangle {
                 min-width: 0px;
                 height: 22px;
 
@@ -323,7 +328,7 @@ export component Playback inherits Rectangle {
                         // flags, never from the wording of the status text.
                         // It is the row's first word, so it is always whole: only an
                         // error too long for the row is cut (its bubble has the rest).
-                        status-chip := RowChip {
+                        if root.has-station: RowChip {
                             text: root.is-playing && root.playtime != "—" && root.playtime != ""
                                 ? root.status-text + " " + root.playtime : root.status-text;
                             variant: root.is-error ? ChipVariant.danger

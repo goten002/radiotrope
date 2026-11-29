@@ -201,7 +201,36 @@ const SHOTS: &[Shot] = &[
         "schedule",
         "Upcoming scheduled recording in the playback panel.",
     ),
-    Shot::new("main-empty", "main", "empty", "Empty favorites list."),
+    Shot::new(
+        "main-empty",
+        "main",
+        "empty",
+        "No favorites and nothing chosen yet: the idle header and the empty state.",
+    ),
+    Shot::new(
+        "main-empty-min",
+        "main",
+        "empty",
+        "No favorites, in the smallest window: the empty state still fits whole.",
+    ),
+    Shot::new(
+        "main-empty-schedule",
+        "main",
+        "empty-schedule",
+        "Nothing chosen yet, with a Scheduler entry coming up: its chip, and no status chip.",
+    ),
+    Shot::new(
+        "main-empty-undo-min",
+        "main",
+        "empty-undo",
+        "The last favorite was removed while it plays, in the smallest window: the offer to put it back, clear of the empty state.",
+    ),
+    Shot::new(
+        "main-few-tall",
+        "main",
+        "few",
+        "Three favorites in a tall window: the controls stay at the bottom edge.",
+    ),
     Shot::new(
         "main-find",
         "main",
@@ -1272,7 +1301,14 @@ fn stage<W: Canvas>(
     ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: options.scale.unwrap_or(1.0),
     });
-    window.resize(match options.size {
+    // Some shots are about the window's size: they have their own, unless
+    // a size is asked for
+    let size = match options.size {
+        Size::Default if shot.name.ends_with("-min") => Size::Min,
+        Size::Default if shot.name.ends_with("-tall") => Size::Exact(800.0, 900.0),
+        size => size,
+    };
+    window.resize(match size {
         Size::Default => {
             LogicalSize::new(defaults.get_window_width(), defaults.get_window_height())
         }
@@ -1288,8 +1324,7 @@ fn stage<W: Canvas>(
     crate::window_settings::setup_hex_color(&ui);
     seed(&ui);
     configure(&ui, shot);
-    let needs_layout =
-        matches!(shot.screen, "menu" | "view-group" | "tools-group") || shot.name == "main-empty";
+    let needs_layout = matches!(shot.screen, "menu" | "view-group" | "tools-group");
     if !needs_layout {
         open_screen(&ui, shot);
     }
@@ -1764,7 +1799,7 @@ fn configure(ui: &App, shot: &Shot) {
     match shot.screen {
         "main" => match shot.state {
             "stopped" | "loading" | "reconnecting" | "waiting" | "error" | "error-long"
-            | "empty" => {
+            | "empty" | "empty-schedule" => {
                 ui.set_is_playing(false);
                 let viz = ui.global::<VizData>();
                 viz.set_active(false);
@@ -1796,7 +1831,7 @@ fn configure(ui: &App, shot: &Shot) {
                             "Can't connect to stream.harbour-jazz-radio.example".into(),
                         );
                     }
-                    "empty" => {
+                    "empty" | "empty-schedule" => {
                         ui.set_station_url("".into());
                         ui.set_station_name(crate::UNNAMED_STATION.into());
                         ui.set_status_text(status::READY.into());
@@ -1808,6 +1843,21 @@ fn configure(ui: &App, shot: &Shot) {
                     }
                     _ => {}
                 }
+                if shot.state == "empty-schedule" {
+                    configure_countdown(ui);
+                }
+            }
+            // The station plays on; the list is empty and the offer is up
+            "empty-undo" => {
+                ui.set_is_station_favorited(false);
+                ui.set_favorites_list(ModelRc::default());
+                ui.set_favorite_logos(ModelRc::default());
+                ui.set_favorite_undo(1);
+            }
+            // The first three favorites only, the first one playing
+            "few" => {
+                let favorites = ui.get_favorites_list();
+                ui.set_favorites_list(model(favorites.iter().take(3)));
             }
             "sleep" => {
                 configure_sleep(ui);

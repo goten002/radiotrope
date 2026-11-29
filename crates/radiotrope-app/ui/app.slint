@@ -66,9 +66,6 @@ export component App inherits PlatformWindow {
         if screen == "menu" { menu-bar.open-menu(detail, ""); }
         if screen == "view-group" { menu-bar.open-menu("view", detail); }
         if screen == "tools-group" { menu-bar.open-menu("tools", detail); }
-        if screen == "main" && detail == "empty" {
-            favorites.snapshot-empty-height = root.height - menu-bar.height - playback.height - controls.height;
-        }
         if screen == "favorite-stats" { favorites.pinned-stats-id = root.favorites-list[0].id; }
         if screen == "main" && detail == "find" {
             favorites.open-find();
@@ -641,8 +638,9 @@ export component App inherits PlatformWindow {
                     accessible-role: banner;
                     accessible-label: "Now playing";
 
+                    // Only with a station chosen: on its own the glow reads as a stain
                     Rectangle {
-                        visible: Theme.panel-gradient;
+                        visible: Theme.panel-gradient && root.station-url != "";
                         background: @linear-gradient(90deg, Theme.accent-glow 0%, Theme.accent.with-alpha(0) 45%);
                     }
 
