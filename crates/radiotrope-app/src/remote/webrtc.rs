@@ -14,7 +14,7 @@
 //! off. It plays with a fraction of a second of delay: no player buffer,
 //! just WebRTC's jitter buffer. This is the only way a phone listens.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,13 +25,15 @@ use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use str0m::change::SdpOffer;
-use str0m::format::{Codec, PayloadParams};
+use str0m::format::Codec;
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio_util::sync::CancellationToken;
 
-use radiotrope::audio::recording::{ListenError, ListenStream, LISTEN_OPUS_FRAME};
+use radiotrope::audio::recording::{
+    ListenError, ListenStream, LISTEN_ONE_COPY_FROM_KBPS, LISTEN_OPUS_FRAME,
+};
 use radiotrope_app::config::remote::{LISTEN_CHECK, WEBRTC_CONNECT_TIMEOUT, WEBRTC_PORTS};
 use radiotrope_app::data::remote::random_hex;
 
@@ -43,16 +45,35 @@ use super::server::{error, json, no_content, read_json, Body, Shared};
 /// with 1 and 3 back the two packets after the run hold all three, for the
 /// same bytes. (Measured with bursty loss at 160 kbps: 0.6 % of the sound
 /// made up with [1, 2], 0.2 % with [1, 3].)
+///
+/// Both copies go with packets under [`LISTEN_ONE_COPY_FROM_KBPS`]. High
+/// quality packets (256 kbps, 640 bytes each) go with the nearest copy only:
+/// two of them fit in [`MTU`], three don't, and str0m fills a packet nearest
+/// copy first and leaves out what no longer fits (see [`Copies`], which
+/// counts the same way, and the tests, which measure it on a real call).
+/// This is decided packet by packet, not once per call, because str0m can't
+/// change the distances of a call that is running. So when the station
+/// changes in the middle of a call, the bitrate and the copies follow at
+/// once: from 128 kbps with two copies to 256 kbps with one, or back.
 const RED_DISTANCES: [u32; 2] = [1, 3];
 
 /// Largest UDP packet sent, in bytes. str0m's default (1150) leaves room for
-/// only one copy at 160 kbps (packets of about 400 bytes; three of them and
-/// the headers come to about 1210), so the second copy was left out of
-/// nearly every packet. 1400 fits both, and still fits the 1500 bytes of an
-/// Ethernet or Wi-Fi frame with the IP and UDP headers. A phone that
-/// reaches the player through a VPN on the local network could see such
-/// packets split; listening is meant for the home network.
+/// only one copy at 128 to 160 kbps (packets of about 400 bytes; three of
+/// them and the headers come to about 1210), so the second copy was left out
+/// of nearly every packet. 1400 fits both, and one copy at 256 kbps (two
+/// packets of 640 bytes and the headers: about 1330). It still fits the
+/// 1500 bytes of an Ethernet or Wi-Fi frame with the IP and UDP headers. A
+/// phone that reaches the player through a VPN on the local network could
+/// see such packets split; listening is meant for the home network.
 const MTU: usize = 1400;
+
+/// Bytes str0m lets a packet and its copies take in all, with the RED
+/// headers (one byte for the packet, four for each copy): [`MTU`] less the
+/// 16 bytes SRTP adds, rounded down to a multiple of 16
+const RED_ROOM: usize = (MTU - 16) / 16 * 16;
+
+/// Longest copy a RED header can describe, in bytes (a 10-bit length)
+const RED_LONGEST_COPY: usize = 1023;
 
 /// Payload type the player offers Opus on (the usual one; the phone's
 /// offer decides the real one)
@@ -249,9 +270,10 @@ fn bind(local: IpAddr) -> std::io::Result<UdpSocket> {
 /// How a call is set up. Opus with RED (RFC 2198): each packet also
 /// carries copies of earlier ones (see [`RED_DISTANCES`]), so a phone whose
 /// Wi-Fi drops a packet here and there rebuilds the sound without asking for
-/// it again or waiting. Three times the audio bytes (about 490 kbit/s at
-/// 160 kbps), nothing on a local network. A phone that doesn't offer RED
-/// gets plain Opus. The decoder is stereo either way (opus/48000/2).
+/// it again or waiting. Two or three times the audio bytes (about
+/// 390 kbit/s at 128 kbps, 512 kbit/s at 256 kbps), nothing on a local
+/// network. A phone that doesn't offer RED gets plain Opus. The decoder is
+/// stereo either way (opus/48000/2).
 fn rtc_config() -> RtcConfig {
     RtcConfig::new()
         .set_ice_lite(true)
@@ -261,16 +283,89 @@ fn rtc_config() -> RtcConfig {
         .set_mtu(MTU..=MTU)
 }
 
-/// How the sound goes to the phone, for the log once a call plays
-fn redundancy(name: &str, opus: Option<&PayloadParams>) -> String {
-    match opus.and_then(|p| p.red()) {
-        Some(_) => format!(
-            "{name} gets Opus with RED: each packet also carries copies of the packets {} \
-             before it",
-            RED_DISTANCES.map(|d| d.to_string()).join(" and ")
-        ),
-        None => format!("{name} gets plain Opus: the phone didn't offer RED (redundancy)"),
+/// How many copies go with packets of `kbps`
+fn copies_at(kbps: u32) -> usize {
+    if kbps >= LISTEN_ONE_COPY_FROM_KBPS {
+        1
+    } else {
+        RED_DISTANCES.len()
     }
+}
+
+/// How the sound goes to the phone, for the log: when a call starts to
+/// play, and when the bitrate changes with the station
+fn redundancy(name: &str, red: bool, kbps: u32) -> String {
+    if !red {
+        return format!(
+            "{name} gets plain Opus at {kbps} kbps: the phone didn't offer RED (redundancy)"
+        );
+    }
+    let copies = copies_at(kbps);
+    let what = if copies == 1 {
+        "a copy of the packet before it".to_string()
+    } else {
+        format!(
+            "copies of the packets {} before it",
+            RED_DISTANCES.map(|d| d.to_string()).join(" and ")
+        )
+    };
+    format!(
+        "{name} gets Opus at {kbps} kbps with RED: each packet also carries {what} (about {} \
+         kbit/s in all)",
+        kbps * (copies as u32 + 1)
+    )
+}
+
+/// Counts the copies that go with each packet of a call, the way str0m
+/// packs them (`RedSender::wrap`): nearest copy first, until one doesn't
+/// fit in [`RED_ROOM`]. str0m leaves a copy out without a word; this is
+/// what lets the log say so.
+#[derive(Default)]
+struct Copies {
+    /// Sizes of the last packets, newest last
+    sizes: VecDeque<usize>,
+}
+
+impl Copies {
+    /// A packet of `len` bytes goes out: how many copies go with it, and
+    /// how many were meant to (one for a high quality packet, else two;
+    /// fewer for a call's first packets, which have nothing before them)
+    fn sent(&mut self, len: usize) -> (usize, usize) {
+        let earlier = |d: u32| {
+            self.sizes
+                .len()
+                .checked_sub(d as usize)
+                .map(|i| self.sizes[i])
+        };
+        let mut room = RED_ROOM.saturating_sub(len + 1);
+        let mut with = 0;
+        for copy in RED_DISTANCES.iter().filter_map(|&d| earlier(d)) {
+            if copy > RED_LONGEST_COPY {
+                continue;
+            }
+            if copy + 4 > room {
+                break;
+            }
+            room -= copy + 4;
+            with += 1;
+        }
+        let high = len >= opus_bytes(LISTEN_ONE_COPY_FROM_KBPS);
+        let meant = RED_DISTANCES
+            .iter()
+            .filter(|&&d| earlier(d).is_some())
+            .count()
+            .min(if high { 1 } else { RED_DISTANCES.len() });
+        self.sizes.push_back(len);
+        while self.sizes.len() > RED_DISTANCES[RED_DISTANCES.len() - 1] as usize {
+            self.sizes.pop_front();
+        }
+        (with, meant)
+    }
+}
+
+/// Bytes in a 20 ms packet of `kbps`
+const fn opus_bytes(kbps: u32) -> usize {
+    kbps as usize * 1000 / 8 / 50
 }
 
 /// What happened on a call's socket, for the log
@@ -298,6 +393,8 @@ struct Pauses {
     /// Packets the socket refused, and the last reason
     unsent: u64,
     send_error: Option<String>,
+    /// Packets that went with fewer copies of earlier ones than meant
+    fewer_copies: u64,
 }
 
 impl Pauses {
@@ -313,13 +410,20 @@ impl Pauses {
         self.packets += 1;
     }
 
+    /// A packet went with `with` copies of earlier ones, of `meant`
+    fn copies(&mut self, (with, meant): (usize, usize)) {
+        if with < meant {
+            self.fewer_copies += 1;
+        }
+    }
+
     fn unsent(&mut self, error: &std::io::Error) {
         self.unsent += 1;
         self.send_error = Some(error.to_string());
     }
 
-    /// The log line for the last report period, if the sound paused or
-    /// packets weren't sent; starts a new period
+    /// The log line for the last report period, if the sound paused,
+    /// packets weren't sent, or copies didn't fit; starts a new period
     fn report(&mut self, name: &str) -> Option<String> {
         let mut parts = Vec::new();
         if self.count > 0 {
@@ -339,6 +443,14 @@ impl Pauses {
                 self.unsent,
                 PAUSE_REPORT.as_secs(),
                 self.send_error.as_deref().unwrap_or("?")
+            ));
+        }
+        if self.fewer_copies > 0 {
+            parts.push(format!(
+                "{} packets went with fewer copies of earlier ones than meant in the last {} s \
+                 (they didn't fit)",
+                self.fewer_copies,
+                PAUSE_REPORT.as_secs()
             ));
         }
         let line = (!parts.is_empty()).then(|| format!("{name}: {}", parts.join("; ")));
@@ -393,6 +505,11 @@ fn run(
     let mut buf = vec![0; MAX_DATAGRAM];
     let mut mid: Option<Mid> = None;
     let mut pt: Option<Pt> = None;
+    // Whether the phone took RED, the copies its packets go with, and the
+    // bitrate the log last named
+    let mut red = false;
+    let mut copies = Copies::default();
+    let mut said_kbps = 0;
     let mut connected = false;
     let mut media_time: u64 = 0;
     let mut last_check = Instant::now();
@@ -455,6 +572,12 @@ fn run(
             if !connected && now.duration_since(started) > WEBRTC_CONNECT_TIMEOUT {
                 break;
             }
+            // The station changed to one of another bitrate
+            let kbps = audio.opus_kbps();
+            if pt.is_some() && kbps != said_kbps {
+                said_kbps = kbps;
+                eprintln!("Listening: now {}", redundancy(name, red, kbps));
+            }
             if connected && now.duration_since(last_report) >= PAUSE_REPORT {
                 last_report = now;
                 if let Some(line) = pauses.report(name) {
@@ -472,18 +595,24 @@ fn run(
                             let opus = writer
                                 .payload_params()
                                 .find(|p| p.spec().codec == Codec::Opus);
-                            eprintln!("Listening: {}", redundancy(name, opus));
+                            red = opus.is_some_and(|p| p.red().is_some());
+                            said_kbps = audio.opus_kbps();
+                            eprintln!("Listening: {}", redundancy(name, red, said_kbps));
                             opus.map(|p| p.pt()).unwrap_or(Pt::new_with_value(OPUS_PT))
                         });
                         let at = MediaTime::new(media_time, Frequency::FORTY_EIGHT_KHZ);
                         media_time += LISTEN_OPUS_FRAME as u64;
                         let now = Instant::now();
+                        let len = packet.len();
                         if let Err(e) = writer.write(pt, now, at, packet) {
                             eprintln!("Listening: {e}");
                             why = "an error (above)";
                             break;
                         }
                         pauses.sent(now);
+                        if red {
+                            pauses.copies(copies.sent(len));
+                        }
                         continue;
                     }
                 }
@@ -674,15 +803,312 @@ mod tests {
     }
 
     #[test]
-    fn calls_send_two_copies_in_packets_big_enough_for_them() {
+    fn calls_send_copies_in_packets_big_enough_for_them() {
         let mut config = rtc_config();
         assert_eq!(config.mtu(), 1400);
         assert_eq!(config.mtu_warn(), 1400);
         assert_eq!(config.codec_config().red_distances(), [1, 3]);
+        assert_eq!(RED_ROOM, 1376);
+    }
+
+    #[test]
+    fn high_quality_goes_with_one_copy_and_the_rest_with_two() {
+        use radiotrope::audio::recording::{listen_opus_kbps, LISTEN_HIGH_KBPS};
+        // By bitrate, as the log says it
+        assert_eq!(copies_at(128), 2);
+        assert_eq!(copies_at(160), 2);
+        assert_eq!(copies_at(192), 1);
+        assert_eq!(copies_at(256), 1);
+        // The two bitrates stations get
+        assert_eq!(copies_at(listen_opus_kbps(Some(128))), 2);
+        assert_eq!(copies_at(listen_opus_kbps(Some(320))), 1);
+        assert_eq!(copies_at(listen_opus_kbps(None)), 1);
         assert_eq!(
-            redundancy("Pixel", None),
-            "Pixel gets plain Opus: the phone didn't offer RED (redundancy)"
+            redundancy("Pixel", true, 256),
+            "Pixel gets Opus at 256 kbps with RED: each packet also carries a copy of the \
+             packet before it (about 512 kbit/s in all)"
         );
+        assert_eq!(
+            redundancy("Pixel", true, 128),
+            "Pixel gets Opus at 128 kbps with RED: each packet also carries copies of the \
+             packets 1 and 3 before it (about 384 kbit/s in all)"
+        );
+        assert_eq!(
+            redundancy("Pixel", false, 256),
+            "Pixel gets plain Opus at 256 kbps: the phone didn't offer RED (redundancy)"
+        );
+
+        // By packet, as str0m packs them. High quality packets are all
+        // 640 bytes: one copy with every one of them, as meant
+        assert_eq!(opus_bytes(LISTEN_HIGH_KBPS), 640);
+        let mut copies = Copies::default();
+        assert_eq!(copies.sent(640), (0, 0), "nothing before the first");
+        for _ in 0..500 {
+            assert_eq!(copies.sent(640), (1, 1));
+        }
+        // 128 kbps: two copies, also with the largest packets it makes
+        // (measured: up to 501 bytes) every time
+        let mut copies = Copies::default();
+        assert_eq!(copies.sent(320), (0, 0));
+        assert_eq!(copies.sent(320), (1, 1));
+        assert_eq!(copies.sent(320), (1, 1), "nothing 3 back yet");
+        for len in [320, 280, 400, 320, 360, 300, 430, 430, 430, 430] {
+            assert_eq!(copies.sent(len), (2, 2), "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn the_copies_follow_a_station_change_in_the_middle_of_a_call() {
+        let mut copies = Copies::default();
+        for _ in 0..5 {
+            copies.sent(320);
+        }
+        // 128 -> 256 kbps: the first large packets still fit both small
+        // copies, then one copy each
+        assert_eq!(copies.sent(640), (2, 1));
+        assert_eq!(copies.sent(640), (1, 1));
+        assert_eq!(copies.sent(640), (1, 1));
+        assert_eq!(copies.sent(640), (1, 1));
+        // 256 -> 128 kbps: one packet can't take both large copies, and
+        // that is all that goes missing
+        let mut pauses = Pauses::default();
+        for _ in 0..50 {
+            pauses.copies(copies.sent(320));
+        }
+        assert_eq!(pauses.fewer_copies, 1);
+        assert_eq!(
+            pauses.report("Pixel").unwrap(),
+            "Pixel: 1 packets went with fewer copies of earlier ones than meant in the last \
+             10 s (they didn't fit)"
+        );
+        // A pause: the first packet of silence is 640 bytes, the next are
+        // tiny, then the station is back
+        for _ in 0..5 {
+            pauses.copies(copies.sent(640));
+        }
+        for _ in 0..50 {
+            pauses.copies(copies.sent(3));
+        }
+        for _ in 0..50 {
+            pauses.copies(copies.sent(640));
+        }
+        assert_eq!(pauses.report("Pixel"), None);
+    }
+
+    #[test]
+    fn a_packet_too_big_for_its_copy_is_counted() {
+        // What a variable bitrate would do at 256 kbps (packets of up to
+        // 990 bytes): the copy is left out, and the log says so
+        let mut copies = Copies::default();
+        let mut pauses = Pauses::default();
+        for len in [640, 640, 640, 800, 640, 990, 640] {
+            pauses.copies(copies.sent(len));
+        }
+        // 800 + 640, 640 + 800 (the copy), 990 + 640 and 640 + 990
+        assert_eq!(pauses.fewer_copies, 4);
+        // A copy over 1023 bytes can't go at all
+        let mut copies = Copies::default();
+        copies.sent(1100);
+        assert_eq!(copies.sent(100), (0, 1));
+    }
+
+    /// A phone and the player, both str0m, connected over a pretend
+    /// network: the datagrams the player sends, and what the phone gets
+    struct Loop {
+        player: Rtc,
+        phone: Rtc,
+        now: Instant,
+        mid: Mid,
+        /// Sizes of the datagrams of sound (RTP) the player sent
+        sent: Vec<usize>,
+        /// Sizes of the Opus packets the phone got
+        got: Vec<usize>,
+        connected: bool,
+    }
+
+    impl Loop {
+        const PLAYER: &'static str = "192.168.1.20:8767";
+        const PHONE: &'static str = "192.168.1.50:40000";
+
+        fn new() -> Self {
+            let now = Instant::now();
+            let mut player = rtc_config().build(now);
+            let mut phone = RtcConfig::new()
+                .clear_codecs()
+                .enable_opus(true, true)
+                .build(now);
+            let host = |addr: &str| Candidate::host(addr.parse().unwrap(), "udp").unwrap();
+            player.add_local_candidate(host(Self::PLAYER));
+            phone.add_local_candidate(host(Self::PHONE));
+            let mut change = phone.sdp_api();
+            let mid = change.add_media(
+                MediaKind::Audio,
+                str0m::media::Direction::RecvOnly,
+                None,
+                None,
+                None,
+            );
+            let (offer, pending) = change.apply().unwrap();
+            let answer = player.sdp_api().accept_offer(offer).unwrap();
+            phone.sdp_api().accept_answer(pending, answer).unwrap();
+            let mut call = Self {
+                player,
+                phone,
+                now,
+                mid,
+                sent: Vec::new(),
+                got: Vec::new(),
+                connected: false,
+            };
+            for _ in 0..5000 {
+                if call.connected {
+                    break;
+                }
+                call.step();
+            }
+            assert!(call.connected, "the call didn't connect");
+            call.sent.clear();
+            call
+        }
+
+        /// A millisecond passes: everything either side has to send
+        /// reaches the other
+        fn step(&mut self) {
+            self.now += Duration::from_millis(1);
+            for player_sends in [true, false] {
+                let (from, to, source, destination) = if player_sends {
+                    (&mut self.player, &mut self.phone, Self::PLAYER, Self::PHONE)
+                } else {
+                    (&mut self.phone, &mut self.player, Self::PHONE, Self::PLAYER)
+                };
+                from.handle_input(Input::Timeout(self.now)).unwrap();
+                loop {
+                    match from.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(t) => {
+                            // RTP, not RTCP (packet types 192 to 223), ICE or
+                            // DTLS
+                            let rtp = (128..192).contains(&t.contents[0])
+                                && !(192..224).contains(&t.contents[1]);
+                            if player_sends && rtp {
+                                self.sent.push(t.contents.len());
+                            }
+                            let receive = Receive {
+                                proto: Protocol::Udp,
+                                source: source.parse().unwrap(),
+                                destination: destination.parse().unwrap(),
+                                contents: (&t.contents[..]).try_into().unwrap(),
+                            };
+                            to.handle_input(Input::Receive(self.now, receive)).unwrap();
+                        }
+                        Output::Event(Event::Connected) if player_sends => self.connected = true,
+                        Output::Event(Event::MediaData(data)) if !player_sends => {
+                            self.got.push(data.data.len())
+                        }
+                        Output::Event(_) => {}
+                    }
+                }
+            }
+        }
+
+        /// The player sends Opus packets of these sizes, one every 20 ms;
+        /// gives the sizes of the datagrams they went in
+        fn play(&mut self, sizes: &[usize]) -> Vec<usize> {
+            let from = self.sent.len();
+            let mut media_time = 0;
+            for &len in sizes {
+                let writer = self.player.writer(self.mid).unwrap();
+                let pt = writer
+                    .payload_params()
+                    .find(|p| p.spec().codec == Codec::Opus)
+                    .unwrap();
+                assert!(pt.red().is_some(), "RED was agreed");
+                let pt = pt.pt();
+                let at = MediaTime::new(media_time, Frequency::FORTY_EIGHT_KHZ);
+                media_time += LISTEN_OPUS_FRAME as u64;
+                // A CELT 20 ms stereo packet, as far as its first byte goes
+                let mut packet = vec![0x55; len];
+                packet[0] = 0xFC;
+                writer.write(pt, self.now, at, packet).unwrap();
+                for _ in 0..20 {
+                    self.step();
+                }
+            }
+            self.sent[from..].to_vec()
+        }
+    }
+
+    /// Measured on a real call, not worked out: every 256 kbps packet goes
+    /// in a datagram that holds it and the one before it, and is within
+    /// 1400 bytes; the phone gets every packet
+    #[test]
+    fn on_a_real_call_every_256_kbps_packet_carries_its_copy_and_fits() {
+        let mut call = Loop::new();
+        let sizes = vec![640; 150];
+        let datagrams = call.play(&sizes);
+        assert_eq!(datagrams.len(), 150, "{datagrams:?}");
+        // The first has nothing before it
+        assert!(datagrams[0] < 2 * 640, "{}", datagrams[0]);
+        for &n in &datagrams[1..] {
+            // Two packets, a 4-byte and a 1-byte RED header, the RTP header
+            assert!(n >= 2 * 640 + 5 + 12, "{n} bytes: no copy");
+            assert!(n < 3 * 640, "{n} bytes: two copies?");
+            assert!(n <= MTU, "{n} bytes: over the MTU");
+        }
+        assert_eq!(call.got, sizes, "the phone got every packet");
+        // What Copies counts is what went
+        let mut copies = Copies::default();
+        for (i, &n) in datagrams.iter().enumerate() {
+            let (with, meant) = copies.sent(640);
+            assert_eq!(with, meant);
+            assert_eq!(with, usize::from(i > 0));
+            assert!(n >= 640 * (with + 1) && n < 640 * (with + 2));
+        }
+    }
+
+    /// The same for 128 kbps packets (two copies), packets of the sizes a
+    /// variable bitrate makes, and station changes in the middle: what
+    /// [`Copies`] says went with each packet is what the datagram holds
+    #[test]
+    fn on_a_real_call_the_copies_counted_are_the_copies_sent() {
+        let mut call = Loop::new();
+        let mut sizes = vec![320; 20];
+        sizes.extend([300, 501, 280, 450, 330, 501, 501, 501, 501, 290]);
+        sizes.extend([640; 20]);
+        sizes.extend([320; 20]);
+        // Silence in a high quality stream, and what a variable 256 kbps
+        // would make
+        sizes.extend([640, 640, 3, 3, 3, 3, 640, 640, 990, 640, 640, 800, 640]);
+        let datagrams = call.play(&sizes);
+        assert_eq!(datagrams.len(), sizes.len());
+        let mut copies = Copies::default();
+        let mut history: Vec<usize> = Vec::new();
+        for (i, (&len, &datagram)) in sizes.iter().zip(&datagrams).enumerate() {
+            let (with, _) = copies.sent(len);
+            // The copies that went, nearest first
+            let earlier: usize = RED_DISTANCES
+                .iter()
+                .filter_map(|&d| history.len().checked_sub(d as usize))
+                .map(|at| history[at])
+                .take(with)
+                .sum();
+            let payload = len + 1 + earlier + 4 * with;
+            assert!(payload <= RED_ROOM, "packet {i}: {payload} bytes");
+            assert!(
+                datagram <= MTU,
+                "packet {i}: a datagram of {datagram} bytes"
+            );
+            // RTP header (12 bytes and its extensions) and SRTP tag: under
+            // 70 bytes; a copy more or less would be at least 7 off (the
+            // smallest packet here and its header)
+            let around = datagram - payload;
+            assert!(
+                (12..70).contains(&around),
+                "packet {i} ({len} bytes, {with} copies): datagram {datagram}, payload {payload}"
+            );
+            history.push(len);
+        }
+        assert_eq!(call.got, sizes, "the phone got every packet");
     }
 
     #[test]

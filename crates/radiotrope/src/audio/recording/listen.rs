@@ -5,8 +5,8 @@
 //! encoder thread turns it into Opus packets for WebRTC at a fixed rate, and
 //! hands each packet to every listener, so the format never changes,
 //! whatever the station plays or how often it switches. Only the bitrate
-//! follows the station (see [`listen_opus_kbps`]); Opus packets carry their
-//! own size, so a phone needs no notice.
+//! follows the station (see [`listen_opus_kbps`]), also in the middle of a
+//! call; Opus packets carry their own size, so a phone needs no notice.
 //!
 //! The stream never has holes. When no audio comes (stopped, buffering,
 //! switching station), silence takes over [`SILENCE_AFTER`] after the last
@@ -47,18 +47,34 @@ use crate::config::sound::FADE_OUT_MS;
 /// Channels of the stream
 pub const LISTEN_CHANNELS: u16 = 2;
 
+/// Bitrate of the Opus packets for the best stations, in kbps: "high
+/// quality". The phone hears the station after two lossy codecs (the
+/// station's own, then Opus), and at 160 kbps the second one left a trace in
+/// the treble of a 320 kbps station (cymbals, "s" sounds, the width of the
+/// top end). At 256 kbps what the phone gets measured within about 1 dB of
+/// the station itself.
+pub const LISTEN_HIGH_KBPS: u32 = 256;
+
+/// From this bitrate on, in kbps, the packets are all the same size
+/// (constant bitrate) and each carries one copy of an earlier packet, not
+/// two (see `remote/webrtc.rs`). Two packets of 256 kbps (640 bytes each)
+/// fit in one network packet, three don't; and only a constant bitrate keeps
+/// every packet at 640 bytes, so the copy always fits (a variable one makes
+/// packets of up to 990 bytes, and the copy was left out of 4 to 15 % of
+/// them). Constant measured as clean as variable at these bitrates.
+pub const LISTEN_ONE_COPY_FROM_KBPS: u32 = 192;
+
 /// Bitrate of the Opus packets, in kbps (48 kHz stereo), for a station
-/// sending `station_kbps`. Opus needs fewer bits than MP3 or AAC for the
-/// same sound, and the phone can't hear more than the station sends, so
-/// 160 kbps covers the best stations, and one we know nothing about.
-/// Low-bitrate stations get 128 too, not less: HE-AAC at 32 kbps still
-/// sounds full-band, and Opus at 96 kbps measured clearly further from it.
-/// Not more than 160: with RED each packet carries two earlier ones as well
-/// (see `remote/webrtc.rs`), and at 192 kbps or more they no longer fit.
+/// sending `station_kbps`. A station over 128 kbps, and one we know nothing
+/// about (HLS stations, files), gets [`LISTEN_HIGH_KBPS`]. The others get
+/// 128: the phone can't hear more than the station sends, and Opus needs
+/// fewer bits than MP3 or AAC for the same sound. Not less for low-bitrate
+/// stations either: HE-AAC at 32 kbps still sounds full-band, and Opus at
+/// 96 kbps measured clearly further from it.
 pub fn listen_opus_kbps(station_kbps: Option<u32>) -> u32 {
     match station_kbps {
         Some(1..=128) => 128,
-        Some(129..) | Some(0) | None => 160,
+        Some(129..) | Some(0) | None => LISTEN_HIGH_KBPS,
     }
 }
 
@@ -76,6 +92,14 @@ pub const MAX_LISTENERS: usize = 4;
 /// and one that is a little late shouldn't be pushed back by silence. A
 /// wait this short the phone rides out without making anything up.
 const SILENCE_AFTER: Duration = Duration::from_millis(40);
+
+/// Packets of silence after which silence is no longer sent at a constant
+/// bitrate (1 s). Not from the first: the encoder still holds the end of
+/// the sound, and its filter against DC rings on for about 0.6 s, which to
+/// it is sound, not silence. A variable bitrate spends up to 1014 bytes on
+/// a packet of that (measured), and the copy of a packet that big doesn't
+/// fit beside the next one.
+const QUIET_AFTER: u32 = 50;
 
 /// How often the encoder looks at the clock while no audio comes (well
 /// within a packet, so silence is always queued before it is due)
@@ -386,6 +410,11 @@ impl ListenStream {
     pub fn try_recv(&self) -> Result<Arc<[u8]>, crossbeam_channel::TryRecvError> {
         self.rx.try_recv()
     }
+
+    /// Bitrate the Opus packets have now, in kbps (see [`Listen::opus_kbps`])
+    pub fn opus_kbps(&self) -> u32 {
+        self.listen.opus_kbps()
+    }
 }
 
 impl Drop for ListenStream {
@@ -411,10 +440,16 @@ struct Encoders {
     opus: Option<OpusPackets>,
     /// Bitrate `opus` was last set to
     kbps: u32,
+    /// Whether `opus` was last set to a constant bitrate
+    constant: bool,
 }
 
 impl Encoders {
-    /// Encode `samples` for the listeners of `shared`, as of `now`
+    /// Encode `samples` for the listeners of `shared`, as of `now`.
+    /// `quiet` is for silence that has gone on for [`QUIET_AFTER`]: it is
+    /// never sent at a constant bitrate, so a stopped player sends a few
+    /// bytes per packet, not 256 kbps of nothing.
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         shared: &ListenShared,
@@ -423,6 +458,7 @@ impl Encoders {
         sample_rate: u32,
         channels: u16,
         samples: &[f32],
+        quiet: bool,
     ) {
         let listening = !shared
             .listeners
@@ -436,11 +472,13 @@ impl Encoders {
         }
         let kbps =
             listen_opus_kbps(Some(shared.station_kbps.load(Ordering::Relaxed)).filter(|&k| k > 0));
+        let constant = kbps >= LISTEN_ONE_COPY_FROM_KBPS && !quiet;
         if self.opus.is_none() {
             match OpusPackets::new(LISTEN_CHANNELS, kbps) {
                 Ok(encoder) => {
                     self.opus = Some(encoder);
                     self.kbps = kbps;
+                    self.constant = false;
                 }
                 Err(e) => fail(shared, &e),
             }
@@ -449,6 +487,10 @@ impl Encoders {
             if self.kbps != kbps {
                 encoder.set_bitrate(kbps);
                 self.kbps = kbps;
+            }
+            if self.constant != constant {
+                encoder.set_constant(constant);
+                self.constant = constant;
             }
             let sent = encoder.encode(sample_rate, channels, samples, |packet| {
                 pacer.push(packet.into(), now)
@@ -509,6 +551,8 @@ struct Stream {
     last_audio: Instant,
     /// Whether silence has taken over since
     silent: bool,
+    /// Packets of silence since the last audio
+    silent_packets: u32,
     /// 20 ms of silence at 48 kHz (no resampling, so no delay)
     silence: Vec<f32>,
 }
@@ -522,6 +566,7 @@ impl Stream {
             ready: Vec::new(),
             last_audio: now,
             silent: false,
+            silent_packets: 0,
             silence: vec![0.0; LISTEN_OPUS_FRAME * usize::from(LISTEN_CHANNELS)],
         }
     }
@@ -552,9 +597,11 @@ impl Stream {
                 pcm.sample_rate,
                 pcm.channels,
                 &pcm.samples,
+                false,
             );
             self.last_audio = now;
             self.silent = false;
+            self.silent_packets = 0;
         }
         if self.silence_due(now) {
             // One packet at a time, queued while the last one plays: the
@@ -566,8 +613,10 @@ impl Stream {
                 LISTEN_OPUS_RATE,
                 LISTEN_CHANNELS,
                 &self.silence,
+                self.silent_packets >= QUIET_AFTER,
             );
             self.silent = true;
+            self.silent_packets = self.silent_packets.saturating_add(1);
         }
         self.pacer.send_due(now, send);
     }
@@ -814,17 +863,23 @@ mod tests {
 
     #[test]
     fn the_bitrate_follows_the_station() {
-        // Never below 128, never above 160
+        // 128 for stations up to 128 kbps, never less
         assert_eq!(listen_opus_kbps(Some(1)), 128);
         assert_eq!(listen_opus_kbps(Some(32)), 128);
         assert_eq!(listen_opus_kbps(Some(64)), 128);
         assert_eq!(listen_opus_kbps(Some(96)), 128);
         assert_eq!(listen_opus_kbps(Some(128)), 128);
-        assert_eq!(listen_opus_kbps(Some(129)), 160);
-        assert_eq!(listen_opus_kbps(Some(192)), 160);
-        assert_eq!(listen_opus_kbps(Some(320)), 160);
-        assert_eq!(listen_opus_kbps(Some(0)), 160);
-        assert_eq!(listen_opus_kbps(None), 160);
+        // High quality for the ones above, and the ones we know nothing
+        // about (HLS stations like BBC Radio 1 at 320 kbps)
+        assert_eq!(LISTEN_HIGH_KBPS, 256);
+        assert_eq!(listen_opus_kbps(Some(129)), 256);
+        assert_eq!(listen_opus_kbps(Some(192)), 256);
+        assert_eq!(listen_opus_kbps(Some(320)), 256);
+        assert_eq!(listen_opus_kbps(Some(0)), 256);
+        assert_eq!(listen_opus_kbps(None), 256);
+        // High quality is at a constant bitrate with one copy
+        const { assert!(LISTEN_HIGH_KBPS >= LISTEN_ONE_COPY_FROM_KBPS) };
+        assert!(listen_opus_kbps(Some(128)) < LISTEN_ONE_COPY_FROM_KBPS);
     }
 
     /// White noise, which takes every bit the encoder may spend
@@ -850,22 +905,60 @@ mod tests {
         let mut sizes = |kbps: Option<u32>| {
             listen.set_station_kbps(kbps);
             assert_eq!(listen.opus_kbps(), listen_opus_kbps(kbps));
+            assert_eq!(stream.opus_kbps(), listen_opus_kbps(kbps));
             for _ in 0..10 {
                 listen.submit(generation, 0, 48_000, 2, noise(&mut seed, 4800));
             }
             let got = read(&stream, 50, Duration::from_secs(5));
             assert_eq!(got.len(), 50);
             assert_packets(&got);
-            got[10..].iter().map(|p| p.len()).sum::<usize>() / 40
+            got[10..].iter().map(|p| p.len()).collect::<Vec<_>>()
         };
+        let average = |sizes: &[usize]| sizes.iter().sum::<usize>() / sizes.len();
         let low = sizes(Some(64));
         let high = sizes(Some(320));
         let mid = sizes(Some(128));
-        // 20 ms packets: 128 kbps is 320 bytes, 160 is 400
-        assert!((260..=370).contains(&low), "128 kbps: {low} bytes");
-        assert!((260..=370).contains(&mid), "128 kbps: {mid} bytes");
-        assert!((340..=480).contains(&high), "160 kbps: {high} bytes");
-        assert!(low < high && mid < high, "{low} {mid} {high}");
+        // 20 ms packets: 128 kbps is about 320 bytes, a little more or less
+        // with the sound
+        for (name, sizes) in [("low", &low), ("mid", &mid)] {
+            let bytes = average(sizes);
+            assert!((260..=370).contains(&bytes), "{name}: {bytes} bytes");
+        }
+        // 256 kbps is 640 bytes, and at a constant bitrate every packet is
+        // exactly that
+        assert!(high.iter().all(|&n| n == 640), "{high:?}");
+    }
+
+    /// A high quality station (here one of unknown bitrate) that pauses:
+    /// no packet is ever over 640 bytes, so its copy always fits beside the
+    /// next one (see `remote/webrtc.rs`), and the silence costs next to
+    /// nothing
+    #[test]
+    fn high_quality_packets_are_one_size_and_silence_stays_small() {
+        let mut sim = Sim::new();
+        sim.listen.set_station_kbps(None);
+        assert_eq!(sim.listen.opus_kbps(), LISTEN_HIGH_KBPS);
+        sim.play(1, secs(0.1), 2.0);
+        // Nothing from about 2.1 s to 5.1 s
+        sim.play(1, secs(5.1), 2.0);
+        sim.until(secs(9.0));
+        // The silence before the station started is a few bytes a packet
+        let first = sim.sent.iter().position(|&(_, n)| n == 640).unwrap();
+        let sizes: Vec<usize> = sim.sent[first..].iter().map(|&(_, n)| n).collect();
+        assert!(sizes.iter().all(|&n| n <= 640), "{sizes:?}");
+        let full = sizes.iter().filter(|&&n| n == 640).count();
+        let small = sizes.iter().filter(|&&n| n < 20).count();
+        // Sound or silence, nothing in between: 4 s of sound, a second of
+        // silence at full size after each stop, the rest (about 2 s and
+        // 1 s) small
+        assert_eq!(full + small, sizes.len(), "{sizes:?}");
+        assert!((290..=310).contains(&full), "{full} packets of 640 bytes");
+        assert!((120..=160).contains(&small), "{small} small packets");
+        // A station of 128 kbps gets packets that follow the sound
+        let mut sim = Sim::new();
+        sim.play(1, secs(0.1), 2.0);
+        sim.until(secs(2.0));
+        assert!(sim.sent.iter().all(|&(_, n)| n < 640));
     }
 
     #[test]
@@ -1102,6 +1195,9 @@ mod tests {
     impl Sim {
         fn new() -> Self {
             let listen = Listen::new();
+            // A station of 128 kbps: silence is small from its first packet
+            // (see QUIET_AFTER for the high quality ones)
+            listen.set_station_kbps(Some(128));
             let (tx, rx) = bounded(LISTENER_QUEUE);
             listen.lock_listeners().push(Listener {
                 id: 1,
