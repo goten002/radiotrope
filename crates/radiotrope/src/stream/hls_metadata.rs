@@ -32,21 +32,16 @@ pub fn looks_like_fmp4(data: &[u8]) -> bool {
     data.len() >= 8 && MP4_SEGMENT_BOXES.iter().any(|b| &data[4..8] == *b)
 }
 
-/// ID3 payloads of the ID3 `emsg` boxes at the top level of an fMP4 segment.
-pub fn fmp4_emsg_id3(data: &[u8]) -> Vec<&[u8]> {
-    let mut found = Vec::new();
+/// The boxes at the top level of an fMP4 segment: each one's type and body.
+/// Stops at the first box that doesn't fit in `data`.
+fn top_level_boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut pos = 0;
-    while data.len() - pos >= 8 {
-        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-        let box_type = &data[pos + 4..pos + 8];
-        let (header_len, size) = match size32 {
-            0 => (8, data.len() - pos),
+    std::iter::from_fn(move || {
+        let rest = data.get(pos..).filter(|rest| rest.len() >= 8)?;
+        let (header_len, size) = match u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) {
+            0 => (8, rest.len()),
             1 => {
-                if data.len() - pos < 16 {
-                    break;
-                }
-                let mut large = [0u8; 8];
-                large.copy_from_slice(&data[pos + 8..pos + 16]);
+                let large: [u8; 8] = rest.get(8..16)?.try_into().ok()?;
                 (
                     16,
                     u64::from_be_bytes(large).min(usize::MAX as u64) as usize,
@@ -54,17 +49,33 @@ pub fn fmp4_emsg_id3(data: &[u8]) -> Vec<&[u8]> {
             }
             n => (8, n as usize),
         };
-        if size < header_len || size > data.len() - pos {
-            break;
-        }
-        if box_type == b"emsg" {
-            if let Some(payload) = emsg_id3_payload(&data[pos + header_len..pos + size]) {
-                found.push(payload);
-            }
+        if size < header_len || size > rest.len() {
+            return None;
         }
         pos += size;
-    }
-    found
+        Some((&rest[4..8], &rest[header_len..size]))
+    })
+}
+
+/// ID3 payloads of the ID3 `emsg` boxes at the top level of an fMP4 segment.
+pub fn fmp4_emsg_id3(data: &[u8]) -> Vec<&[u8]> {
+    top_level_boxes(data)
+        .filter(|(box_type, _)| *box_type == b"emsg")
+        .filter_map(|(_, body)| emsg_id3_payload(body))
+        .collect()
+}
+
+/// Bytes of audio in an fMP4 segment: what its `mdat` boxes hold, without
+/// the boxes that describe it (`moof` with a size for every frame, `styp`,
+/// `emsg`, `sidx`; about 1 kbps, which is 4% of a 24 kbps AAC+ stream).
+/// `None` when the segment has no whole `mdat` box.
+pub fn fmp4_media_bytes(data: &[u8]) -> Option<usize> {
+    let mut boxes = top_level_boxes(data)
+        .filter(|(box_type, _)| *box_type == b"mdat")
+        .map(|(_, body)| body.len())
+        .peekable();
+    boxes.peek()?;
+    Some(boxes.sum())
 }
 
 /// The message data of an `emsg` box body if its scheme is ID3
@@ -251,6 +262,44 @@ mod tests {
         assert!(!looks_like_fmp4(b"ID3\x04\x00\x00\x00\x00\x00\x00"));
         assert!(!looks_like_fmp4(&[0xFF, 0xF1, 0x50, 0x80, 0, 0, 0, 0]));
         assert!(!looks_like_fmp4(b"moof"));
+    }
+
+    // --- fmp4_media_bytes ---
+
+    #[test]
+    fn media_bytes_are_what_the_mdat_boxes_hold() {
+        let segment = [
+            mp4_box(b"styp", b"msdh"),
+            emsg_v1(EMSG_ID3_SCHEME_AOM, &id3v2_song("Artist", "Song")),
+            mp4_box(b"moof", &[0; 200]),
+            mp4_box(b"mdat", &[0xAA; 5000]),
+            // A segment may hold several fragments
+            mp4_box(b"moof", &[0; 200]),
+            mp4_box(b"mdat", &[0xAA; 3000]),
+        ]
+        .concat();
+        assert_eq!(fmp4_media_bytes(&segment), Some(8000));
+
+        // An `mdat` that runs to the end of the segment (size 0)
+        let mut open_ended = mp4_box(b"moof", &[0; 20]);
+        open_ended.extend_from_slice(&[0, 0, 0, 0]);
+        open_ended.extend_from_slice(b"mdat");
+        open_ended.extend_from_slice(&[0xAA; 700]);
+        assert_eq!(fmp4_media_bytes(&open_ended), Some(700));
+    }
+
+    #[test]
+    fn media_bytes_are_unknown_without_a_whole_mdat() {
+        assert_eq!(fmp4_media_bytes(&[]), None);
+        assert_eq!(fmp4_media_bytes(&mp4_box(b"moof", &[0; 20])), None);
+        // Cut short: the `mdat` says more than there is
+        let segment = [mp4_box(b"moof", &[0; 20]), mp4_box(b"mdat", &[1; 100])].concat();
+        assert_eq!(fmp4_media_bytes(&segment[..segment.len() - 1]), None);
+        // Not MP4 at all
+        assert_eq!(
+            fmp4_media_bytes(&[0xFF, 0xF1, 0x50, 0x80, 0, 0x1F, 0xFC, 0, 0]),
+            None
+        );
     }
 
     // --- fmp4_emsg_id3 ---

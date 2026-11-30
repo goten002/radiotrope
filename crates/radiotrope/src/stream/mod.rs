@@ -14,6 +14,8 @@ use crate::error::{RadioError, Result};
 pub mod bitrate;
 pub mod buffer;
 pub mod cancel;
+#[cfg(test)]
+pub(crate) mod fmp4_fixture;
 pub mod hls;
 pub mod hls_metadata;
 pub mod icy;

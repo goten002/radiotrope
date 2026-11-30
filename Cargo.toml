@@ -98,3 +98,11 @@ i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
 # macOS menu bar (Slint) both set one. Remove with vendor/muda when muda
 # does this itself, or when only one of the two uses it.
 muda = { path = "vendor/muda" }
+# symphonia-common 0.6.1 with one change (vendor/README.md): an MP4 audio
+# track whose `esds` has no SLConfigDescriptor is read, not refused. HLS
+# stations with fMP4 (CMAF) segments send such tracks. Remove with
+# vendor/symphonia-common when Symphonia reads them itself. Cargo uses the
+# copy only while its version fits what the Symphonia crates ask for: when
+# updating Symphonia, follow vendor/symphonia-common/VENDORED.md (Cargo.lock
+# must list symphonia-common once, without a `source`).
+symphonia-common = { path = "vendor/symphonia-common" }

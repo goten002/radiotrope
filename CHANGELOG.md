@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Stations > Undo Favorites Import. The import dialog already shows what an import will do before it changes anything. Phones can still undo an import they sent.
 
 ### Fixed
+- HLS stations that send their audio as fragmented MP4 (fMP4, CMAF) now play when their stream leaves out a descriptor that most players never look at. All RadioMv stations were affected: they showed "Can't play this station: … missing sl config descriptor", and `radiotrope-probe` reported them as down. AAC and AAC+ play this way, and so do FLAC, Opus and MP3 in fMP4 (SomaFM's FLAC stream, for one).
+- An fMP4 HLS station no longer uses more memory the longer it plays (it grew by about 2 MB an hour, also on stations that played before, such as SomaFM's), and it keeps playing when the station changes its encoding in mid-stream.
+- HLS streams that keep all their segments in one file (`#EXT-X-BYTERANGE`) play each part once and in order. The whole file used to be downloaded as if it were one segment, with a bitrate in the thousands.
+- The bitrate of an fMP4 HLS station counts the audio alone, without the MP4 boxes around it. A stream in a format that can't be decoded says which: "Unsupported codec: AC-3" (also E-AC-3 and DTS), not "Audio".
 - HLS stations (BBC, Radio France and others) now show their bitrate: "AAC (HLS) · 320 kbps · 48 kHz · Stereo". It is measured from the stream itself, and so is the bitrate of any station whose server doesn't give one (shown after about 10 seconds of play). Phones listening and recordings set to Auto follow it.
 - Statistics: the data rate no longer jumps between 0 and several thousand kbps on HLS stations, or reads double the real rate. It is now a steady average, and the tile is named "Network Rate": what the station costs to receive, a little more than the audio's bitrate.
 - An HLS station that offers several qualities plays its best audio quality, not the first one listed (often the lowest).

@@ -16,7 +16,9 @@ use super::hls::{
     demux_ts_segment_with_metadata, detect_segment_format, is_valid_segment_uri,
     parse_hls_playlist, split_segment,
 };
-use super::hls_metadata::{extinf_titles, fmp4_emsg_id3, looks_like_fmp4, parse_extinf_title};
+use super::hls_metadata::{
+    extinf_titles, fmp4_emsg_id3, fmp4_media_bytes, looks_like_fmp4, parse_extinf_title,
+};
 use super::id3::test_util::{frame, id3v1_song, id3v2_song, id3v2_tag};
 use super::id3::{id3v2_tag_len, parse_id3v1, parse_id3v2, parse_id3v2_payload, Id3Scanner};
 use super::metadata::{decode_html_references, extract_icy_title_as, StationText, StreamMetadata};
@@ -299,8 +301,51 @@ proptest! {
             parse_id3v2_payload(payload);
         }
         looks_like_fmp4(&data);
+        // Never more audio than there are bytes
+        prop_assert!(fmp4_media_bytes(&data).unwrap_or(0) <= data.len());
         split_segment(&data, true);
     }
+
+    #[test]
+    fn fmp4_restart_points_never_panic(
+        data in damaged(fmp4_stream_seeds()),
+        every in 1u32..4,
+        step in 1usize..40,
+    ) {
+        use crate::audio::fmp4_restart::Fmp4Restarts;
+        use std::io::Read;
+
+        // The stream ends, whatever its boxes say, and nothing of it is
+        // lost: what is read up to the first restart point is its start,
+        // and no less is read in all than there was
+        let mut reader = Fmp4Restarts::every(std::io::Cursor::new(data.clone()), every);
+        let mut buf = vec![0; step];
+        let (mut read, mut first_part) = (Vec::new(), None);
+        loop {
+            match reader.read(&mut buf).unwrap() {
+                0 => {
+                    first_part.get_or_insert(read.len());
+                    if !reader.resume() {
+                        break;
+                    }
+                }
+                n => read.extend_from_slice(&buf[..n]),
+            }
+            prop_assert!(read.len() <= (data.len() + 16).pow(2));
+        }
+        prop_assert!(read.len() >= data.len());
+        prop_assert!(data.starts_with(&read[..first_part.unwrap_or(0)]));
+    }
+}
+
+/// fMP4 streams as the decoder gets them: an init segment, then fragments
+fn fmp4_stream_seeds() -> Vec<Vec<u8>> {
+    let init = [mp4_box(b"ftyp", b"iso6cmfc"), mp4_box(b"moov", &[1; 40])].concat();
+    let fragment = [mp4_box(b"styp", b"msdhmsix"), fmp4_seeds().remove(1)].concat();
+    vec![
+        [init.clone(), fragment.repeat(4)].concat(),
+        [init.clone(), fragment.clone(), init, fragment.repeat(2)].concat(),
+    ]
 }
 
 // --- ID3 ---
