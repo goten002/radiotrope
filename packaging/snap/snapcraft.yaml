@@ -53,11 +53,14 @@ layout:
     bind: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/pulseaudio
 
 # snapcraft's library check only sees what the programs link. winit loads
-# libxkbcommon-x11 at run time (X11 sessions), so it is used, not left over.
+# libxkbcommon at run time, and libxkbcommon-x11 (which needs libxcb-xkb) in
+# X11 sessions, so the three are used, not left over.
 lint:
   ignore:
     - library:
+        - usr/lib/*/libxkbcommon.so*
         - usr/lib/*/libxkbcommon-x11.so*
+        - usr/lib/*/libxcb-xkb.so*
 
 apps:
   radiotrope:
