@@ -52,6 +52,16 @@ layout:
   /usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/pulseaudio:
     bind: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/pulseaudio
 
+# snapcraft's library check only sees what the programs link. winit loads
+# libxkbcommon at run time, and libxkbcommon-x11 (which needs libxcb-xkb) in
+# X11 sessions, so the three are used, not left over.
+lint:
+  ignore:
+    - library:
+        - usr/lib/*/libxkbcommon.so*
+        - usr/lib/*/libxkbcommon-x11.so*
+        - usr/lib/*/libxcb-xkb.so*
+
 apps:
   radiotrope:
     command: usr/bin/radiotrope
@@ -158,3 +168,6 @@ parts:
       - -usr/lib/*/pkgconfig
       - -usr/share/man
       - -usr/share/lintian
+      # libpulse0's simple API, which nothing here uses (ALSA's PulseAudio
+      # plugin links libpulse itself)
+      - -usr/lib/*/libpulse-simple.so*

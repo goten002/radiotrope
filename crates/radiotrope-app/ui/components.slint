@@ -303,6 +303,9 @@ export global TextUtil {
     // Sizing a label to this keeps it from shifting as a counter ticks,
     // since Inter's digits have different widths.
     pure callback steady-digits(string) -> string;
+    // The text without its last character: the on-screen keyboard's
+    // Backspace (Slint can't cut a string)
+    pure callback drop-last(string) -> string;
 }
 
 export enum ChipVariant { neutral, accent, danger, success, warning }

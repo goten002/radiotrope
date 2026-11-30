@@ -825,8 +825,9 @@ fn bring_to_front(window: &slint::Window) {
 
 /// Text helpers the UI calls back into
 fn setup_text_util(ui: &App) {
-    ui.global::<TextUtil>()
-        .on_steady_digits(|text| radiotrope_app::text::steady_digits(&text).into());
+    let text_util = ui.global::<TextUtil>();
+    text_util.on_steady_digits(|text| radiotrope_app::text::steady_digits(&text).into());
+    text_util.on_drop_last(|text| radiotrope_app::text::drop_last(&text).into());
 }
 
 /// What the window does when a phone changes the accent or the recording

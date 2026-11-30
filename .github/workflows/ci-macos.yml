@@ -15,6 +15,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # A warning from the Slint compiler (a deprecated property, an unused
+  # one...) fails the build here, in every job that compiles the UI. Local
+  # and package builds only print it.
+  SLINT_COMPILER_DENY_WARNINGS: 1
 
 concurrency:
   group: ci-macos-${{ github.ref }}
@@ -34,7 +38,7 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -228,14 +232,14 @@ jobs:
         if: success() || failure()
         run: |
           tar -C target/debug -czf radiotrope-macos-${{ matrix.arch }}.tar.gz radiotrope radiotrope-cli radiotrope-probe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: success() || failure()
         with:
           name: radiotrope-macos-${{ matrix.arch }}
           path: radiotrope-macos-${{ matrix.arch }}.tar.gz
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: success() || failure()
         with:
           name: macos-evidence-${{ matrix.arch }}

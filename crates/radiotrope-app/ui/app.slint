@@ -38,9 +38,10 @@ export { AboutInfo, Updates, StatsData, StreamHealth, Defaults, ViewOptions, Tex
 // Hands the window's corner shape to Theme.round-surfaces: a global
 // property can't take a binding from the window, but one linked to it
 // here can (a `changed` handler would miss what Rust sets before the
-// event loop runs)
+// event loop runs). `in-out`, as the property it is linked to: the two are
+// one property, so a plain `in` here would say less than what it is.
 component SurfaceCorners {
-    in property <bool> round <=> Theme.round-surfaces;
+    in-out property <bool> round <=> Theme.round-surfaces;
 }
 
 // A PlatformWindow is a Window; on macOS it has the system's menu bar
@@ -484,6 +485,14 @@ export component App inherits PlatformWindow {
     in-out property <string> filter-entries-text <=> browser-dialog.filter-text;
     in-out property <bool> filter-entries-loading <=> browser-dialog.filter-loading;
     in-out property <string> filter-entries-error <=> browser-dialog.filter-error;
+    // The picks of its side panel (wide windows): the countries and the
+    // genres with the most stations, loading or failed, and the request
+    // that fills them
+    in-out property <[FilterEntry]> top-countries <=> browser-dialog.top-countries;
+    in-out property <[FilterEntry]> top-genres <=> browser-dialog.top-genres;
+    in-out property <bool> top-filters-loading <=> browser-dialog.top-loading;
+    in-out property <string> top-filters-error <=> browser-dialog.top-error;
+    callback load-top-filters();
 
     // Equalizer proxy properties
     in-out property <bool> eq-enabled <=> eq-dialog.eq-enabled;
@@ -886,6 +895,7 @@ export component App inherits PlatformWindow {
                 sort-order-changed(order) => { root.search-order-changed(order); }
                 load-filter-entries(kind) => { root.load-filter-entries(kind); }
                 filter-filter-entries(text) => { root.filter-filter-entries(text); }
+                load-top-filters() => { root.load-top-filters(); }
                 load-more() => { root.load-more-stations(); }
                 retry() => { root.retry-browse(); }
                 station-selected(station) => { root.play-station(station); }

@@ -48,7 +48,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: version
         name: Version and tag agree
         env:
@@ -79,7 +79,7 @@ jobs:
             echo "Radiotrope $VERSION" > notes.md
           fi
           cat notes.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: notes.md
@@ -115,12 +115,12 @@ jobs:
       # RELEASING.md, "Signing the updates"). Empty until the owner adds it.
       UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
           path: files
           merge-multiple: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-notes
       - name: The probe's standalone archives are there
@@ -171,7 +171,7 @@ jobs:
         run: echo "::warning::UPDATE_SIGNING_KEY is not set, so the update files are not signed and the player will not install this release by itself (RELEASING.md, Signing the updates)"
       - name: Keep the files (dry run)
         if: env.MAKE_RELEASE != 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-files
           path: files/*
@@ -221,7 +221,7 @@ jobs:
     steps:
       - name: Tools
         run: pacman -Syu --noconfirm --needed git openssh pacman-contrib
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Push to the AUR
         run: |
           if [ -z "$AUR_SSH_KEY" ]; then

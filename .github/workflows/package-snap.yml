@@ -43,7 +43,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # snapcraft only finds snap/snapcraft.yaml in the project's folder
       - name: The project file where snapcraft looks
         run: mkdir -p snap && cp packaging/snap/snapcraft.yaml snap/
@@ -71,7 +71,7 @@ jobs:
           done
           echo "--- meta/snap.yaml"
           unsquashfs -cat "$SNAP_FILE" meta/snap.yaml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: snap-${{ matrix.arch }}
           path: ${{ steps.snap.outputs.snap }}
@@ -91,11 +91,11 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: Cargo.toml
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: snap-${{ matrix.arch }}
           path: dist
@@ -154,7 +154,7 @@ jobs:
       - name: No channel or no store login
         if: inputs.store-channel == '' || env.SNAPCRAFT_STORE_CREDENTIALS == ''
         run: echo "Skipped, no channel given or no SNAPCRAFT_STORE_CREDENTIALS secret"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         if: inputs.store-channel != '' && env.SNAPCRAFT_STORE_CREDENTIALS != ''
         with:
           name: snap-${{ matrix.arch }}

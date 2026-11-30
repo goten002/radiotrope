@@ -1537,7 +1537,8 @@ async fn a_modern_client_gets_the_versions_the_tools_in_order_and_cache_hints() 
         .unwrap()
         .contains("never change or read the player's settings"));
     // Both hints are required on discover and on lists
-    assert!(result["ttlMs"].is_u64(), "{result}");
+    // Neither changes while the player runs: good for five minutes
+    assert_eq!(result["ttlMs"], 300_000, "{result}");
     assert!(result["cacheScope"].is_string(), "{result}");
 
     let list = s.modern("tools/list", json!({})).await;
@@ -1547,7 +1548,7 @@ async fn a_modern_client_gets_the_versions_the_tools_in_order_and_cache_hints() 
     sorted.sort_unstable();
     assert_eq!(names, sorted, "tools are listed in a fixed order");
     assert_eq!(list["result"]["resultType"], "complete");
-    assert!(list["result"]["ttlMs"].is_u64(), "{list}");
+    assert_eq!(list["result"]["ttlMs"], 300_000, "{list}");
     // The list holds nothing personal: any client may keep it
     assert_eq!(list["result"]["cacheScope"], "public");
 

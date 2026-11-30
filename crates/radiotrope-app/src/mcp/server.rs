@@ -8,16 +8,20 @@
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    ExtensionCapabilities, Implementation, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
-    ServerConfig,
+    CacheScope, CallToolRequestParams, CallToolResponse, DiscoverResult, ExtensionCapabilities,
+    Implementation, ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResultType,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::{tool_handler, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 
 use crate::app::state::{AppCommand, AppSnapshot};
 use radiotrope_app::data::favorites::FavoritesManager;
+
+use radiotrope_app::config::mcp::TOOL_LIST_TTL;
 
 use super::tools::RadioTools;
 use super::widget;
@@ -76,16 +80,18 @@ impl ServerHandler for RadioTools {
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
+        self.note_request(&context);
         Ok(ListResourcesResult::with_all_items(widget::resources()))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        self.note_request(&context);
         match widget::read(&request.uri) {
             Some(page) => Ok(ReadResourceResult::new(vec![page]).into()),
             None => Err(McpError::resource_not_found(
@@ -93,6 +99,57 @@ impl ServerHandler for RadioTools {
                 Some(serde_json::json!({"uri": request.uri})),
             )),
         }
+    }
+
+    // The tool requests are written out here, not left to `tool_handler`,
+    // for two things it doesn't do: each counts its agent for the agents
+    // chip, as the card's two requests above do (a 2026-07-28 client is
+    // known by nothing else), and discover and the tool list say how long
+    // they may be kept.
+
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, rmcp::ErrorData> {
+        self.note_request(&context);
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(TOOL_LIST_TTL.as_millis() as u64))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, rmcp::ErrorData> {
+        self.note_request(&context);
+        // Older clients don't know the cache hints and get none
+        let modern = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools: self.tool_router.list_all(),
+            meta: None,
+            next_cursor: None,
+            // The list is the same for everyone and for as long as the
+            // player runs: any client may keep it for a while
+            ttl_ms: modern.then_some(TOOL_LIST_TTL.as_millis() as u64),
+            cache_scope: modern.then_some(CacheScope::Public),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        self.note_request(&context);
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
     }
 
     // Older clients name themselves once, in initialize

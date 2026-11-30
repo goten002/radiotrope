@@ -30,6 +30,10 @@ fn main() {
                 .into_iter()
                 .collect(),
         );
+    // CI sets SLINT_COMPILER_DENY_WARNINGS, which makes slint-build fail on
+    // a warning. slint-build does not tell cargo that it reads it, so a
+    // cached build would not notice the setting.
+    println!("cargo:rerun-if-env-changed=SLINT_COMPILER_DENY_WARNINGS");
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
     generate_flags();

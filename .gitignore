@@ -26,6 +26,9 @@ target/
 docs/
 pkg/
 
+# The tree the deb and rpm are made from (packaging/linux/dist.sh)
+/dist-stage/
+
 # Embedded (Yocto / Raspberry Pi) build output; the layer, the kas file and
 # the WiFi and keyboard sources are tracked
 build/
