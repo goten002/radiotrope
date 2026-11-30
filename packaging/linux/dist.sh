@@ -43,8 +43,10 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 
 # The installed tree under /usr. The deb and rpm metadata in
-# crates/radiotrope-app/Cargo.toml take their files from here.
-STAGE=target/dist-stage
+# crates/radiotrope-app/Cargo.toml take their files from here. Not under
+# target/: cargo-deb takes a path with /target/ in it for something cargo
+# builds, and warns that it will not build it.
+STAGE=dist-stage
 rm -rf "$STAGE"
 make install DESTDIR="$ROOT/$STAGE" PREFIX=/usr
 gzip -9nf "$STAGE"/usr/share/man/man1/*.1

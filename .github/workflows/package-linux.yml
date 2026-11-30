@@ -46,7 +46,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: version
         name: Version from Cargo.toml
         env:
@@ -78,7 +78,7 @@ jobs:
     steps:
       - name: Git, for the checkout
         run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build dependencies
         run: packaging/linux/build-deps.sh
       - uses: dtolnay/rust-toolchain@stable
@@ -125,12 +125,12 @@ jobs:
           rm probe.bin
           echo "--- AppImage update information"
           "dist/Radiotrope-$VERSION-$ARCH.AppImage" --appimage-updateinformation
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-probe-linux-${{ matrix.arch }}
           path: probe/*
@@ -154,7 +154,7 @@ jobs:
     env:
       BUNDLE: Radiotrope-${{ needs.version.outputs.version }}-${{ matrix.arch }}.flatpak
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the bundle
         run: packaging/flatpak/build.sh .
       - name: Install the bundle and start the programs
@@ -171,7 +171,7 @@ jobs:
           if flatpak run --command=radiotrope-probe app.radiotrope.Radiotrope --version; then
             echo "::error::The Flatpak has the probe in it"; exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-flatpak-${{ matrix.arch }}
           path: ${{ env.BUNDLE }}
@@ -193,7 +193,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist
@@ -224,7 +224,7 @@ jobs:
           for p in radiotrope radiotrope-cli; do
             test "$(tarball/bin/$p --version)" = "$p $VERSION"
           done
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-probe-linux-${{ matrix.arch }}
           path: probe
@@ -261,7 +261,7 @@ jobs:
       - name: Tools
         run: |
           if command -v dnf >/dev/null; then dnf install -y tar gzip; else zypper --non-interactive install tar gzip; fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist
@@ -300,7 +300,7 @@ jobs:
     steps:
       - name: System libraries
         run: ${{ matrix.deps }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-${{ matrix.arch }}
           path: dist
@@ -332,7 +332,7 @@ jobs:
     steps:
       - name: Tools and build dependencies
         run: pacman -Syu --noconfirm --needed git namcap cargo cmake alsa-lib fontconfig hicolor-icon-theme libxkbcommon
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: A builder user (makepkg refuses root)
         run: |
           useradd -m builder
@@ -344,7 +344,10 @@ jobs:
           chown builder: packaging/arch/*.tar.gz
           cd packaging/arch
           sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD PKGBUILD-bin
-          su builder -c "makepkg --skipchecksums --noconfirm"
+          # The tarball's own sum, as `updpkgsums` writes it for a release
+          sum=$(sha256sum "radiotrope-$VERSION.tar.gz" | cut -d' ' -f1)
+          sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
+          su builder -c "makepkg --noconfirm"
       - name: namcap (radiotrope)
         run: |
           cd packaging/arch
@@ -361,7 +364,7 @@ jobs:
           done
           if command -v radiotrope-probe; then echo "::error::The package has the probe in it"; exit 1; fi
           pacman -R --noconfirm radiotrope
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-linux-x86_64
           path: dist
@@ -370,7 +373,9 @@ jobs:
           cp dist/radiotrope-"$VERSION"-linux-x86_64.tar.gz packaging/arch/
           chown -R builder: packaging/arch
           cd packaging/arch
-          su builder -c "makepkg -C -p PKGBUILD-bin --skipchecksums --noconfirm"
+          sum=$(sha256sum "radiotrope-$VERSION-linux-x86_64.tar.gz" | cut -d' ' -f1)
+          sed -i "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$sum')/" PKGBUILD-bin
+          su builder -c "makepkg -C -p PKGBUILD-bin --noconfirm"
           namcap PKGBUILD-bin
           namcap radiotrope-bin-"$VERSION"-*.pkg.tar.zst
       - name: Install radiotrope-bin and start the programs
