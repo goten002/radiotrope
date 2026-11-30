@@ -589,10 +589,17 @@ mod tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    /// A cache folder of this test's own. The process id is in its name:
+    /// the counter and the thread id are the same in another run of the
+    /// tests going on at the same time (another checkout's, say), which
+    /// then emptied this folder or left its logo in it.
     fn temp_cache() -> ImageCache {
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let thread_id = std::thread::current().id();
-        let dir = temp_dir().join(format!("radiotrope_logo_test_{}_{:?}", id, thread_id));
+        let dir = temp_dir().join(format!(
+            "radiotrope_logo_test_{}_{}",
+            std::process::id(),
+            id
+        ));
         // Clean up any existing directory from previous runs
         let _ = std::fs::remove_dir_all(&dir);
         ImageCache::with_dir(dir).unwrap()
