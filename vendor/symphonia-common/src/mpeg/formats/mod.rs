@@ -4,6 +4,10 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Modified by the Radiotrope project, 2026-11-30: `ESDescriptor::read` reads an ES descriptor
+// that has no SL config descriptor (the lines marked `Radiotrope:`). This file is otherwise as in
+// symphonia-common 0.6.1 and stays under the MPL 2.0.
 
 use symphonia_core::codecs::CodecId;
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
