@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 
@@ -36,18 +36,31 @@ pub(crate) fn setup(
         let order = order_code(order_of(&order));
         crate::window_settings::update_settings(|settings| settings.search_order = order.into());
     });
-    // Generation counter for browse logo fetches (to cancel stale requests)
-    let browse_logo_gen = Arc::new(AtomicU64::new(0));
-
-    // What the station browser shows, and how far "Load More" has paged
-    let browse_state = Arc::new(Mutex::new((BrowseQuery::default(), 0usize)));
+    // Bumped whenever the list on screen is replaced: a logo of the list
+    // before, loaded late, is dropped
+    let list_gen = Arc::new(AtomicU64::new(0));
 
     let row_logos = row_logos::RowLogos::start(
         ui.as_weak(),
         browse_logos,
         logo_service.clone(),
-        browse_logo_gen.clone(),
+        list_gen.clone(),
     );
+    let browse = Browse {
+        ui: ui.as_weak(),
+        state: Default::default(),
+        asked: Default::default(),
+        list: list_gen,
+        row_logos: row_logos.clone(),
+        favorites: favorites.clone(),
+    };
+    let worker = {
+        let browse = browse.clone();
+        SearchWorker::start(move |request, results| {
+            let browse = browse.clone();
+            crate::ui_thread::post(move || show_answer(&browse, &request, results));
+        })
+    };
     {
         let row_logos = row_logos.clone();
         let ctx = ctx.clone();
@@ -60,14 +73,11 @@ pub(crate) fn setup(
         });
     }
     {
-        let row_logos = row_logos.clone();
-        let ctx = ctx.clone();
-        let state = browse_state.clone();
-        let gen = browse_logo_gen.clone();
+        let browse = browse.clone();
         ui.on_browse_closed(move || {
-            if let Some(ui) = ctx.ui.upgrade() {
-                row_logos.release(&ui);
-                shorten_closed_list(&ui, &state, &gen);
+            if let Some(ui) = browse.ui.upgrade() {
+                browse.row_logos.release(&ui);
+                shorten_closed_list(&ui, &browse);
                 row_logos::return_freed_memory();
             }
         });
@@ -76,10 +86,7 @@ pub(crate) fn setup(
     // search-stations callback: a name query within the filters, in an
     // order (nothing given shows the most played stations)
     {
-        let state = browse_state.clone();
-        let gen = browse_logo_gen.clone();
-        let row_logos = row_logos.clone();
-        let ctx = ctx.clone();
+        let (browse, worker) = (browse.clone(), worker.clone());
         ui.on_search_stations(move |query, country, genre, order| {
             let query = BrowseQuery {
                 name: query.trim().to_string(),
@@ -87,71 +94,50 @@ pub(crate) fn setup(
                 genre: genre.to_string(),
                 order: order_of(&order),
             };
-            start_browse(&ctx.ui, &state, &gen, &row_logos, &ctx.favorites, query);
+            start_browse(&browse, &worker, query);
         });
     }
 
     // load-more-stations callback
     {
-        let ui_weak = ui.as_weak();
-        let state = browse_state.clone();
-        let gen = browse_logo_gen.clone();
-        let row_logos = row_logos.clone();
-        let favs = favorites.clone();
+        let (browse, worker) = (browse.clone(), worker.clone());
         ui.on_load_more_stations(move || {
+            let Some(ui) = browse.ui.upgrade() else {
+                return;
+            };
+            // The list is about to be replaced: its next page is not wanted
+            if ui.get_search_loading() {
+                ui.set_search_loading_more(false);
+                return;
+            }
             // The offset moves on only once the page is in the list, so a
             // list put aside meanwhile keeps the offset of the rows it holds
             let (query, offset) = {
-                let s = lock(&state);
+                let s = lock(&browse.state);
                 (s.0.clone(), s.1 + SEARCH_PAGE_SIZE)
             };
-            let my_gen = gen.load(Ordering::Relaxed);
-            let ui_weak = ui_weak.clone();
-            let gen = gen.clone();
-            let row_logos = row_logos.clone();
-            let favs = favs.clone();
-            let state = state.clone();
-            std::thread::Builder::new()
-                .name("load-more".into())
-                .spawn(move || {
-                    let results = fetch_browse_page(&query, offset);
-                    crate::ui_thread::post(move || {
-                        let Some(ui) = ui_weak.upgrade() else { return };
-                        // A new search or the other mode's list replaced this
-                        // one meanwhile (and cleared its loading mark)
-                        if gen.load(Ordering::Relaxed) != my_gen {
-                            return;
-                        }
-                        ui.set_search_loading_more(false);
-                        match results {
-                            Ok(results) => {
-                                lock(&state).1 = offset;
-                                show_browse_results(&ui, results, true, &favs, &row_logos)
-                            }
-                            // The offset stayed, so the retry asks for this page again
-                            Err(e) => show_browse_error(&ui, &e),
-                        }
-                    });
-                })
-                .ok();
+            worker.ask(PageRequest {
+                query,
+                offset,
+                asked: browse.asked.load(Ordering::Relaxed),
+            });
         });
     }
 
     // Try the failed browser request again: the first page, or the next one
     {
-        let state = browse_state.clone();
-        let gen = browse_logo_gen.clone();
-        let row_logos = row_logos.clone();
-        let ctx = ctx.clone();
+        let (browse, worker) = (browse.clone(), worker.clone());
         ui.on_retry_browse(move || {
-            let Some(ui) = ctx.ui.upgrade() else { return };
+            let Some(ui) = browse.ui.upgrade() else {
+                return;
+            };
             if ui.get_search_loading() || ui.get_search_loading_more() {
                 return;
             }
             ui.set_search_error(Default::default());
             if ui.get_search_results().row_count() == 0 {
-                let query = lock(&state).0.clone();
-                start_browse(&ctx.ui, &state, &gen, &row_logos, &ctx.favorites, query);
+                let query = lock(&browse.state).0.clone();
+                start_browse(&browse, &worker, query);
             } else {
                 ui.set_search_loading_more(true);
                 ui.invoke_load_more_stations();
@@ -286,15 +272,17 @@ const CLOSED_LIST_ROWS: usize = 3 * SEARCH_PAGE_SIZE;
 /// The dialog closed. It opens again on the list it had, at the place it
 /// was scrolled to; a list paged far down would hold memory for as long as
 /// the app runs, so a long one goes back to its first page, at the top.
-fn shorten_closed_list(ui: &App, state: &Mutex<(BrowseQuery, usize)>, gen: &AtomicU64) {
+fn shorten_closed_list(ui: &App, browse: &Browse) {
     let results = ui.get_search_results();
-    if results.row_count() <= CLOSED_LIST_ROWS {
+    // Another list is on its way and replaces this one whole
+    if results.row_count() <= CLOSED_LIST_ROWS || ui.get_search_loading() {
         return;
     }
     let first_page: Vec<BrowseStation> = results.iter().take(SEARCH_PAGE_SIZE).collect();
     // A page on its way belongs after the rows let go: it is dropped
-    gen.fetch_add(1, Ordering::Relaxed);
-    lock(state).1 = 0;
+    browse.asked.fetch_add(1, Ordering::Relaxed);
+    browse.list.fetch_add(1, Ordering::Relaxed);
+    lock(&browse.state).1 = 0;
     ui.set_search_loading_more(false);
     ui.set_browse_scroll(0.0);
     ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(vec![
@@ -309,8 +297,9 @@ fn shorten_closed_list(ui: &App, state: &Mutex<(BrowseQuery, usize)>, gen: &Atom
 }
 
 /// How long the countries and genres are shown as loaded, before the
-/// directory is asked for them again (its lists change by the day)
-const FILTER_LISTS_FRESH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// directory is asked for them again when a list or the side panel opens.
+/// The one place that sets it.
+const FILTER_LISTS_FRESH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 thread_local! {
     /// The countries and genres are being asked for
@@ -449,64 +438,145 @@ pub(crate) fn use_directory(directory: RadiotropeProvider) {
     *lock(&DIRECTORY) = Some(Arc::new(directory));
 }
 
-/// Replace the browser list with the first page of `query`, fetched in the
-/// background. Results of an older request that finish later are dropped.
-fn start_browse(
-    ui_weak: &slint::Weak<App>,
-    state: &Arc<Mutex<(BrowseQuery, usize)>>,
-    gen: &Arc<AtomicU64>,
-    row_logos: &row_logos::RowLogos,
-    favs: &Arc<Mutex<FavoritesManager>>,
+/// What the Search Stations list is made of: what it lists, and where an
+/// answer of the directory goes
+#[derive(Clone)]
+struct Browse {
+    ui: slint::Weak<App>,
+    /// What is listed, and how far it has paged
+    state: Arc<Mutex<(BrowseQuery, usize)>>,
+    /// Bumped with every new search: the answer to an older one, and the
+    /// next page of its list, are dropped when they come
+    asked: Arc<AtomicU64>,
+    /// Bumped whenever the list on screen is replaced (the rows' logos)
+    list: Arc<AtomicU64>,
+    row_logos: row_logos::RowLogos,
+    favorites: Arc<Mutex<FavoritesManager>>,
+}
+
+/// A page of a list, to ask the directory for
+struct PageRequest {
     query: BrowseQuery,
-) {
-    *lock(state) = (query.clone(), 0);
-    let my_gen = gen.fetch_add(1, Ordering::Relaxed) + 1;
-    // Clear old results immediately
-    if let Some(ui) = ui_weak.upgrade() {
-        ui.set_search_results(ModelRc::default());
-        ui.set_browse_logos(ModelRc::default());
-        ui.set_has_more(false);
+    offset: usize,
+    /// The search it belongs to ([`Browse::asked`] when it was made)
+    asked: u64,
+}
+
+/// The one thread that asks the directory for stations. When it is free it
+/// takes the newest request: one replaced while it waited is never sent.
+/// The HTTP client can't be stopped midway, so a directory that hangs
+/// holds this one thread until its timeout, not a thread for every filter
+/// changed meanwhile.
+#[derive(Clone, Default)]
+struct SearchWorker {
+    newest: Arc<(Mutex<Option<PageRequest>>, Condvar)>,
+}
+
+impl SearchWorker {
+    /// Start the thread, which waits until there is a request. `answer`
+    /// runs on it with each request sent and what the directory said.
+    fn start(
+        answer: impl Fn(PageRequest, radiotrope_app::error::Result<SearchResults>) + Send + 'static,
+    ) -> Self {
+        let this = Self::default();
+        let newest = this.newest.clone();
+        std::thread::Builder::new()
+            .name("station-browse".into())
+            .spawn(move || {
+                let (lock, ready) = &*newest;
+                loop {
+                    let request = {
+                        let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(request) = waiting.take() {
+                                break request;
+                            }
+                            waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let results = fetch_browse_page(&request.query, request.offset);
+                    answer(request, results);
+                }
+            })
+            .ok();
+        this
+    }
+
+    /// Ask for a page, in place of a request still waiting
+    fn ask(&self, request: PageRequest) {
+        let (lock, ready) = &*self.newest;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+        ready.notify_one();
+    }
+}
+
+/// Replace the browser list with the first page of `query`, fetched in the
+/// background. The list on screen stays until the answer comes. The answer
+/// to an older request that comes later is dropped.
+fn start_browse(browse: &Browse, worker: &SearchWorker, query: BrowseQuery) {
+    *lock(&browse.state) = (query.clone(), 0);
+    let asked = browse.asked.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(ui) = browse.ui.upgrade() {
         ui.set_search_error(Default::default());
         ui.set_search_loading(true);
         // A page still loading for the old list is dropped when it comes
         ui.set_search_loading_more(false);
     }
-    let ui_weak = ui_weak.clone();
-    let gen = gen.clone();
-    let row_logos = row_logos.clone();
-    let favs = favs.clone();
-    std::thread::Builder::new()
-        .name("station-browse".into())
-        .spawn(move || {
-            let results = fetch_browse_page(&query, 0);
-            crate::ui_thread::post(move || {
-                let Some(ui) = ui_weak.upgrade() else { return };
-                if gen.load(Ordering::Relaxed) != my_gen {
-                    return;
-                }
-                match results {
-                    Ok(results) => show_browse_results(&ui, results, false, &favs, &row_logos),
-                    Err(e) => show_browse_error(&ui, &e),
-                }
-                ui.set_search_loading(false);
-            });
-        })
-        .ok();
+    worker.ask(PageRequest {
+        query,
+        offset: 0,
+        asked,
+    });
+}
+
+/// The directory answered `request` (on the window's thread): show its
+/// page, unless a newer search was made meanwhile
+fn show_answer(
+    browse: &Browse,
+    request: &PageRequest,
+    results: radiotrope_app::error::Result<SearchResults>,
+) {
+    let Some(ui) = browse.ui.upgrade() else {
+        return;
+    };
+    if browse.asked.load(Ordering::Relaxed) != request.asked {
+        return;
+    }
+    if request.offset > 0 {
+        ui.set_search_loading_more(false);
+        match results {
+            Ok(results) => {
+                lock(&browse.state).1 = request.offset;
+                show_browse_results(&ui, results, true, browse);
+            }
+            // The offset stayed, so the retry asks for this page again
+            Err(e) => show_browse_error(&ui, &e),
+        }
+        return;
+    }
+    // The list on screen until now goes, with the logos on their way to it
+    browse.list.fetch_add(1, Ordering::Relaxed);
+    ui.set_browse_scroll(0.0);
+    match results {
+        Ok(results) => show_browse_results(&ui, results, false, browse),
+        Err(e) => {
+            ui.set_search_results(ModelRc::default());
+            ui.set_browse_logos(ModelRc::default());
+            ui.set_has_more(false);
+            ui.set_search_total(-1);
+            show_browse_error(&ui, &e);
+        }
+    }
+    ui.set_search_loading(false);
 }
 
 /// Show a page of browser results, appending to the list or replacing it,
 /// then load the logos of the rows on screen
-fn show_browse_results(
-    ui: &App,
-    results: SearchResults,
-    append: bool,
-    favs: &Arc<Mutex<FavoritesManager>>,
-    row_logos: &row_logos::RowLogos,
-) {
+fn show_browse_results(ui: &App, results: SearchResults, append: bool, browse: &Browse) {
     let mut new_items: Vec<BrowseStation> =
         results.stations.iter().map(station_to_browse).collect();
     {
-        let f = lock(favs);
+        let f = lock(&browse.favorites);
         for item in &mut new_items {
             item.is_favorite = browse_is_favorite(&f, item);
             if item.is_favorite {
@@ -521,9 +591,12 @@ fn show_browse_results(
         ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(no_logos))));
     }
     ui.set_has_more(results.has_more);
+    // "100 of 2,500 stations", when the directory says how many it has
+    let total = results.total.and_then(|total| i32::try_from(total).ok());
+    ui.set_search_total(total.unwrap_or(-1));
     ui.set_search_error(Default::default());
     BROWSE_FAILURES.set(0);
-    row_logos.refresh(ui);
+    browse.row_logos.refresh(ui);
 }
 
 /// Add a page to the end of the list on screen: the rows there stay as

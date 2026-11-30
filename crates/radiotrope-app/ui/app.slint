@@ -452,6 +452,14 @@ export component App inherits PlatformWindow {
     in-out property <string> search-error <=> browser-dialog.search-error;
     in-out property <int> search-retry-in <=> browser-dialog.retry-in;
     in-out property <bool> has-more <=> browser-dialog.has-more;
+    // How many stations the directory has for the search (-1: not said)
+    in property <int> search-total <=> browser-dialog.total;
+    out property <string> browse-count: browser-dialog.count-label;
+    // The keyboard's row in the results, whether they have the focus, and
+    // whether the line of a slow answer shows
+    out property <int> browse-active-row: browser-dialog.active-row;
+    out property <bool> browse-list-focused: browser-dialog.list-focused;
+    out property <bool> browse-reload-hint: browser-dialog.reload-hint;
     out property <bool> browse-open: browser-dialog.show-dialog;
     // How far the station browser's list is scrolled
     in-out property <length> browse-scroll <=> browser-dialog.list-scroll;

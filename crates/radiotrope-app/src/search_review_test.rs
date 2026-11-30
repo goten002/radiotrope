@@ -498,7 +498,8 @@ fn a_new_search_wins_over_an_older_one_that_answers_later() {
         .ui
         .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
     search.frame();
-    assert_eq!(search.rows(), 0, "the old list went at once");
+    assert_eq!(search.first_name(), "Station 1", "the old list stays");
+    assert!(search.ui.get_search_loading());
     search.search("fast");
     assert_eq!(search.first_name(), "fast 1");
     assert_eq!(search.directory.asked("q=slow"), 1);
@@ -695,6 +696,159 @@ fn nothing_found_and_a_short_list_end_the_list() {
     search.search("few");
     assert_eq!(search.rows(), 3);
     assert!(!search.ui.get_has_more());
+}
+
+#[test]
+fn the_list_stays_with_its_focus_until_the_new_one_comes() {
+    let mut search = Search::open_default();
+    search
+        .directory
+        .delay("q=slow", Duration::from_millis(3000));
+    // Into the list with the keyboard, and down it
+    for _ in 0..4 {
+        press(&search.ui, Key::DownArrow);
+        search.frame();
+    }
+    assert!(search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), 3);
+
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    for _ in 0..5 {
+        search.frame();
+    }
+    assert_eq!(search.rows(), 100, "the rows stay while it loads");
+    assert_eq!(search.first_name(), "Station 1");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    assert!(search.ui.get_browse_list_focused(), "and so does the focus");
+    assert_eq!(search.ui.get_browse_active_row(), 3);
+    assert!(!search.ui.get_browse_reload_hint(), "no line yet");
+    // The end of the old list asks for no page of the new one
+    press(&search.ui, Key::End);
+    search.frame();
+    assert_eq!(search.ui.get_browse_active_row(), 99);
+    assert!(!search.ui.get_search_loading_more());
+    // It takes a while: the line shows
+    for _ in 0..20 {
+        search.frame();
+    }
+    assert!(search.ui.get_search_loading(), "still on its way");
+    assert!(search.ui.get_browse_reload_hint());
+
+    search.frames_until("the new list", |ui| !ui.get_search_loading());
+    search.frame();
+    assert_eq!(search.first_name(), "slow 1");
+    assert_eq!(search.directory.asked("cursor="), 0);
+    assert_eq!(search.ui.get_browse_scroll(), 0.0, "from its top");
+    assert!(search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), 0);
+    assert!(!search.ui.get_browse_reload_hint());
+    // The keys still move in it
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    assert_eq!(search.ui.get_browse_active_row(), 1);
+    search.close();
+}
+
+#[test]
+fn a_list_that_goes_gives_its_focus_to_the_search_field() {
+    let mut search = Search::open_default();
+    for query in ["none", "failing"] {
+        search.search("");
+        assert_eq!(search.rows(), 100);
+        press(&search.ui, Key::DownArrow);
+        search.frame();
+        assert!(search.ui.get_browse_list_focused());
+
+        search
+            .directory
+            .failing
+            .store(query == "failing", Ordering::Relaxed);
+        search.search(query);
+        search.frame();
+        assert_eq!(search.rows(), 0, "{query}: nothing to list");
+        assert_eq!(search.ui.get_browse_count(), "");
+        assert!(!search.ui.get_browse_list_focused());
+        assert_eq!(search.ui.get_browse_active_row(), -1);
+        // The search field has it: what is typed there is searched for,
+        // and Esc closes
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "z".into() });
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "z".into() });
+        search.frame();
+        search.directory.failing.store(false, Ordering::Relaxed);
+        let before = search.directory.asked("q=z");
+        press(&search.ui, Key::Return);
+        search.frames_until("its search", |ui| !ui.get_search_loading());
+        assert_eq!(search.directory.asked("q=z"), before + 1, "{query}");
+    }
+    search.close();
+}
+
+#[test]
+fn the_count_says_how_many_the_directory_has() {
+    let mut search = Search::open_default();
+    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    search.next_page();
+    assert_eq!(search.ui.get_browse_count(), "200 of 2,500 stations");
+    // All of them listed
+    search.search("few");
+    assert_eq!(search.ui.get_browse_count(), "3 stations");
+    search.directory.stations.store(1, Ordering::Relaxed);
+    search.search("one");
+    assert_eq!(search.ui.get_browse_count(), "1 station");
+    search
+        .directory
+        .stations
+        .store(1_234_567, Ordering::Relaxed);
+    search.search("many");
+    assert_eq!(search.ui.get_browse_count(), "100 of 1,234,567 stations");
+    search.directory.stations.store(2005, Ordering::Relaxed);
+    search.search("some");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2,005 stations");
+    // A directory that doesn't say: as before
+    search.ui.set_search_total(-1);
+    assert_eq!(search.ui.get_browse_count(), "100+ stations");
+}
+
+#[test]
+fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
+    let mut search = Search::open_default();
+    search
+        .directory
+        .delay("q=hang", Duration::from_millis(2000));
+    // Five filters changed in a row while the first request hangs
+    for name in ["hang-a", "hang-b", "hang-c", "hang-d", "hang-e"] {
+        search
+            .ui
+            .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
+        search.frames_for(Duration::from_millis(80));
+    }
+    assert_eq!(
+        search.directory.asked("q=hang"),
+        1,
+        "one request waits on the directory, not five"
+    );
+    assert_eq!(search.first_name(), "Station 1", "the list stays meanwhile");
+    assert!(search.ui.get_search_loading());
+
+    search.frames_until("the newest", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "hang-e 1");
+    assert_eq!(search.directory.asked("q=hang-a"), 1);
+    assert_eq!(search.directory.asked("q=hang-e"), 1);
+    assert_eq!(
+        search.directory.asked("q=hang"),
+        2,
+        "the ones between were never sent"
+    );
+    // Esc worked all along
+    search.close();
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
