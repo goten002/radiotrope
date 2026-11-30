@@ -613,9 +613,19 @@ mod tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    /// A name no other test has, in this run of the tests or in another
+    /// one going on at the same time (another checkout's, say): the
+    /// counter alone is the same in both
+    fn unique() -> String {
+        format!(
+            "{}_{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
     fn temp_path(name: &str) -> PathBuf {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        temp_dir().join(format!("radiotrope_test_{}_{}.json", id, name))
+        temp_dir().join(format!("radiotrope_test_{}_{}.json", unique(), name))
     }
 
     fn system() -> SystemDirs {
@@ -784,10 +794,7 @@ mod tests {
     #[test]
     fn test_creates_parent_dirs() {
         let path = temp_dir()
-            .join(format!(
-                "radiotrope_test_{}",
-                TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
-            ))
+            .join(format!("radiotrope_test_{}", unique()))
             .join("subdir")
             .join("data.json");
 
@@ -876,10 +883,7 @@ mod tests {
 
     #[test]
     fn a_save_leaves_no_temp_files() {
-        let dir = temp_dir().join(format!(
-            "radiotrope_test_{}_tmp",
-            TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = temp_dir().join(format!("radiotrope_test_{}_tmp", unique()));
         let path = dir.join("data.json");
         save_to(&path, &data(1)).unwrap();
         save_to(&path, &data(2)).unwrap();

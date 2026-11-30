@@ -66,19 +66,34 @@ impl Output {
 }
 
 /// The loudest sample a [`SilentOutput`] took since it was last asked: what
-/// a device would have played, for tests of what is heard
+/// a device would have played, for tests of what is heard. And how many
+/// times it has taken audio, so a test can tell silence that was played
+/// from a reading in which the output (on a busy machine) took nothing.
 #[derive(Debug, Default)]
-pub(crate) struct OutputPeak(AtomicU32);
+pub(crate) struct OutputPeak {
+    peak: AtomicU32,
+    pulls: AtomicU64,
+}
 
 impl OutputPeak {
-    fn heard(&self, peak: f32) {
-        // Bits of non-negative floats are in the floats' order
-        self.0.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    /// The output took audio, `peak` its loudest sample. The peak first:
+    /// whoever sees the pull counted finds its peak here.
+    fn pulled(&self, peak: f32) {
+        if peak > 0.0 {
+            // Bits of non-negative floats are in the floats' order
+            self.peak.fetch_max(peak.to_bits(), Ordering::SeqCst);
+        }
+        self.pulls.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The loudest sample since the last call, from 0
     pub(crate) fn take(&self) -> f32 {
-        f32::from_bits(self.0.swap(0, Ordering::Relaxed))
+        f32::from_bits(self.peak.swap(0, Ordering::SeqCst))
+    }
+
+    /// How many times the output has taken audio
+    pub(crate) fn pulls(&self) -> u64 {
+        self.pulls.load(Ordering::SeqCst)
     }
 }
 
@@ -118,9 +133,7 @@ impl SilentOutput {
                             loudest = loudest.max(sample.abs());
                         }
                     }
-                    if loudest > 0.0 {
-                        peak.heard(loudest);
-                    }
+                    peak.pulled(loudest);
                     if let Some(wait) = pace.pulled(Instant::now()) {
                         thread::sleep(wait);
                     }
@@ -219,10 +232,18 @@ impl OutputErrors {
     /// The stream opened: it is the current device from now on. `lost`
     /// starts as whether it has already found its device gone, so a loss
     /// reported before now isn't wiped.
+    ///
+    /// The order matters, against [`OutputErrors::report`] on the audio
+    /// thread: `lost` is cleared before `gone` is read, never written from
+    /// a `gone` read earlier. A loss reported in between was otherwise
+    /// wiped by the write (`gone` read as false, the report raising `lost`,
+    /// then false written over it), and nothing would reopen the output.
     fn opened(&self) {
         self.generation.store(self.mine, Ordering::SeqCst);
-        self.lost
-            .store(self.gone.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.lost.store(false, Ordering::SeqCst);
+        if self.gone.load(Ordering::SeqCst) {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Called by cpal on the audio thread
