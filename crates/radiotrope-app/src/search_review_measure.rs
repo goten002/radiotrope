@@ -553,6 +553,65 @@ fn genre_list_speed(setup: &Setup) -> serde_json::Value {
     })
 }
 
+/// What a key typed in the search field costs, and how much of the window
+/// it draws again: the key itself (Slint's text field takes it), the
+/// change handlers, and the software renderer drawing what changed. On the
+/// kiosk's screen and in the desktop's default window, in
+/// `<label>-typing.json`.
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_typing() {
+    let mut out = serde_json::Map::new();
+    for shot in ["search-filtered-touch", "search-results"] {
+        let one = std::thread::spawn(move || {
+            let mut search = Search::open(shot, Options::default(), true);
+            search.search("");
+            search.logos_shown();
+            for _ in 0..80 {
+                search.frame();
+            }
+            let (mut keys, mut updates, mut draws, mut totals) = (vec![], vec![], vec![], vec![]);
+            let mut pixels = Vec::new();
+            let mut boxes = Vec::new();
+            for c in "smooth jazz radio from the north coast".chars() {
+                let start = Instant::now();
+                type_text(&search.ui, &c.to_string());
+                keys.push(start.elapsed());
+                let frame = search.frame();
+                totals.push(start.elapsed());
+                updates.push(frame.update);
+                draws.push(frame.draw);
+                if let Some(drawn) = search.drawn {
+                    pixels.push(drawn.pixels);
+                    boxes.push(format!("{}x{}", drawn.width, drawn.height));
+                }
+                for _ in 0..3 {
+                    search.frame();
+                }
+            }
+            boxes.dedup();
+            let size = search.ui.window().size();
+            serde_json::json!({
+                "window": format!("{}x{}", size.width, size.height),
+                "window_pixels": size.width * size.height,
+                "key_to_frame": spread(&totals),
+                "the_key": spread(&keys),
+                "handlers": spread(&updates),
+                "drawing": spread(&draws),
+                "pixels_drawn_most": pixels.iter().max(),
+                "pixels_drawn_least": pixels.iter().min(),
+                "boxes_drawn": boxes,
+            })
+        })
+        .join()
+        .expect("the measurement");
+        out.insert(shot.into(), one);
+    }
+    let text = serde_json::to_string_pretty(&out).expect("JSON");
+    std::fs::write(out_file("typing"), &text).expect("the file");
+    println!("{text}");
+}
+
 /// The dialog used for `UX2R_SOAK_MIN` minutes of the wall clock (60 when
 /// not set): searches, paging, scrolling, the filter lists, closing and
 /// opening again, around and around. Memory is noted every minute in
