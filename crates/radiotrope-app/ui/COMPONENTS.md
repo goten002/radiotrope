@@ -38,7 +38,7 @@ labels, status text, and help. Use “…” only for ongoing activity.
 | `weight-regular`, `weight-semibold` | Body text and emphasized text, including all form labels. |
 | `space-2`, `space-4`, `space-6`, `space-8`, `space-12`, `space-16`, `space-20`, `space-24` | Shared spacing, in pixels. |
 | `icon-sm`, `icon-compact`, `icon-md`, `icon-lg` | Inline/close (12px), compact (14px), standard (16px), and playback (20px) glyphs. |
-| `control-button`, `control-field`, `control-touch` | Regular button (34px), text field (36px), and touch action (44px) heights. |
+| `control-button`, `control-field`, `control-pill`, `control-touch` | Regular button (34px), text field (36px), pill in a row of filters (30px), and touch action (44px) heights. |
 | `row-menu`, `row-dense`, `row-media`, `row-touch` | Menu (28px), dense list (48px), station list (56px), and touch list (64px) row heights. |
 | `radius-sm`, `radius-md`, `radius-lg`, `popup-radius`, `dialog-radius` | Control, popup, and large corners. `popup-radius` and `dialog-radius` are the outer corners of floating panels (menus, bubbles, dialog cards): square when the window is (`round-surfaces`, set by the window from View > Window > Rounded Corners, the title bar and the platform). Controls inside keep their own radius. Derive pills and circles from their height. |
 | `dialog-padding`, `dialog-gap`, `viewport-inset` | Dialog content padding, section gaps, and the space reserved at the viewport edge. |
@@ -63,6 +63,7 @@ after changing a color.
 | `about-width`, `agents-width`, `accent-color-width`, `equalizer-width`, `recording-width`, `remote-control-width`, `schedule-width`, `sleep-timer-width`, `station-browser-width` | Dialogs with specific content-width needs. |
 | `import-favorites-width`, `keyboard-shortcuts-width`, `keyboard-shortcuts-height` | Import and Keyboard Shortcuts measurements. |
 | `filter-picker-height`, `station-browser-height` | Fixed card heights for scrollable result views. |
+| `station-browser-wide-from`, `station-browser-wide-width`, `station-browser-max-height` | Search Stations grows with the window: from `station-browser-height` up to 960px high, and 820px wide in a window of 1100px or more. |
 | `info-tip-width`, `dropdown-max-height`, `dropdown-min-popup-width` | Help bubble width cap and dropdown viewport dimensions. |
 | `accent-picker-height`, `pairing-qr-size` | Color picker and QR display dimensions. |
 | `remote-devices-chrome`, `schedule-empty-height` | Available space calculations for dialog lists. |
@@ -85,7 +86,8 @@ dialogs.
 | `PopupCard` | A bordered, shadowed surface for menus and bubbles. Fades in when it appears. |
 | `InfoTip` | Short help text shown via keyboard, hover, or tap and confined to the dialog body. |
 | `PopupBounds` | Window-space limits for an anchored popup or help bubble: the dialog body, plus the window's top and bottom for dropdown lists. |
-| `Dropdown` | A single selection with a checked choice, an anchored scrollable popup, and keyboard navigation. The list opens downward, may cover the dialog footer, shows whole rows, and opens upward only when fewer than four rows fit below. |
+| `Dropdown` | A single selection with a checked choice, an anchored scrollable popup, and keyboard navigation. The list opens downward, may cover the dialog footer, shows whole rows, and opens upward only when fewer than four rows fit below. `compact` makes the field a pill as wide as its text; `touch` makes the field and the rows 44px. |
+| `FilterDropdown` (filter-dropdown.slint) | A choice from a long list that typing narrows (a country, a genre), with a ✕ to clear it. `compact` makes it a pill for a row of filters, tinted while set; `touch` makes the field, its ✕ and the rows 44px targets. |
 | `ChoiceRow` | A menu item or stacked choice with an optional icon, trailing text, and check slot. |
 | `MenuSeparator` | The line between related groups of menu rows. |
 | `Chip`, `ChipVariant` | Compact neutral, accent, danger, success, or warning status. Set `clickable` (adds a thin edge) or `closable` for interactive status. |
@@ -143,6 +145,16 @@ dialogs.
   decoration, and `Theme.accent-text` for text and icons.
 - Pointer targets are at least 24px. Where the drawing is smaller (`InfoTip`,
   `Chip`, `AgentsChip`), enlarge the `TouchArea`, not the drawing.
+
+## Finger sizes
+
+`Platform.touch` (`@platform/wifi.slint`) is the one switch: true in the
+kiosk build, false on the desktop. A dialog that has finger sizes reads it
+once and passes it to its parts (`touch` on `Dropdown` and `FilterDropdown`),
+and sizes its own controls from it: `control-touch` (44px) for fields,
+buttons, pills, menu rows and row actions. Search Stations is the first;
+its station rows stay `row-media` (56px). The snapshot tool draws them
+with `--touch`, or in a shot whose name has `-touch`.
 
 ## Icons
 

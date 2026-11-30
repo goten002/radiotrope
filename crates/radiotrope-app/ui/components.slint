@@ -1677,7 +1677,13 @@ export component ChoiceRow inherits Rectangle {
 // as wide as the card allows and as tall as the window allows, and shows
 // whole rows; it opens upward only when fewer than four rows (or the whole
 // list, if shorter) fit below and there is more room above. The popup owns keyboard navigation while open.
+// `compact` makes the field a pill as wide as its text, for a row of pills;
+// `touch` makes the field and the list's rows finger-sized.
 export component Dropdown inherits Rectangle {
+    in property <bool> compact: false;
+    in property <bool> touch: false;
+    out property <bool> has-focus: field-keys.has-focus;
+    property <length> row-height: root.touch ? Theme.control-touch : Theme.row-menu;
     in property <bool> show-popup;
     in property <[string]> items;
     in-out property <int> selected;
@@ -1717,9 +1723,12 @@ export component Dropdown inherits Rectangle {
         }
     }
 
-    height: Theme.control-button;
-    horizontal-stretch: 1;
-    border-radius: Theme.radius-sm;
+    height: root.touch ? Theme.control-touch : root.compact ? Theme.control-pill : Theme.control-button;
+    min-width: root.compact ? field-row.preferred-width : 0;
+    preferred-width: root.compact ? field-row.preferred-width : 0;
+    max-width: root.compact ? field-row.preferred-width : 100000px;
+    horizontal-stretch: root.compact ? 0 : 1;
+    border-radius: root.compact ? self.height / 2 : Theme.radius-sm;
     border-width: 1px;
     border-color: root.enabled ? Theme.field-border : Theme.disabled-border;
     background: !root.enabled ? Theme.disabled-bg
@@ -1757,7 +1766,7 @@ export component Dropdown inherits Rectangle {
         radius: root.border-radius;
     }
 
-    HorizontalLayout {
+    field-row := HorizontalLayout {
         padding-left: Theme.space-12;
         padding-right: Theme.space-12;
         spacing: Theme.space-6;
@@ -1765,7 +1774,7 @@ export component Dropdown inherits Rectangle {
         Text {
             text: root.selected >= 0 && root.selected < root.items.length ? root.items[root.selected] : "";
             color: root.enabled ? Theme.text-primary : Theme.disabled-text;
-            font-size: Theme.font-md;
+            font-size: root.compact ? Theme.font-base : Theme.font-md;
             vertical-alignment: center;
             horizontal-stretch: 1;
             overflow: elide;
@@ -1786,22 +1795,23 @@ export component Dropdown inherits Rectangle {
         }
     }
 
-    property <length> list-height: root.items.length * Theme.row-menu + 2 * Theme.space-4;
+    property <length> list-height: root.items.length * root.row-height + 2 * Theme.space-4;
     // Up and down the list may use the window, not only the card's body
     property <bool> window-limits: root.popup-bounds.window-bottom > root.popup-bounds.window-top;
     property <length> limit-top: root.window-limits ? root.popup-bounds.window-top : root.popup-bounds.top;
     property <length> limit-bottom: root.window-limits ? root.popup-bounds.window-bottom : root.popup-bounds.bottom;
     property <length> above: root.absolute-position.y - root.limit-top - Theme.space-2;
     property <length> below: root.limit-bottom - root.absolute-position.y - root.height - Theme.space-2;
-    property <length> wanted-height: min(root.list-height, Defaults.dropdown-max-height);
+    property <length> wanted-height: min(root.list-height,
+        root.touch ? 8 * root.row-height + 2 * Theme.space-4 : Defaults.dropdown-max-height);
     // A long list scrolls, so room for four rows below is enough to stay
     // below
-    property <bool> flip: root.below < min(root.wanted-height, 4 * Theme.row-menu + 2 * Theme.space-4)
+    property <bool> flip: root.below < min(root.wanted-height, 4 * root.row-height + 2 * Theme.space-4)
         && root.above > root.below;
     // Whole rows only, and at least one
     property <length> room: root.flip ? root.above : root.below;
     property <length> popup-height: min(root.wanted-height,
-        max(1, floor((root.room - 2 * Theme.space-4) / Theme.row-menu)) * Theme.row-menu + 2 * Theme.space-4);
+        max(1, floor((root.room - 2 * Theme.space-4) / root.row-height)) * root.row-height + 2 * Theme.space-4);
 
     property <length> popup-width: min(max(root.width, root.popup-min-width),
         root.popup-bounds.right - root.popup-bounds.left);
@@ -1851,10 +1861,10 @@ export component Dropdown inherits Rectangle {
                     x: 0;
 
                     function reveal(index: int, center: bool) {
-                        let top = Theme.space-4 + index * Theme.row-menu;
+                        let top = Theme.space-4 + index * root.row-height;
                         let offset = -self.content-y;
-                        self.content-y = -clamp(center ? top - (self.height - Theme.row-menu) / 2
-                            : clamp(offset, top + Theme.row-menu - self.height, top),
+                        self.content-y = -clamp(center ? top - (self.height - root.row-height) / 2
+                            : clamp(offset, top + root.row-height - self.height, top),
                             0px, max(0px, self.content-height - self.height));
                     }
 
@@ -1865,6 +1875,7 @@ export component Dropdown inherits Rectangle {
                         padding: Theme.space-4;
 
                         for option[index] in root.items: ChoiceRow {
+                            height: root.row-height;
                             label: option;
                             selected: index == root.selected;
                             highlighted: root.keyboard-open && index == root.active;

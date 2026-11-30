@@ -80,6 +80,9 @@ pub struct Options {
     pub theme: Theme,
     pub scale: Option<f32>,
     pub size: Size,
+    /// Finger sizes in every shot, as the kiosk build has them (the
+    /// `-touch` shots have them anyway)
+    pub touch: bool,
     /// Only the shots whose names start with one of these (comma-separated)
     pub only: Option<String>,
 }
@@ -112,8 +115,13 @@ impl Shot {
         DIALOG_SCREENS.contains(&self.screen)
     }
 
+    /// Drawn with finger sizes, as in the kiosk build
+    fn is_touch(&self) -> bool {
+        self.name.contains("-touch")
+    }
+
     /// How many presses of Esc close the dialog. Each one first closes
-    /// what is on top: a dropdown (Search's filter lists too), then the
+    /// what is on top: a dropdown (Search's filter and order lists too), then the
     /// Scheduler's form (back to its list) or a pairing overlay.
     #[cfg(test)]
     fn escapes(&self) -> usize {
@@ -121,6 +129,7 @@ impl Shot {
             self.state,
             "presets" | "bitrate" | "agent" | "interface" | "auth" | "station" | "date" | "volume"
         ) || self.state.starts_with("filter-")
+            || (self.screen == "search" && self.state == "sort")
             // A search result's list of streams
             || self.name == "search-streams";
         let nested = match self.screen {
@@ -577,10 +586,28 @@ const SHOTS: &[Shot] = &[
         "Phones connected (two), the one listening marked.",
     ),
     Shot::new(
+        "search-popular",
+        "search",
+        "popular",
+        "Search Stations as it opens, no name typed: the most played stations, the filters and the order in one row of pills, the count at its end.",
+    ),
+    Shot::new(
         "search-results",
         "search",
         "results",
-        "Station results; the filters are hidden behind the button beside the search field.",
+        "Station results for a name; \"24+ stations\" while the directory has more.",
+    ),
+    Shot::new(
+        "search-results-min",
+        "search",
+        "results",
+        "Station results in the smallest window.",
+    ),
+    Shot::new(
+        "search-results-wide",
+        "search",
+        "results",
+        "Station results in a 1920 x 1080 window: the dialog grows to 820 x 960.",
     ),
     Shot::new(
         "search-streams",
@@ -601,22 +628,58 @@ const SHOTS: &[Shot] = &[
         "Results without logos: the radio tile of the favorites list.",
     ),
     Shot::new(
-        "search-filters",
-        "search",
-        "filters",
-        "The filters shown, none set: Any country, Any genre, Reset Filters greyed out.",
-    ),
-    Shot::new(
         "search-filtered",
         "search",
-        "filtered-shown",
-        "The filters shown with a country and a genre set.",
+        "filtered",
+        "A country and a genre set: tinted pills, each with its own clear button, and Reset.",
     ),
     Shot::new(
-        "search-filtered-hidden",
+        "search-filtered-min",
         "search",
         "filtered",
-        "Filters set while hidden: the dot on the button, and the results line names them.",
+        "A country and a genre set, in the smallest window.",
+    ),
+    Shot::new(
+        "search-long-filters-min",
+        "search",
+        "long-filters",
+        "The longest pills in the smallest window: the row is cut at the count and scrolls sideways.",
+    ),
+    Shot::new(
+        "search-long-filters-keys-min",
+        "search",
+        "long-filters-keys",
+        "The same row after Tab reached the order: scrolled to its end, the order pill whole.",
+    ),
+    Shot::new(
+        "search-sort",
+        "search",
+        "sort",
+        "The order's list open: Best match, Name, A to Z and (a name is typed) Most played.",
+    ),
+    Shot::new(
+        "search-filtered-touch",
+        "search",
+        "filtered",
+        "Finger sizes on the kiosk's 800 x 480 screen: 44px field, pills, star and stream buttons.",
+    ),
+    Shot::new(
+        "search-filter-country-touch",
+        "search",
+        "filter-country",
+        "Finger sizes: the country list with 44px rows.",
+    ),
+    Shot::new(
+        "search-sort-touch",
+        "search",
+        "sort",
+        "Finger sizes: the order's list with 44px rows.",
+    ),
+    Shot::new(
+        "search-long-filters-touch-min",
+        "search",
+        "long-filters",
+        "Finger sizes at 640 x 480 with the longest pills: the row scrolls sideways.",
     ),
     Shot::new(
         "search-undo",
@@ -645,7 +708,7 @@ const SHOTS: &[Shot] = &[
     Shot::new(
         "search-filtered-empty",
         "search",
-        "filtered",
+        "filtered-empty",
         "Query without matches under the selected filters.",
     ),
     Shot::new(
@@ -658,7 +721,7 @@ const SHOTS: &[Shot] = &[
         "search-next-page-error",
         "search",
         "next-error",
-        "Results retained after another page fails, with a retry link.",
+        "Results retained after another page fails: the reason and Try Again in a bar under the list.",
     ),
     Shot::new(
         "search-row-loading",
@@ -1306,6 +1369,9 @@ fn stage<W: Canvas>(
     let size = match options.size {
         Size::Default if shot.name.ends_with("-min") => Size::Min,
         Size::Default if shot.name.ends_with("-tall") => Size::Exact(800.0, 900.0),
+        Size::Default if shot.name.ends_with("-wide") => Size::Exact(1920.0, 1080.0),
+        // The kiosk's screen
+        Size::Default if shot.name.ends_with("-touch") => Size::Exact(800.0, 480.0),
         size => size,
     };
     window.resize(match size {
@@ -1319,6 +1385,8 @@ fn stage<W: Canvas>(
         Size::Exact(width, height) => LogicalSize::new(width, height),
     });
     ui.set_snapshot_mode(true);
+    ui.global::<crate::Platform>()
+        .set_touch(options.touch || shot.is_touch());
     ui.set_theme_mode(theme.into());
     crate::setup_text_util(&ui);
     crate::window_settings::setup_hex_color(&ui);
@@ -1373,6 +1441,14 @@ fn after_open(ui: &App, shot: &Shot) {
                 slint::platform::update_timers_and_animations();
             }
         }
+        // From the search field: its ✕, Search, Country and its ✕, Genre
+        // and its ✕, Reset, then the order
+        ("search", "long-filters-keys") => {
+            for _ in 0..SORT_PILL_TABS {
+                press(ui, Key::Tab);
+                slint::platform::update_timers_and_animations();
+            }
+        }
         // Tab to the hex field, type and press Enter
         ("accent", "hex" | "hex-invalid") => {
             for _ in 0..HEX_FIELD_TABS {
@@ -1421,6 +1497,10 @@ fn after_open(ui: &App, shot: &Shot) {
         use_filter_list(ui, shot.state);
     }
 }
+
+/// Tab presses from Search Stations' field to the order pill while a name
+/// is typed and both filters are set
+const SORT_PILL_TABS: usize = 8;
 
 /// What a user does in a filter's list of Search Stations, once it opens
 fn use_filter_list(ui: &App, state: &str) {
@@ -1953,24 +2033,32 @@ fn configure(ui: &App, shot: &Shot) {
         "search" => {
             if matches!(
                 shot.state,
-                "filtered" | "filtered-shown" | "next-loading" | "next-error"
+                "filtered" | "filtered-empty" | "next-loading" | "next-error"
             ) {
                 ui.set_snapshot_country_flag(flag_image(Some("GB"), None));
+            }
+            if shot.state.starts_with("long-filters") {
+                ui.set_snapshot_country_flag(flag_image(Some("AE"), None));
             }
             if matches!(
                 shot.state,
                 "results"
+                    | "popular"
                     | "no-logos"
-                    | "filters"
-                    | "filtered-shown"
+                    | "filtered"
                     | "next-loading"
                     | "next-error"
                     | "keyboard"
                     | "streams"
-            ) || shot.name == "search-filtered-hidden"
-                || shot.state.starts_with("filter-")
+                    | "sort"
+            ) || shot.state.starts_with("filter-")
+                || shot.state.starts_with("long-filters")
             {
                 set_results(ui);
+            }
+            // A name alone finds more than one page
+            if matches!(shot.state, "results" | "popular" | "sort") {
+                ui.set_has_more(true);
             }
             if shot.state == "no-logos" {
                 ui.set_browse_logos(ModelRc::default());
@@ -2294,40 +2382,115 @@ fn configure_sleep(ui: &App) {
     ui.set_sleep_fade(true);
 }
 
+/// Search Stations' results: more than any window shows at once
 fn set_results(ui: &App) {
-    let results = [
-        ("Harbour Jazz", 0, "AAC", 192),
-        ("Midnight Assembly", 3, "MP3", 128),
-        ("Low Tide Jazz", 4, "MP3", 192),
-        ("Maple Street Radio", 7, "AAC", 128),
+    // (name, logo, codec, kbps, country, genres)
+    let results: [(&str, usize, &str, i32, &str, &str); 24] = [
+        (
+            "Harbour Jazz",
+            0,
+            "AAC",
+            192,
+            "United Kingdom",
+            "Jazz, Soul",
+        ),
+        (
+            "Midnight Assembly",
+            3,
+            "MP3",
+            128,
+            "United Kingdom",
+            "Blues, Jazz",
+        ),
+        ("Low Tide Jazz", 4, "MP3", 192, "United Kingdom", "Jazz"),
+        (
+            "Maple Street Radio",
+            7,
+            "AAC",
+            128,
+            "Canada",
+            "Ambient, Jazz",
+        ),
+        (
+            "Studio Canal Jazz",
+            2,
+            "AAC+",
+            64,
+            "France",
+            "Chanson, Jazz",
+        ),
+        ("Küste Kultur", 4, "MP3", 320, "Germany", "Classical, Jazz"),
+        (
+            "Radio Verde Lisboa",
+            5,
+            "AAC",
+            96,
+            "Portugal",
+            "Bossa Nova, Jazz",
+        ),
+        ("Dawn Sessions", 6, "FLAC", 1411, "Canada", "Jazz, Lo-Fi"),
+        ("Sundial Radio", 7, "OPUS", 128, "Australia", "Funk, Jazz"),
+        ("North Coast FM", 1, "MP3", 128, "Ireland", "Folk, Jazz"),
+        ("Blue Hour 91.5", 3, "AAC", 256, "United States", "Jazz"),
+        (
+            "The Cedar Room",
+            0,
+            "MP3",
+            192,
+            "United States",
+            "Jazz, Swing",
+        ),
+        ("Jazzkeller Nord", 4, "AAC", 128, "Germany", "Bebop, Jazz"),
+        (
+            "Radio Quai des Brumes",
+            2,
+            "MP3",
+            128,
+            "France",
+            "Jazz, Soul",
+        ),
+        ("Smooth Meridian", 6, "AAC+", 48, "Greece", "Smooth Jazz"),
+        ("Late Set Radio", 1, "MP3", 160, "Ireland", "Blues, Jazz"),
+        ("Vinyl Cellar", 5, "OGG", 192, "Portugal", "Funk, Jazz"),
+        ("Kingston Brass", 7, "MP3", 128, "Canada", "Brass, Jazz"),
+        (
+            "Night Train FM",
+            3,
+            "AAC",
+            128,
+            "United Kingdom",
+            "Jazz, R&B",
+        ),
+        ("Café Central", 2, "AAC", 96, "France", "Jazz, Lounge"),
+        ("Southbank Swing", 0, "MP3", 128, "Australia", "Jazz, Swing"),
+        ("Fjord Jazz", 6, "FLAC", 900, "Norway", "Jazz, Nordic"),
+        ("Tokyo Blue Note Relay", 1, "AAC", 192, "Japan", "Jazz"),
+        ("Jazz Montevideo", 5, "MP3", 128, "Uruguay", "Latin Jazz"),
     ];
+    // The first two are favorites of the fixture, by their address
+    let stream_index = |index: usize, logo_index: usize| {
+        if index < 2 {
+            logo_index
+        } else {
+            index + STATIONS.len()
+        }
+    };
     ui.set_search_results(model(results.iter().enumerate().map(
-        |(index, &(name, logo_index, codec, bitrate))| BrowseStation {
+        |(index, &(name, logo_index, codec, bitrate, country, genres))| BrowseStation {
             name: name.into(),
-            url: station_url(if index < 2 {
-                logo_index
-            } else {
-                index + STATIONS.len()
-            }),
-            country: "United Kingdom".into(),
-            genres: ["Jazz, Soul", "Blues, Jazz", "Jazz", "Ambient, Jazz"][index].into(),
+            url: station_url(stream_index(index, logo_index)),
+            country: country.into(),
+            genres: genres.into(),
             logo_url: "".into(),
             provider_id: format!("directory-{index}").into(),
             codec: codec.into(),
             bitrate,
-            // The first has several streams to pick from
-            streams: fixture_streams(
-                if index < 2 {
-                    logo_index
-                } else {
-                    index + STATIONS.len()
-                },
-                index == 0,
-            ),
-            is_favorite: index < 2,
+            // The first, and a few more, have several streams to pick from
+            streams: fixture_streams(stream_index(index, logo_index), index % 5 == 0),
+            is_favorite: index < 2 || index == 7,
         },
     )));
-    ui.set_browse_logos(model(results.iter().map(|(_, index, _, _)| logo(*index))));
+    ui.set_browse_logos(model(results.iter().map(|result| logo(result.1))));
 }
 
 /// The filters' lists of Search Stations, as the directory fills them:

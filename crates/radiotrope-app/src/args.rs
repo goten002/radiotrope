@@ -45,6 +45,11 @@ pub struct Args {
     #[arg(long, hide = true, requires = "ui_snapshots", value_parser = crate::ui_snapshots::parse_size)]
     pub size: Option<crate::ui_snapshots::Size>,
 
+    /// Finger sizes in every shot, as the kiosk build has them
+    #[cfg(feature = "ui-snapshots")]
+    #[arg(long, hide = true, requires = "ui_snapshots")]
+    pub touch: bool,
+
     /// Only the shots whose names start with this (comma-separated list)
     #[cfg(feature = "ui-snapshots")]
     #[arg(long, hide = true, requires = "ui_snapshots", value_name = "PREFIX")]

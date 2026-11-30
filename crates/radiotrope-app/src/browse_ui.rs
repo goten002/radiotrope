@@ -12,7 +12,7 @@ use radiotrope_app::data::favorites::{FavoritesManager, PlayMetadata};
 use radiotrope_app::data::types::Station;
 use radiotrope_app::error::ServiceProblem;
 use radiotrope_app::network::browse_logos::BrowseLogos;
-use radiotrope_app::providers::types::{CategoryType, SearchResults, StationFilter};
+use radiotrope_app::providers::types::{CategoryType, SearchOrder, SearchResults, StationFilter};
 use radiotrope_app::providers::{RadiotropeProvider, StationProvider};
 
 use crate::context::{lock, AppContext};
@@ -22,8 +22,20 @@ use crate::{row_logos, App, BrowseStation, FilterEntry};
 
 /// Wire the Search Stations window: searching and paging, the rows'
 /// logos, the star and Play on a row, and the country and genre filters
-pub(crate) fn setup(ui: &App, ctx: &AppContext, browse_logos: Arc<BrowseLogos>) {
+pub(crate) fn setup(
+    ui: &App,
+    ctx: &AppContext,
+    browse_logos: Arc<BrowseLogos>,
+    settings: &radiotrope_app::data::settings::Settings,
+) {
     let (favorites, logo_service) = (&ctx.favorites, &ctx.logos);
+
+    // The order picked last, and a new one kept for the next run
+    ui.set_search_order(order_code(order_of(&settings.search_order)).into());
+    ui.on_search_order_changed(|order| {
+        let order = order_code(order_of(&order));
+        crate::window_settings::update_settings(|settings| settings.search_order = order.into());
+    });
     // Generation counter for browse logo fetches (to cancel stale requests)
     let browse_logo_gen = Arc::new(AtomicU64::new(0));
 
@@ -56,18 +68,19 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext, browse_logos: Arc<BrowseLogos>) 
         });
     }
 
-    // search-stations callback: a name query within the filters (nothing
-    // given shows the most played stations)
+    // search-stations callback: a name query within the filters, in an
+    // order (nothing given shows the most played stations)
     {
         let state = browse_state.clone();
         let gen = browse_logo_gen.clone();
         let row_logos = row_logos.clone();
         let ctx = ctx.clone();
-        ui.on_search_stations(move |query, country, genre| {
+        ui.on_search_stations(move |query, country, genre, order| {
             let query = BrowseQuery {
                 name: query.trim().to_string(),
                 country: country.to_string(),
                 genre: genre.to_string(),
+                order: order_of(&order),
             };
             start_browse(&ctx.ui, &state, &gen, &row_logos, &ctx.favorites, query);
         });
@@ -277,9 +290,29 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext, browse_logos: Arc<BrowseLogos>) 
     }
 }
 
+/// The order a code of the window or the settings stands for; one that is
+/// not known (a settings file from another version) is the default
+fn order_of(code: &str) -> SearchOrder {
+    match code {
+        "name" => SearchOrder::Name,
+        "most-played" => SearchOrder::MostPlayed,
+        _ => SearchOrder::Popular,
+    }
+}
+
+/// An order's code, in the window and in the settings
+fn order_code(order: SearchOrder) -> &'static str {
+    match order {
+        SearchOrder::Popular => "popular",
+        SearchOrder::Name => "name",
+        SearchOrder::MostPlayed => "most-played",
+    }
+}
+
 /// What the station browser is listing: stations whose name matches,
-/// within the filters. Each part may be empty; all empty lists the most
-/// played stations.
+/// within the filters, in an order. Each part may be empty; all empty
+/// lists the most played stations. The next pages are asked for with the
+/// same query, so they come in the same order.
 #[derive(Clone, Default)]
 struct BrowseQuery {
     pub(crate) name: String,
@@ -287,6 +320,7 @@ struct BrowseQuery {
     pub(crate) country: String,
     /// The directory's genre slug
     pub(crate) genre: String,
+    pub(crate) order: SearchOrder,
 }
 
 impl BrowseQuery {
@@ -296,6 +330,7 @@ impl BrowseQuery {
             name: given(&self.name),
             country: given(&self.country),
             genre: given(&self.genre),
+            order: self.order,
             ..Default::default()
         }
     }
@@ -1003,5 +1038,27 @@ mod tests {
         assert_eq!(filter.name.as_deref(), Some("kiss"));
         assert_eq!(filter.country.as_deref(), Some("GR"));
         assert_eq!(filter.genre, None);
+        assert_eq!(filter.order, SearchOrder::Popular);
+    }
+
+    #[test]
+    fn a_browse_query_asks_in_its_order() {
+        for (code, order) in [
+            ("popular", SearchOrder::Popular),
+            ("name", SearchOrder::Name),
+            ("most-played", SearchOrder::MostPlayed),
+        ] {
+            assert_eq!(order_of(code), order);
+            assert_eq!(order_code(order), code);
+            let query = BrowseQuery {
+                name: "kiss".into(),
+                order: order_of(code),
+                ..Default::default()
+            };
+            assert_eq!(query.filter().order, order);
+        }
+        // A code this version doesn't know is the default order
+        assert_eq!(order_of("votes"), SearchOrder::Popular);
+        assert_eq!(order_of(""), SearchOrder::Popular);
     }
 }

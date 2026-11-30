@@ -125,6 +125,11 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub panel_gradient: bool,
 
+    /// The order of Search Stations' results: "popular" (the best match
+    /// first when a name is searched), "name" or "most-played"
+    #[serde(default = "default_search_order")]
+    pub search_order: String,
+
     /// Draw our own title bar instead of the system frame (desktop). Not
     /// on macOS: see [`CUSTOM_TITLE_BAR_OFFERED`].
     #[serde(default = "default_custom_title_bar")]
@@ -331,6 +336,10 @@ fn default_viz_mode() -> String {
     "wave".to_string()
 }
 
+fn default_search_order() -> String {
+    "popular".to_string()
+}
+
 fn default_viz_palette() -> String {
     "logo".to_string()
 }
@@ -401,6 +410,7 @@ impl Default for Settings {
             show_visualizer: true,
             show_station_stats: true,
             panel_gradient: true,
+            search_order: default_search_order(),
             custom_title_bar: default_custom_title_bar(),
             rounded_corners: true,
             zoom: default_zoom(),
@@ -1181,6 +1191,7 @@ mod tests {
 
         // Missing fields should use defaults
         assert!(!settings.muted);
+        assert_eq!(settings.search_order, "popular");
         assert_eq!(settings.theme, Theme::System);
         assert!(settings.tray_icon);
         assert!(!settings.close_to_tray);

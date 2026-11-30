@@ -128,6 +128,7 @@ fn main() {
             theme: args.theme.unwrap_or_default(),
             scale: args.scale,
             size: args.size.unwrap_or_default(),
+            touch: args.touch,
             only: args.only,
         };
         if let Err(error) = ui_snapshots::run(&out_dir, &options) {
@@ -429,7 +430,7 @@ fn main() {
         browse_logos.clone(),
         logos_refreshed,
     );
-    browse_ui::setup(&ui, &ctx, browse_logos);
+    browse_ui::setup(&ui, &ctx, browse_logos, &settings);
     import_ui::setup(&ui, &ctx);
 
     // Spawn controller on its own thread

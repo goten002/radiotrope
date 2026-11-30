@@ -403,6 +403,36 @@ fn accent_text_reaches_4_5_for_every_accent() {
     report.finish();
 }
 
+/// A filter pill that is set (Search Stations): its name, its ✕ and its
+/// arrow in primary text on the accent tint over the dialog's card, at
+/// rest and while hovered or open (the strong tint). Secondary text falls
+/// under 3:1 on the strong tint of a light accent, so the pill has none.
+#[test]
+fn a_tinted_pill_can_be_read_for_every_accent() {
+    let mut report = Report::default();
+    for dark in [true, false] {
+        let theme = Palette::read(dark);
+        let card = theme.get("card");
+        for (name, accent) in accents() {
+            let graphic = theme.accent_graphic(accent);
+            let [resting, strong] = theme.tint_alphas();
+            for alpha in [resting, strong] {
+                let pill = over(graphic, alpha, card);
+                let label = format!("{} {name} pill at the {alpha} tint", theme.name());
+                report.check(
+                    &format!("{label}: text-primary"),
+                    theme.get("text-primary"),
+                    pill,
+                    TEXT,
+                );
+                // The pill's edge is the accent mark itself
+                report.check(&format!("{label}: its edge"), graphic, card, GRAPHIC);
+            }
+        }
+    }
+    report.finish();
+}
+
 #[test]
 fn accent_fills_can_be_found_and_read_for_every_accent() {
     let mut report = Report::default();
