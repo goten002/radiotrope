@@ -1697,12 +1697,18 @@ impl RadioTools {
         wait: Duration,
     ) -> Result<String, String> {
         let label = play.name.clone().unwrap_or_else(|| play.url.clone());
-        let played = self
-            .control
-            .play(play, wait, || {
-                self.note_change(ctx, format!("play {label}"))
-            })
-            .await;
+        let waited = self.control.play(play, wait, || {
+            self.note_change(ctx, format!("play {label}"))
+        });
+        let played = tokio::select! {
+            played = waited => played,
+            // The client gave up on the call (a cancel notification, or its
+            // HTTP connection closed): stop watching. Nobody reads the
+            // answer; the station, already with the player, carries on.
+            _ = ctx.ct.cancelled() => {
+                return Err(format!("Stopped waiting for {label}: the call was cancelled"));
+            }
+        };
         match played {
             Ok(Played::Starting) => Ok(format!(
                 "Starting {label}; call get_status to see whether it plays"
