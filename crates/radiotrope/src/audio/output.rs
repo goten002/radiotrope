@@ -66,19 +66,34 @@ impl Output {
 }
 
 /// The loudest sample a [`SilentOutput`] took since it was last asked: what
-/// a device would have played, for tests of what is heard
+/// a device would have played, for tests of what is heard. And how many
+/// times it has taken audio, so a test can tell silence that was played
+/// from a reading in which the output (on a busy machine) took nothing.
 #[derive(Debug, Default)]
-pub(crate) struct OutputPeak(AtomicU32);
+pub(crate) struct OutputPeak {
+    peak: AtomicU32,
+    pulls: AtomicU64,
+}
 
 impl OutputPeak {
-    fn heard(&self, peak: f32) {
-        // Bits of non-negative floats are in the floats' order
-        self.0.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    /// The output took audio, `peak` its loudest sample. The peak first:
+    /// whoever sees the pull counted finds its peak here.
+    fn pulled(&self, peak: f32) {
+        if peak > 0.0 {
+            // Bits of non-negative floats are in the floats' order
+            self.peak.fetch_max(peak.to_bits(), Ordering::SeqCst);
+        }
+        self.pulls.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The loudest sample since the last call, from 0
     pub(crate) fn take(&self) -> f32 {
-        f32::from_bits(self.0.swap(0, Ordering::Relaxed))
+        f32::from_bits(self.peak.swap(0, Ordering::SeqCst))
+    }
+
+    /// How many times the output has taken audio
+    pub(crate) fn pulls(&self) -> u64 {
+        self.pulls.load(Ordering::SeqCst)
     }
 }
 
@@ -118,9 +133,7 @@ impl SilentOutput {
                             loudest = loudest.max(sample.abs());
                         }
                     }
-                    if loudest > 0.0 {
-                        peak.heard(loudest);
-                    }
+                    peak.pulled(loudest);
                     if let Some(wait) = pace.pulled(Instant::now()) {
                         thread::sleep(wait);
                     }
