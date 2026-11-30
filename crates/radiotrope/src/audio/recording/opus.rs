@@ -735,6 +735,112 @@ mod tests {
         assert!(variable.iter().any(|&n| n != 640));
     }
 
+    /// Decodes Opus packets, as a phone does
+    struct Decoder(*mut ffi::OpusDecoder);
+
+    impl Decoder {
+        fn new() -> Self {
+            let mut error: c_int = 0;
+            // SAFETY: plain arguments; the pointer is checked below.
+            let decoder = unsafe { ffi::opus_decoder_create(OPUS_RATE as i32, 2, &mut error) };
+            assert!(error == 0 && !decoder.is_null());
+            Self(decoder)
+        }
+
+        fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) {
+            let mut pcm = vec![0f32; FRAME * 2];
+            // SAFETY: a live decoder; `pcm` holds FRAME stereo frames.
+            let frames = unsafe {
+                ffi::opus_decode_float(
+                    self.0,
+                    packet.as_ptr(),
+                    packet.len() as i32,
+                    pcm.as_mut_ptr(),
+                    FRAME as c_int,
+                    0,
+                )
+            };
+            assert_eq!(frames, FRAME as c_int);
+            out.extend_from_slice(&pcm);
+        }
+    }
+
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            // SAFETY: created by opus_decoder_create, destroyed once.
+            unsafe { ffi::opus_decoder_destroy(self.0) }
+        }
+    }
+
+    /// The bitrate changes in the middle of the sound, between the three a
+    /// phone can get (128 variable, 192 and 256 constant): what the phone
+    /// decodes stays as close to the sound across each change as away from
+    /// it. A click would stand out by far.
+    #[test]
+    fn a_bitrate_change_in_the_middle_leaves_no_click() {
+        // Two steady notes a channel: all a decoder can add is error
+        let tone = |i: usize| {
+            let t = i as f32 / OPUS_RATE as f32;
+            let note = |hz: f32| (t * hz * std::f32::consts::TAU).sin();
+            [
+                0.3 * note(440.0) + 0.2 * note(3_000.0),
+                0.3 * note(554.0) + 0.2 * note(5_000.0),
+            ]
+        };
+        let steps = [128, 192, 256, 192, 128, 256, 128, 192];
+        // Half a second, 25 packets, at each
+        let step = OPUS_RATE as usize / 2;
+        let mut encoder = OpusPackets::new(2, steps[0]).unwrap();
+        let mut decoder = Decoder::new();
+        let mut decoded = Vec::new();
+        for (n, &kbps) in steps.iter().enumerate() {
+            encoder.set_bitrate(kbps);
+            encoder.set_constant(kbps >= 192);
+            let pcm: Vec<f32> = (n * step..(n + 1) * step).flat_map(tone).collect();
+            let mut sizes = Vec::new();
+            encoder
+                .encode(OPUS_RATE, 2, &pcm, |packet| {
+                    sizes.push(packet.len());
+                    decoder.decode(packet, &mut decoded);
+                })
+                .unwrap();
+            assert_eq!(sizes.len(), 25);
+            if kbps >= 192 {
+                let bytes = kbps as usize * 1000 / 8 / 50;
+                assert!(sizes.iter().all(|&b| b == bytes), "{kbps}: {sizes:?}");
+            }
+        }
+        // The decoded sound is late by the encoder's look-ahead
+        let delay = usize::from(encoder.encoder.lookahead());
+        let error: Vec<f32> = (delay..steps.len() * step)
+            .map(|i| {
+                let [left, right] = tone(i - delay);
+                (decoded[2 * i] - left)
+                    .abs()
+                    .max((decoded[2 * i + 1] - right).abs())
+            })
+            .collect();
+        // The largest error in the 40 ms around each change, and in the
+        // rest (but the start, where the encoder has nothing before it)
+        let near = |i: usize| (i + delay + FRAME) % step < 2 * FRAME;
+        let peak = |around: bool| {
+            error
+                .iter()
+                .enumerate()
+                .skip(4 * FRAME)
+                .filter(|&(i, _)| near(i) == around)
+                .map(|(_, &e)| e)
+                .fold(0.0, f32::max)
+        };
+        let (at_changes, elsewhere) = (peak(true), peak(false));
+        // (Opus keeps the sound, not the waveform: some error is usual)
+        assert!(elsewhere < 0.1, "{elsewhere}");
+        assert!(
+            at_changes <= elsewhere * 1.5,
+            "{at_changes} against {elsewhere}"
+        );
+    }
+
     #[test]
     fn head_layout() {
         let h = opus_head(2, 312, 44100);
