@@ -14,7 +14,7 @@ Play it yourself, from your phone, or let your AI assistant drive it over the
 - **Sounds right**: 10-band equalizer with 14 presets, volume leveler, hiss, crackle, hum and rumble filters
 - **Records**: MP3, Opus or WAV, by hand or on a schedule
 - **Wakes you, sends you to sleep**: Scheduler for plays, recordings and stops, plus a sleep timer
-- **AI agents**: 19 MCP tools, shared by every agent on your computer or your network
+- **AI agents**: 24 MCP tools, shared by every agent on your computer or your network
 - **Phone remote**: pair the Radiotrope Remote app with a QR code
 - **Also**: a terminal player, a station checker for monitoring (a separate download), and an experimental Raspberry Pi kiosk image
 
@@ -521,17 +521,20 @@ details.
 
 ### Tools
 
+There are 24:
+
 | Area | Tools |
 |------|-------|
 | Playback | `play_url`, `play_station`, `play_favorite`, `stop`, `set_volume`, `set_muted`, `get_status` |
-| Stations | `search_stations`, `list_categories` |
-| Favorites | `list_favorites`, `add_favorite`, `remove_favorite` |
+| Stations | `search_stations`, `get_station`, `list_genres`, `list_countries`, `list_languages`, `list_categories` |
+| Favorites | `list_favorites`, `add_favorite`, `remove_favorite`, `reorder_favorites` |
 | Recording | `start_recording`, `stop_recording` |
 | Timer and Scheduler | `set_sleep_timer`, `list_schedule`, `add_schedule_entry`, `remove_schedule_entry`, `set_schedule_entry_enabled` |
 
 The server is built on [rmcp](https://github.com/modelcontextprotocol/rust-sdk),
 the official Rust SDK, and speaks every MCP version from 2024-11-05 to
-2026-07-28. Data comes back as structured JSON with output schemas, and every
+2026-07-28. That last one is what some call "MCP 2": clients that use it and
+older clients work side by side. Data comes back as structured JSON with output schemas, and every
 tool carries hints (read-only, destructive, open-world) that clients use when
 asking for confirmation.
 

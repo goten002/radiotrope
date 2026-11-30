@@ -1123,6 +1123,265 @@ mod tests {
         assert_eq!(presence.agents().len(), 1);
     }
 
+    // ---- MCP 2026-07-28 over HTTP: rmcp gives these answers, and the tests
+    // hold it to them (the same over stdio is in tests.rs) ----
+
+    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"modern","version":"1"}}"#;
+
+    /// A 2026-07-28 request body
+    fn modern_body(method: &str, params: &str) -> String {
+        let comma = if params.is_empty() { "" } else { "," };
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}{comma}{MODERN_META}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_modern_request_must_repeat_its_version_method_and_tool_in_headers() {
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: Some("secret".into()),
+            },
+            test_tools(),
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let auth = "\r\nAuthorization: Bearer secret";
+        let version = "\r\nMCP-Protocol-Version: 2026-07-28";
+        let post = |headers: &str, body: &str| http_raw(port, &post_request(port, headers), body);
+        let list = modern_body("tools/list", "");
+        let stop = modern_body("tools/call", r#""name":"stop","arguments":{}"#);
+        // The status line and the JSON-RPC error code a request must get
+        let refused = |what: &str, response: String, status: &str, code: i32| {
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{what}: {response}"
+            );
+            assert!(
+                response.contains(&format!(r#""code":{code}"#)),
+                "{what}: {response}"
+            );
+        };
+
+        // As it should be: answered, and no session is made for it
+        let ok = post(&format!("{auth}{version}\r\nMcp-Method: tools/list"), &list);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(!ok.to_ascii_lowercase().contains("mcp-session-id"), "{ok}");
+        assert!(ok.contains(r#""resultType":"complete""#), "{ok}");
+        // A session id it has no use for is ignored
+        let stray = post(
+            &format!("{auth}{version}\r\nMcp-Method: tools/list\r\nMcp-Session-Id: nope"),
+            &list,
+        );
+        assert!(stray.starts_with("HTTP/1.1 200"), "{stray}");
+
+        // The token comes first: a stranger learns nothing of the protocol
+        let stranger = post("\r\nMcp-Method: tools/call", &list);
+        assert!(stranger.starts_with("HTTP/1.1 401"), "{stranger}");
+        assert!(!stranger.contains("jsonrpc"), "{stranger}");
+
+        // Headers that are missing or say something else than the body
+        refused(
+            "no Mcp-Method",
+            post(&format!("{auth}{version}"), &list),
+            "400",
+            -32020,
+        );
+        refused(
+            "another Mcp-Method",
+            post(&format!("{auth}{version}\r\nMcp-Method: tools/call"), &list),
+            "400",
+            -32020,
+        );
+        refused(
+            "no Mcp-Name",
+            post(&format!("{auth}{version}\r\nMcp-Method: tools/call"), &stop),
+            "400",
+            -32020,
+        );
+        refused(
+            "another Mcp-Name",
+            post(
+                &format!("{auth}{version}\r\nMcp-Method: tools/call\r\nMcp-Name: play_url"),
+                &stop,
+            ),
+            "400",
+            -32020,
+        );
+        refused(
+            "another version in the header",
+            post(
+                &format!("{auth}\r\nMCP-Protocol-Version: 2025-11-25\r\nMcp-Method: tools/list"),
+                &list,
+            ),
+            "400",
+            -32020,
+        );
+        refused(
+            "no version header",
+            post(&format!("{auth}\r\nMcp-Method: tools/list"), &list),
+            "400",
+            -32020,
+        );
+
+        // A version nobody speaks: refused with the list of those we do
+        let unknown = post(
+            &format!("{auth}\r\nMCP-Protocol-Version: 1900-01-01\r\nMcp-Method: tools/list"),
+            &list.replace("2026-07-28", "1900-01-01"),
+        );
+        refused("unknown version", unknown.clone(), "400", -32022);
+        assert!(
+            unknown.contains(
+                r#""supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]"#
+            ),
+            "{unknown}"
+        );
+
+        // What the server doesn't have is not found
+        for method in ["prompts/list", "ping"] {
+            refused(
+                method,
+                post(
+                    &format!("{auth}{version}\r\nMcp-Method: {method}"),
+                    &modern_body(method, ""),
+                ),
+                "404",
+                -32601,
+            );
+        }
+
+        // No session, so no event stream to open and nothing to end
+        for method in ["GET", "DELETE"] {
+            let response = http_raw(
+                port,
+                &format!(
+                    "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream{auth}{version}"
+                ),
+                "",
+            );
+            assert!(response.starts_with("HTTP/1.1 405"), "{method}: {response}");
+            assert!(
+                response.to_ascii_lowercase().contains("allow: post"),
+                "{method}: {response}"
+            );
+        }
+
+        // Web pages and other host names stay out, as for older clients
+        let web_page = post(
+            &format!(
+                "{auth}{version}\r\nMcp-Method: tools/list\r\nOrigin: http://127.0.0.1:{port}"
+            ),
+            &list,
+        );
+        assert!(web_page.starts_with("HTTP/1.1 403"), "{web_page}");
+        let rebinding = http_raw(
+            port,
+            &post_request(port, &format!("{auth}{version}\r\nMcp-Method: tools/list"))
+                .replace(&format!("127.0.0.1:{port}"), "evil.example"),
+            &list,
+        );
+        assert!(rebinding.starts_with("HTTP/1.1 403"), "{rebinding}");
+
+        // An older client on the same address, at the same time: a session
+        let legacy = post(auth, INIT);
+        assert!(legacy.starts_with("HTTP/1.1 200"), "{legacy}");
+        assert!(
+            legacy.to_ascii_lowercase().contains("mcp-session-id"),
+            "{legacy}"
+        );
+    }
+
+    /// The JSON-RPC message in an event-stream answer
+    fn event_json(body: &str) -> serde_json::Value {
+        let data = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            // The stream may open with an empty event
+            .find(|data| data.starts_with('{'))
+            .unwrap_or_else(|| panic!("no event in {body}"));
+        serde_json::from_str(data).unwrap()
+    }
+
+    /// The settings rule over HTTP: tools and, at most, a widget (see
+    /// `get_info` in server.rs)
+    #[test]
+    fn over_http_too_the_server_offers_tools_and_at_most_a_widget() {
+        use super::super::tests::assert_allowed_capabilities;
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            test_tools(),
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let (status, body) = http(
+            port,
+            &post_request(
+                port,
+                "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover",
+            ),
+            &modern_body("server/discover", ""),
+        );
+        assert!(status.contains(" 200 "), "{status}");
+        assert_allowed_capabilities(&event_json(&body)["result"]["capabilities"]);
+        let (status, body) = http(port, &post_request(port, ""), INIT);
+        assert!(status.contains(" 200 "), "{status}");
+        assert_allowed_capabilities(&event_json(&body)["result"]["capabilities"]);
+    }
+
+    /// Without a session, hanging up is how a 2026-07-28 client cancels: a
+    /// play that waits for its station stops waiting then
+    #[test]
+    fn a_play_whose_agent_hangs_up_stops_waiting() {
+        use std::io::Write;
+        let (tx, commands) = crossbeam_channel::unbounded();
+        let tools = RadioTools::new(
+            tx,
+            Arc::new(std::sync::Mutex::new(
+                crate::app::state::AppSnapshot::default(),
+            )),
+            Arc::new(std::sync::Mutex::new(
+                radiotrope_app::data::favorites::FavoritesManager::new(),
+            )),
+        );
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let body = modern_body(
+            "tools/call",
+            r#""name":"play_url","arguments":{"url":"http://slow.test/stream","wait_seconds":30}"#,
+        );
+        let head = post_request(
+            port,
+            "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: play_url",
+        );
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let request = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        stream.write_all(request.as_bytes()).unwrap();
+        // The player gets the station and is slow with it; the call holds
+        // the other end of `taken` while it waits
+        let Ok(crate::app::state::AppCommand::Play {
+            taken: Some(taken), ..
+        }) = commands.recv_timeout(Duration::from_secs(5))
+        else {
+            panic!("the station must reach the player");
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!taken.is_closed(), "the call must be waiting");
+
+        drop(stream);
+        assert!(eventually(|| taken.is_closed()), "still waiting");
+    }
+
     #[test]
     fn a_request_whose_headers_trickle_in_is_dropped() {
         use std::io::{ErrorKind, Read, Write};
