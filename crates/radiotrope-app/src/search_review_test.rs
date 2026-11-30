@@ -1,0 +1,546 @@
+//! Search Stations end to end, in the real `App`, headless: the window's own
+//! handlers (`browse_ui`), a station directory on a local port, and the
+//! software renderer. The tests guard what the dialog does with answers
+//! that come late and with memory once it closes; the `#[ignore]`d ones at
+//! the end measure memory, speed and frame times (see `measure`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use radiotrope_app::data::cache::ImageCache;
+use radiotrope_app::data::favorites::FavoritesManager;
+use radiotrope_app::network::browse_logos::BrowseLogos;
+use radiotrope_app::network::LogoService;
+use radiotrope_app::providers::RadiotropeProvider;
+
+use super::*;
+use crate::ui_thread::testing::Jobs;
+
+/// The directory `browse_ui` lists and the held jobs are the process's:
+/// one of these tests at a time
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// How long a test waits for the directory before it gives up
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A station directory on a local port. A search for a name finds
+/// `stations` stations called "<name> <n>"; "none" finds nothing.
+struct Directory {
+    base: String,
+    /// Every request seen, as "GET /v1/…"
+    requests: Arc<Mutex<Vec<String>>>,
+    /// Requests whose path and query contain the key wait this long
+    delays: Arc<Mutex<HashMap<String, Duration>>>,
+    /// Answer 503 to everything
+    failing: Arc<AtomicBool>,
+    /// How many stations every list has
+    stations: Arc<AtomicUsize>,
+}
+
+/// ISO codes the directory lists stations for
+const COUNTRIES: [&str; 46] = [
+    "AE", "AR", "AT", "AU", "BE", "BG", "BR", "CA", "CH", "CL", "CO", "CZ", "DE", "DK", "ES", "FI",
+    "FR", "GB", "GR", "HR", "HU", "IE", "IL", "IN", "IT", "JP", "KR", "MX", "NL", "NO", "NZ", "PL",
+    "PT", "RO", "RS", "RU", "SE", "SI", "SK", "TN", "TR", "UA", "US", "UY", "VE", "ZA",
+];
+
+/// As many genres as the real directory has
+const GENRES: usize = 273;
+
+impl Directory {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let origin = format!("http://{}", listener.local_addr().expect("its address"));
+        let directory = Self {
+            base: format!("{origin}/v1"),
+            requests: Default::default(),
+            delays: Default::default(),
+            failing: Default::default(),
+            stations: Arc::new(AtomicUsize::new(2500)),
+        };
+        let (requests, delays, failing, stations) = (
+            directory.requests.clone(),
+            directory.delays.clone(),
+            directory.failing.clone(),
+            directory.stations.clone(),
+        );
+        let logo = Arc::new(logo_png());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (requests, delays, failing, stations, origin, logo) = (
+                    requests.clone(),
+                    delays.clone(),
+                    failing.clone(),
+                    stations.clone(),
+                    origin.clone(),
+                    logo.clone(),
+                );
+                // Each on its own thread: a slow answer holds up no other
+                std::thread::spawn(move || {
+                    let Ok(read) = stream.try_clone() else { return };
+                    let mut reader = BufReader::new(read);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                        header.clear();
+                    }
+                    let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                    requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("GET {target}"));
+                    let delay = delays
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|(key, _)| target.contains(key.as_str()))
+                        .map(|(_, delay)| *delay);
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
+                    let (status, kind, body) = if failing.load(Ordering::Relaxed) {
+                        (503, "application/json", b"{}".to_vec())
+                    } else if target.starts_with("/logo/") {
+                        (200, "image/png", logo.to_vec())
+                    } else {
+                        let total = stations.load(Ordering::Relaxed);
+                        let (status, body) = answer(&origin, &target, total);
+                        (status, "application/json", body.into_bytes())
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        directory
+    }
+
+    fn delay(&self, part: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(part.to_string(), delay);
+    }
+
+    /// How many requests had `part` in their path and query
+    fn asked(&self, part: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|request| request.contains(part))
+            .count()
+    }
+}
+
+/// A logo as stations have them: bigger than a row shows it
+fn logo_png() -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(256, 256, |x, y| {
+        image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+    });
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("a PNG");
+    out
+}
+
+/// The directory's answer to a request: (status, JSON)
+fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
+    let url = reqwest::Url::parse(&format!("http://x{target}")).expect("a request target");
+    let get = |key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    };
+    match url.path() {
+        "/v1/stations" => {
+            let name = get("q").unwrap_or_default();
+            let total = match name.as_str() {
+                "none" => 0,
+                "few" => 3,
+                _ => total,
+            };
+            let limit: usize = get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
+            let start: usize = get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+            let end = (start + limit).min(total);
+            let label = match name.as_str() {
+                "" => "Station".to_string(),
+                // A name no row has room for
+                "long" => "The Extraordinarily Long-Named Community Radio Station \
+                           of the Northern Coastal Districts and Surrounding Islands"
+                    .to_string(),
+                _ => name.clone(),
+            };
+            let stations: Vec<String> = (start..end)
+                .map(|i| station_json(origin, &label, i))
+                .collect();
+            let next = if end < total {
+                format!("\"{end}\"")
+            } else {
+                "null".into()
+            };
+            (
+                200,
+                format!(
+                    r#"{{"stations":[{}],"total":{total},"next_cursor":{next},"snapshot":1}}"#,
+                    stations.join(",")
+                ),
+            )
+        }
+        "/v1/genres" => {
+            let items: Vec<String> = (0..GENRES)
+                .map(|i| {
+                    format!(
+                        r#"{{"slug":"genre-{i}","name":"Genre {i}","stations":{}}}"#,
+                        1000 - i
+                    )
+                })
+                .collect();
+            (200, format!(r#"{{"items":[{}]}}"#, items.join(",")))
+        }
+        "/v1/countries" => {
+            let items: Vec<String> = COUNTRIES
+                .iter()
+                .enumerate()
+                .map(|(i, code)| format!(r#"{{"code":"{code}","stations":{}}}"#, 5000 - 100 * i))
+                .collect();
+            (200, format!(r#"{{"items":[{}]}}"#, items.join(",")))
+        }
+        "/v1/languages" => (
+            200,
+            r#"{"items":[{"code":"eng","stations":9}]}"#.to_string(),
+        ),
+        "/v1/categories" => (200, r#"{"items":[]}"#.to_string()),
+        _ => (404, "{}".to_string()),
+    }
+}
+
+/// One station as the directory sends it: a logo of its own, three genres
+/// and two streams
+fn station_json(origin: &str, label: &str, i: usize) -> String {
+    let n = i + 1;
+    format!(
+        r#"{{"id":"st_{i:013}","name":"{label} {n}","country":"{country}","region":"Region {r}",
+           "city":null,"languages":["eng","deu"],"homepage":"https://station{n}.example/",
+           "geo":null,"category":{{"code":10,"name":"Pop music"}},
+           "genres":[{{"slug":"jazz","name":"Jazz"}},{{"slug":"soul","name":"Soul"}},
+                     {{"slug":"blues","name":"Blues"}}],
+           "status":"online","logo":"{origin}/logo/{n}.png","logo_source":"official",
+           "streams":[{{"url":"https://stream{n}.example/live.mp3","codec":"mp3",
+                        "bitrate_kbps":128,"hls":false,"status":"online"}},
+                      {{"url":"https://stream{n}.example/live.aac","codec":"aac",
+                        "bitrate_kbps":64,"hls":false,"status":"online"}}]}}"#,
+        country = COUNTRIES[i % COUNTRIES.len()],
+        r = i % 7,
+    )
+}
+
+/// The window with Search Stations wired as in the app, on a directory of
+/// the test's own
+struct Search {
+    ui: App,
+    window: Rc<MinimalSoftwareWindow>,
+    pixels: SharedPixelBuffer<Rgb8Pixel>,
+    time: Rc<Cell<Duration>>,
+    jobs: Jobs,
+    directory: Directory,
+    /// The logo caches' folder, removed at the end
+    folder: std::path::PathBuf,
+    _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+/// What one frame cost the window's thread
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    /// The directory's answers and logos put on screen (our code)
+    jobs: Duration,
+    /// Timers, animations and change handlers
+    update: Duration,
+    /// The software renderer
+    draw: Duration,
+}
+
+impl Frame {
+    fn total(&self) -> Duration {
+        self.jobs + self.update + self.draw
+    }
+}
+
+static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+impl Search {
+    /// The window showing `shot` (one of the snapshot tool's), then wired
+    /// to the directory. `keep_buffer`: draw only what changed.
+    fn open(shot: &str, options: Options, keep_buffer: bool) -> Self {
+        let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let platform = HeadlessPlatform {
+            keep_buffer,
+            ..Default::default()
+        };
+        let made = platform.window.clone();
+        let time = platform.time.clone();
+        slint::platform::set_platform(Box::new(platform)).expect("no other Slint platform yet");
+        let shot = SHOTS
+            .iter()
+            .find(|candidate| candidate.name == shot)
+            .expect("the shot exists");
+        let Staged { ui, window, pixels } =
+            stage(&made, shot, "dark", &options).expect("the screen opens");
+
+        let directory = Directory::start();
+        crate::browse_ui::use_directory(
+            RadiotropeProvider::with_base_url(&directory.base).expect("a directory client"),
+        );
+        let jobs = crate::ui_thread::testing::hold();
+        let folder = std::env::temp_dir().join(format!(
+            "radiotrope_search_review_{}_{}",
+            std::process::id(),
+            FOLDERS.fetch_add(1, Ordering::SeqCst)
+        ));
+        let cache = |name: &str| ImageCache::with_dir(folder.join(name)).expect("a cache folder");
+        let (tx, _rx) = crossbeam_channel::bounded(8);
+        let ctx = crate::context::AppContext {
+            ui: ui.as_weak(),
+            tx: crate::app::ui_sender::UiSender::new(tx),
+            state: Default::default(),
+            favorites: Arc::new(Mutex::new(FavoritesManager::new())),
+            logos: Arc::new(LogoService::with_cache(cache("favorites")).expect("a logo service")),
+        };
+        crate::browse_ui::setup(
+            &ui,
+            &ctx,
+            Arc::new(BrowseLogos::with_cache(cache("browse"))),
+            &Default::default(),
+        );
+        // The directory's own lists, not the snapshot tool's
+        crate::browse_ui::forget_filter_entries();
+        ui.set_top_countries(ModelRc::default());
+        ui.set_top_genres(ModelRc::default());
+        // Nothing of the test reaches the settings or the favorites on disk
+        ui.on_search_order_changed(|_| {});
+        ui.on_toggle_browse_favorite(|_| {});
+        ui.on_play_station(|_| {});
+        let mut search = Self {
+            ui,
+            window,
+            pixels,
+            time,
+            jobs,
+            directory,
+            folder,
+            _one_at_a_time: one_at_a_time,
+        };
+        search.frame();
+        search
+    }
+
+    /// The default window with the dialog as it opens
+    fn open_default() -> Self {
+        let mut search = Self::open("search-popular", Options::default(), false);
+        search.search("");
+        search
+    }
+
+    /// One frame: the clock moves on, the answers waiting are shown, the
+    /// window draws what changed
+    fn frame(&mut self) -> Frame {
+        let jobs: Duration = self.jobs.run().iter().sum();
+        let after_jobs = Instant::now();
+        self.time.set(self.time.get() + Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+        let after_update = Instant::now();
+        let stride = self.pixels.width() as usize;
+        let pixels = &mut self.pixels;
+        self.window.draw_if_needed(|renderer| {
+            renderer.render(pixels.make_mut_slice(), stride);
+        });
+        Frame {
+            jobs,
+            update: after_update - after_jobs,
+            draw: after_update.elapsed(),
+        }
+    }
+
+    /// Frames until `done`, waiting for the directory in between. The
+    /// frames drawn.
+    fn frames_until(&mut self, what: &str, done: impl Fn(&App) -> bool) -> Vec<Frame> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut frames = vec![self.frame()];
+        while !done(&self.ui) {
+            assert!(Instant::now() < deadline, "waited too long for {what}");
+            let job = self.jobs.run_next(Duration::from_millis(5));
+            let mut frame = self.frame();
+            frame.jobs += job.unwrap_or_default();
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// Frames for `time` of the wall clock, with what comes meanwhile
+    fn frames_for(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            self.jobs.run_next(Duration::from_millis(5));
+            self.frame();
+        }
+    }
+
+    /// Search for `name` as the dialog does, and wait for the first page
+    fn search(&mut self, name: &str) -> Vec<Frame> {
+        self.ui
+            .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
+        self.frames_until("the first page", |ui| !ui.get_search_loading())
+    }
+
+    /// Ask for the next page as the list does near its end, and wait for it
+    fn next_page(&mut self) -> Vec<Frame> {
+        assert!(self.ui.get_has_more(), "the list has a next page");
+        self.ui.set_search_loading_more(true);
+        self.ui.invoke_load_more_stations();
+        self.frames_until("the next page", |ui| !ui.get_search_loading_more())
+    }
+
+    /// Wait until the rows on screen have their logos
+    fn logos_shown(&mut self) {
+        self.frames_until("the logos", |ui| {
+            let first = ui.get_browse_visible_first().max(0) as usize;
+            let count = ui.get_browse_visible_count().max(0) as usize;
+            let logos = ui.get_browse_logos();
+            (first..first + count)
+                .all(|row| logos.row_data(row).is_none_or(|logo| logo.size().width > 0))
+        });
+    }
+
+    fn rows(&self) -> usize {
+        self.ui.get_search_results().row_count()
+    }
+
+    fn first_name(&self) -> String {
+        self.ui
+            .get_search_results()
+            .row_data(0)
+            .map(|row| row.name.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Rows of the list that hold a decoded logo
+    fn logos_held(&self) -> usize {
+        self.ui
+            .get_browse_logos()
+            .iter()
+            .filter(|logo| logo.size().width > 0)
+            .count()
+    }
+
+    /// Esc, and the frames of the fade-out
+    fn close(&mut self) {
+        press(&self.ui, Key::Escape);
+        for _ in 0..12 {
+            self.frame();
+        }
+        assert!(!self.ui.get_dialog_open(), "Esc closed the dialog");
+    }
+
+    fn reopen(&mut self) {
+        self.ui
+            .invoke_snapshot_open("search".into(), "popular".into());
+        self.frame();
+    }
+
+    /// Turn the wheel over the results
+    fn wheel(&mut self, delta: f32) {
+        let size = self
+            .ui
+            .window()
+            .size()
+            .to_logical(self.ui.window().scale_factor());
+        let position = slint::LogicalPosition::new(size.width * 0.6, size.height * 0.62);
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: delta,
+            });
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+#[test]
+fn a_new_search_wins_over_an_older_one_that_answers_later() {
+    let mut search = Search::open_default();
+    assert_eq!(search.first_name(), "Station 1");
+    search.directory.delay("q=slow", Duration::from_millis(400));
+
+    // The slow one is asked first and answers last
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    assert_eq!(search.rows(), 0, "the old list went at once");
+    search.search("fast");
+    assert_eq!(search.first_name(), "fast 1");
+    assert_eq!(search.directory.asked("q=slow"), 1);
+
+    search.frames_for(Duration::from_millis(700));
+    assert_eq!(search.first_name(), "fast 1", "the late answer is dropped");
+    assert_eq!(search.rows(), 100);
+    assert!(!search.ui.get_search_loading());
+    assert_eq!(search.ui.get_search_error(), "");
+}
+
+#[test]
+fn a_new_search_drops_the_next_page_of_the_old_list() {
+    let mut search = Search::open_default();
+    search
+        .directory
+        .delay("cursor=100", Duration::from_millis(400));
+    // The old list's second page is on its way
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.frame();
+
+    search.search("fast");
+    search.frames_for(Duration::from_millis(700));
+    assert_eq!(search.rows(), 100, "the old list's page is not added");
+    assert!((0..100).all(|row| {
+        search
+            .ui
+            .get_search_results()
+            .row_data(row)
+            .is_some_and(|station| station.name.starts_with("fast "))
+    }));
+    assert!(!search.ui.get_search_loading_more());
+
+    // And the new list pages on from its own first page
+    search.directory.delay("cursor=100", Duration::ZERO);
+    search.next_page();
+    assert_eq!(search.rows(), 200);
+    let last = search.ui.get_search_results().row_data(199);
+    assert_eq!(last.map(|station| station.name), Some("fast 200".into()));
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "search_review_measure.rs"]
+mod measure;

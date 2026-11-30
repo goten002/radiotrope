@@ -43,6 +43,7 @@ mod stats_ui;
 mod stream_edit;
 #[cfg(feature = "desktop")]
 mod tray;
+mod ui_thread;
 mod update_ui;
 mod view_options;
 mod viz_ui;

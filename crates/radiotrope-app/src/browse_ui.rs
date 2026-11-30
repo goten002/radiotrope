@@ -110,7 +110,7 @@ pub(crate) fn setup(
                 .name("load-more".into())
                 .spawn(move || {
                     let results = fetch_browse_page(&query, offset);
-                    let _ = slint::invoke_from_event_loop(move || {
+                    crate::ui_thread::post(move || {
                         let Some(ui) = ui_weak.upgrade() else { return };
                         // A new search or the other mode's list replaced this
                         // one meanwhile (and cleared its loading mark)
@@ -216,7 +216,7 @@ pub(crate) fn setup(
                 .name("load-filters".into())
                 .spawn(move || {
                     let results = browse_directory().and_then(|p| p.browse_categories());
-                    let _ = slint::invoke_from_event_loop(move || {
+                    crate::ui_thread::post(move || {
                         let Some(ui) = ui_weak.upgrade() else { return };
                         match results {
                             Ok(categories) => {
@@ -265,7 +265,7 @@ pub(crate) fn setup(
                 .name("load-top-filters".into())
                 .spawn(move || {
                     let results = browse_directory().and_then(|p| p.browse_categories());
-                    let _ = slint::invoke_from_event_loop(move || {
+                    crate::ui_thread::post(move || {
                         let Some(ui) = ui_weak.upgrade() else { return };
                         match results {
                             Ok(categories) => {
@@ -388,12 +388,21 @@ fn fetch_browse_page(
 /// The directory the station browser lists, made once: it remembers where
 /// each list's next page starts
 fn browse_directory() -> radiotrope_app::error::Result<Arc<RadiotropeProvider>> {
-    static DIRECTORY: std::sync::OnceLock<Arc<RadiotropeProvider>> = std::sync::OnceLock::new();
-    if let Some(directory) = DIRECTORY.get() {
+    let mut made = lock(&DIRECTORY);
+    if let Some(directory) = made.as_ref() {
         return Ok(directory.clone());
     }
     let directory = Arc::new(RadiotropeProvider::new()?);
-    Ok(DIRECTORY.get_or_init(|| directory).clone())
+    *made = Some(directory.clone());
+    Ok(directory)
+}
+
+static DIRECTORY: Mutex<Option<Arc<RadiotropeProvider>>> = Mutex::new(None);
+
+/// List another directory from now on (a test's own, on a local port)
+#[cfg(test)]
+pub(crate) fn use_directory(directory: RadiotropeProvider) {
+    *lock(&DIRECTORY) = Some(Arc::new(directory));
 }
 
 /// Replace the browser list with the first page of `query`, fetched in the
@@ -426,7 +435,7 @@ fn start_browse(
         .name("station-browse".into())
         .spawn(move || {
             let results = fetch_browse_page(&query, 0);
-            let _ = slint::invoke_from_event_loop(move || {
+            crate::ui_thread::post(move || {
                 let Some(ui) = ui_weak.upgrade() else { return };
                 if gen.load(Ordering::Relaxed) != my_gen {
                     return;
@@ -714,6 +723,12 @@ fn name_from_slug(slug: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Forget the lists, as in a window just started
+#[cfg(test)]
+pub(crate) fn forget_filter_entries() {
+    ALL_FILTER_ENTRIES.with_borrow_mut(|all| all.clear());
 }
 
 /// Keep a kind's entries for its filter's list

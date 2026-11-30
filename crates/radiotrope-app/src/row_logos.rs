@@ -107,7 +107,7 @@ impl RowLogos {
             let (rgba, w, h) = radiotrope_app::visual::with_backdrop(rgba, w, h);
             let ui = ui.clone();
             let this = self.clone();
-            let _ = slint::invoke_from_event_loop(move || {
+            crate::ui_thread::post(move || {
                 let Some(ui) = ui.upgrade() else { return };
                 this.set_logo(&ui, gen, row, &rgba, w, h);
             });
