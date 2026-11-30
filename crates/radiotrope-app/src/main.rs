@@ -423,13 +423,29 @@ fn main() {
             });
         }
     };
+    // The directory, asked past the cache: for the favorites' monthly
+    // check and for a station that fails to play
+    let directory_lookup = app::controller::fresh_streams::directory_lookup();
+    // Favorites that took in streams from the directory are saved and shown
+    let favorites_checked = {
+        let refresh = logos_refreshed.clone();
+        move || {
+            favorites_ui::save_favorites();
+            refresh();
+        }
+    };
     prune_caches_daily(
-        favorites.clone(),
-        favorites_loaded,
-        shared_state.clone(),
-        logo_service.clone(),
-        browse_logos.clone(),
+        caches::Upkeep {
+            favorites: favorites.clone(),
+            favorites_loaded,
+            shared_state: shared_state.clone(),
+            logo_service: logo_service.clone(),
+            browse_logos: browse_logos.clone(),
+            api_cache: radiotrope_app::network::ApiCache::open_default(),
+            lookup: Some(directory_lookup.clone()),
+        },
         logos_refreshed,
+        favorites_checked.clone(),
     );
     browse_ui::setup(&ui, &ctx, browse_logos, &settings);
     import_ui::setup(&ui, &ctx);
@@ -440,13 +456,20 @@ fn main() {
     let schedule_path = radiotrope_app::data::data_path(radiotrope_app::data::schedule::FILE_NAME);
     let play_reporter = app::controller::play_report::reporter(favorites.clone());
     let backups_of = app::controller::fallback::favorite_backups(favorites.clone());
+    let stream_finder = app::controller::fresh_streams::finder(
+        favorites.clone(),
+        cmd_tx.clone(),
+        directory_lookup,
+        Arc::new(favorites_checked),
+    );
     let controller = std::thread::Builder::new()
         .name("controller".into())
         .spawn(move || {
             let mut ctrl = AppController::new(cmd_rx, ctrl_tx, ctrl_state, analysis_tx, stats_tx)
                 .with_cover_source(cover_source)
                 .with_play_reporter(play_reporter)
-                .with_backups_of(backups_of);
+                .with_backups_of(backups_of)
+                .with_stream_finder(stream_finder);
             #[cfg(feature = "desktop")]
             {
                 ctrl = ctrl.with_observer(media::observer());

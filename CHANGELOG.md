@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - `radiotrope-probe` names itself to stations as `RadiotropeProbe/<version>`, and a program using it as a library can set its own User-Agent with `set_user_agent`.
 
 ### Changed
+- Station lists (search, top stations, a country or genre) are kept for a day instead of 15 minutes, so opening Search Stations and paging through it asks the directory far less. A station that fails to play is looked up in the directory again on the spot, and streams it lists that the player didn't have are tried at once, so a station that moved keeps playing.
+- Favorites work with no internet connection: their logos are now kept with the favorites in the settings folder (`logos`), not in the cache folder that the system or a clean-up tool may empty. Logos already downloaded are moved there at the first start. Nothing of a favorite is removed by age or size.
+- A favorite saved from the directory is checked there once a month: streams the directory has added are added after the favorite's own. Its name, its default stream, its order and streams you added are never changed or removed.
+- Directory answers are downloaded compressed (a page of 100 stations is 13 KB instead of 88 KB).
 - Version 0.1.0. `--version` names the program (`radiotrope 0.1.0`, not `radiotrope-app 0.1.0-dev`). Building needs Rust 1.95 or newer.
 - The Linux app id is `app.radiotrope.Radiotrope` (window, launcher, icon and tray). An older hand-installed `radiotrope.desktop` should be removed. Settings and favorites stay where they were.
 - AAC+ (HE-AAC) now uses the system's libfdk-aac, loaded at run time, instead of a copy built into the programs. Where the library is not installed (or is a build without HE-AAC), AAC+ stations play their AAC-LC core with the built-in decoder and show as "AAC"; the README says how to install the library. The programs no longer contain FDK AAC code, and a `system-fdk` cargo feature builds them without the loader.
@@ -62,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Stations > Undo Favorites Import. The import dialog already shows what an import will do before it changes anything. Phones can still undo an import they sent.
 
 ### Fixed
+- Editing a favorite no longer throws its logo away before the new one has arrived: with no internet the logo used to be lost, even after a simple rename.
 - An agent that cancels a play request it is waiting on (or closes its network connection) is let go at once; the request used to wait out its full time, up to 30 seconds. The station keeps starting either way.
 - HLS stations that send their audio as fragmented MP4 (fMP4, CMAF) now play when their stream leaves out a descriptor that most players never look at. All RadioMv stations were affected: they showed "Can't play this station: … missing sl config descriptor", and `radiotrope-probe` reported them as down. AAC and AAC+ play this way, and so do FLAC, Opus and MP3 in fMP4 (SomaFM's FLAC stream, for one).
 - An fMP4 HLS station no longer uses more memory the longer it plays (it grew by about 2 MB an hour, also on stations that played before, such as SomaFM's), and it keeps playing when the station changes its encoding in mid-stream.

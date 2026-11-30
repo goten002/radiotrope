@@ -338,6 +338,57 @@ impl Station {
         true
     }
 
+    /// Take in what the directory says of this station now (`fresh`),
+    /// without taking anything away: the station is the user's, who may
+    /// have named it, picked its default stream or added streams of their
+    /// own, and it must keep playing when the directory is wrong.
+    ///
+    /// - Streams the directory lists and the station lacks are added after
+    ///   its own, up to `max_streams` in all. The default stays the
+    ///   default, and no stream is removed: one that stopped working gives
+    ///   way to the next when the station is played.
+    /// - A stream both have takes the directory's codec, bitrate and
+    ///   status.
+    /// - The homepage, language, genres, logo and country are filled in
+    ///   where the station has none.
+    ///
+    /// Returns whether anything changed.
+    pub fn merge_directory(&mut self, fresh: &Station, max_streams: usize) -> bool {
+        let before = self.clone();
+        let mut streams = self.streams.clone();
+        for theirs in &fresh.streams {
+            match streams.iter().position(|s| s.url == theirs.url) {
+                Some(at) => {
+                    let ours = &mut streams[at];
+                    ours.codec = theirs.codec.clone().or(ours.codec.take());
+                    ours.bitrate = theirs.bitrate.or(ours.bitrate);
+                    ours.hls = theirs.hls;
+                    ours.status = theirs.status.clone();
+                }
+                None if streams.len() < max_streams => streams.push(theirs.clone()),
+                None => {}
+            }
+        }
+        let default = self.url.clone();
+        self.set_streams(streams, &default);
+        if self.homepage.is_none() {
+            self.homepage = fresh.homepage.clone();
+        }
+        if self.language.is_none() {
+            self.language = fresh.language.clone();
+        }
+        if self.genres.is_empty() {
+            self.genres = fresh.genres.clone();
+        }
+        if self.logo_url.is_none() {
+            self.logo_url = fresh.logo_url.clone();
+        }
+        if self.country.is_none() {
+            self.country = fresh.country.clone();
+        }
+        *self != before
+    }
+
     /// Make the stream at `url` the default. False when the station has
     /// no such stream.
     pub fn set_default(&mut self, url: &str) -> bool {
@@ -427,6 +478,11 @@ pub struct Favorite {
     /// Sort order (lower = higher priority)
     #[serde(default)]
     pub sort_order: i32,
+
+    /// When the directory was last asked about this station (Unix
+    /// timestamp); none for one never asked about since it was added
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<u64>,
 }
 
 /// How much a station was listened to on this computer
@@ -487,6 +543,7 @@ impl Favorite {
             station,
             added_at: now,
             sort_order: 0,
+            checked_at: None,
         }
     }
 

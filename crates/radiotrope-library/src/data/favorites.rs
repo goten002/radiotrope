@@ -818,6 +818,65 @@ impl FavoritesManager {
         }
     }
 
+    /// The favorites from the directory whose stored data is older than
+    /// `after` (counted from when they were added, or last looked up), the
+    /// one waiting longest first, `max` at most: each as its id and its
+    /// directory id. See [`directory_checked`](Self::directory_checked).
+    pub fn directory_checks_due(
+        &self,
+        now: u64,
+        after: std::time::Duration,
+        max: usize,
+    ) -> Vec<(String, String)> {
+        let mut due: Vec<(u64, String, String)> = self
+            .favorites
+            .iter()
+            .filter_map(|(id, f)| {
+                let directory_id = f.station.provider_id.as_deref().filter(|d| !d.is_empty())?;
+                let last = f.checked_at.unwrap_or(0).max(f.added_at);
+                // A time in the future (the clock was set back) is due
+                let waited = now.checked_sub(last).is_none_or(|w| w >= after.as_secs());
+                waited.then(|| (last, id.clone(), directory_id.to_string()))
+            })
+            .collect();
+        due.sort();
+        due.truncate(max);
+        due.into_iter().map(|(_, id, d)| (id, d)).collect()
+    }
+
+    /// The directory was asked about the favorite `id` at `now` and
+    /// answered `fresh`: what it says is taken in (see
+    /// [`Station::merge_directory`]), with nothing of the favorite taken
+    /// away. `None` is a station the directory no longer has: the favorite
+    /// stays as it is, and plays for as long as its streams do. Either
+    /// way it isn't asked about again for a while. (When the directory
+    /// can't be reached, don't call this: the favorite stays due.)
+    ///
+    /// Returns whether the favorite's station changed; false too when
+    /// there is no such favorite.
+    pub fn directory_checked(
+        &mut self,
+        id: &str,
+        fresh: Option<&crate::data::types::Station>,
+        now: u64,
+        max_streams: usize,
+    ) -> bool {
+        let Some(favorite) = self.favorites.get_mut(id) else {
+            return false;
+        };
+        let changed = fresh.is_some_and(|fresh| {
+            // Never another station's answer
+            fresh.provider_id == favorite.station.provider_id
+                && favorite.station.merge_directory(fresh, max_streams)
+        });
+        favorite.checked_at = Some(now);
+        self.dirty = true;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
     /// Get all favorites
     pub fn all(&self) -> Vec<&Favorite> {
         self.favorites.values().collect()
@@ -1402,6 +1461,165 @@ fn read_entries(file: StoredFavoritesFile, path: &Path) -> HashMap<String, Favor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod directory_checks {
+        use super::*;
+        use crate::data::types::Stream;
+        use std::time::Duration;
+
+        const DAY: u64 = 24 * 3600;
+        const MONTH: Duration = Duration::from_secs(30 * DAY);
+        const NOW: u64 = 2_000_000_000;
+
+        fn from_directory(name: &str, url: &str, id: &str, added: u64) -> Favorite {
+            let mut favorite = Favorite::from_station(
+                Station::new(name, url).with_provider("radiotrope", Some(id.to_string())),
+            );
+            favorite.added_at = added;
+            favorite
+        }
+
+        #[test]
+        fn only_directory_favorites_a_month_old_are_due_the_oldest_first() {
+            let mut favorites = FavoritesManager::new();
+            let old = from_directory("Old", "http://old/1", "st_old", NOW - 40 * DAY);
+            let older = from_directory("Older", "http://older/1", "st_older", NOW - 90 * DAY);
+            let new = from_directory("New", "http://new/1", "st_new", NOW - 29 * DAY);
+            let mut checked = from_directory("Checked", "http://chk/1", "st_chk", NOW - 90 * DAY);
+            checked.checked_at = Some(NOW - DAY);
+            let mut custom = Favorite::new("Custom", "http://custom/1");
+            custom.added_at = NOW - 400 * DAY;
+            let (old_id, older_id) = (old.id(), older.id());
+            for favorite in [old, older, new, checked, custom] {
+                favorites.add(favorite).unwrap();
+            }
+            assert_eq!(
+                favorites.directory_checks_due(NOW, MONTH, 10),
+                vec![
+                    (older_id.clone(), "st_older".to_string()),
+                    (old_id, "st_old".to_string())
+                ]
+            );
+            assert_eq!(
+                favorites.directory_checks_due(NOW, MONTH, 1),
+                vec![(older_id, "st_older".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_check_adds_the_directorys_new_streams_and_takes_nothing_away() {
+            let mut favorites = FavoritesManager::new();
+            // The user renamed it, made the 64 kbps stream the default
+            // and added a stream of their own
+            let mut favorite =
+                from_directory("My Jazz", "http://jazz/64", "st_jazz", NOW - 40 * DAY);
+            favorite.station.set_streams(
+                vec![
+                    Stream::new("http://jazz/128"),
+                    Stream::new("http://jazz/64"),
+                    Stream::new("http://mine/jazz"),
+                ],
+                "http://jazz/64",
+            );
+            favorite.station.logo_url = Some("http://mine/logo.png".into());
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+
+            // The directory moved the 128 kbps stream and renamed the station
+            let fresh = Station::new("Jazz FM", "http://new.jazz/128")
+                .with_streams(vec![
+                    Stream::new("http://new.jazz/128")
+                        .with_audio_info(Some("AAC".into()), Some(128)),
+                    Stream::new("http://jazz/64").with_audio_info(Some("MP3".into()), Some(64)),
+                ])
+                .with_provider("radiotrope", Some("st_jazz".into()))
+                .with_logo("https://assets.example/st_jazz.webp?v=2")
+                .with_homepage("https://jazz.example");
+            assert!(favorites.directory_checked(&id, Some(&fresh), NOW, 12));
+
+            let favorite = favorites.get(&id).expect("the id didn't move");
+            assert_eq!(favorite.name(), "My Jazz");
+            assert_eq!(favorite.url(), "http://jazz/64");
+            assert_eq!(
+                favorite.station.logo_url.as_deref(),
+                Some("http://mine/logo.png")
+            );
+            assert_eq!(
+                favorite.station.homepage.as_deref(),
+                Some("https://jazz.example")
+            );
+            let urls: Vec<&str> = favorite
+                .station
+                .streams
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [
+                    "http://jazz/128",
+                    "http://jazz/64",
+                    "http://mine/jazz",
+                    "http://new.jazz/128"
+                ]
+            );
+            // What the directory knows of a stream both have
+            assert_eq!(favorite.station.bitrate, Some(64));
+            assert_eq!(favorite.checked_at, Some(NOW));
+            assert!(favorites.is_dirty());
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+        }
+
+        #[test]
+        fn a_retired_station_or_another_stations_answer_changes_nothing() {
+            let mut favorites = FavoritesManager::new();
+            let favorite = from_directory("Gone FM", "http://gone/1", "st_gone", NOW - 40 * DAY);
+            let (id, before) = (favorite.id(), favorite.station.clone());
+            favorites.add(favorite).unwrap();
+
+            // The directory no longer has it: it stays, and isn't asked
+            // about again tomorrow
+            assert!(!favorites.directory_checked(&id, None, NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+
+            let other = Station::new("Other", "http://other/1")
+                .with_provider("radiotrope", Some("st_other".into()));
+            assert!(!favorites.directory_checked(&id, Some(&other), NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(!favorites.directory_checked("no-such-id", Some(&other), NOW, 12));
+        }
+
+        #[test]
+        fn no_more_streams_are_added_than_a_station_may_have() {
+            let mut station = Station::new("A", "http://a/0");
+            let fresh = Station::new("A", "http://a/1").with_streams(
+                (1..=5)
+                    .map(|i| Stream::new(format!("http://a/{i}")))
+                    .collect(),
+            );
+            assert!(station.merge_directory(&fresh, 3));
+            assert_eq!(station.streams.len(), 3);
+            assert_eq!(station.url, "http://a/0");
+            // Nothing new the second time
+            assert!(!station.merge_directory(&fresh, 3));
+        }
+
+        #[test]
+        fn the_check_time_is_saved_and_read_back() {
+            let path = temp_path();
+            let mut favorites = FavoritesManager::new();
+            let favorite = from_directory("Kept", "http://kept/1", "st_kept", NOW - 40 * DAY);
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+            favorites.directory_checked(&id, None, NOW, 12);
+            favorites.save_to(&path).unwrap();
+            let read = FavoritesManager::load_from(&path).unwrap();
+            assert_eq!(read.get(&id).unwrap().checked_at, Some(NOW));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
     use crate::data::types::Station;
     use std::collections::HashSet;
     use std::env::temp_dir;

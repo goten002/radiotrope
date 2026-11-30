@@ -48,6 +48,13 @@ pub enum AppCommand {
         logo_url: Option<String>,
         country: Option<String>,
     },
+    /// The directory lists streams the station that just failed didn't
+    /// have (see `controller::fresh_streams`): they are tried, if the
+    /// station of `play_seq` is still the one that failed
+    MoreStreams {
+        play_seq: u64,
+        streams: Vec<String>,
+    },
     Stop,
     SetVolume(f32),
     Mute,
