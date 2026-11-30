@@ -26,7 +26,7 @@ use radiotrope_app::data::types::{url_to_id, Favorite, Station};
 use radiotrope_app::providers::ProviderRegistry;
 use radiotrope_app::providers::{Category, CategoryType, SearchOrder, StationFilter};
 
-use super::presence::{NetworkAgent, Place, Presence};
+use super::presence::{NetworkAgent, NetworkId, Place, Presence};
 use crate::app::state::{AppCommand, AppSnapshot};
 use crate::control::{
     self, check_length, sorted_genres, Control, EntryRequest, Found, Played, RecordingStart,
@@ -1653,9 +1653,30 @@ impl RadioTools {
                 .and_then(|parts| parts.extensions.get::<NetworkAgent>())
                 .map(|agent| Place::Network(agent.0.clone()))
         });
-        if let (Some(place), Some(name)) = (place, name) {
-            self.presence.set_name(&place, &name);
+        match (place, name) {
+            // No session, so this is where the request is counted: under
+            // the address and the name, which only the tools get to see
+            (Some(Place::Network(NetworkId::Address(ip))), name) => self
+                .presence
+                .client_seen(ip, name.as_deref().unwrap_or_default()),
+            (Some(place), Some(name)) => self.presence.set_name(&place, &name),
+            _ => {}
         }
+    }
+
+    /// The name the agent behind a request gives: 2026-07-28 clients name
+    /// themselves on every request; older ones once, in initialize
+    pub(super) fn agent_name(ctx: &RequestContext<RoleServer>) -> Option<String> {
+        ctx.meta
+            .client_info()
+            .map(|info| info.name)
+            .or_else(|| ctx.peer.peer_info().map(|p| p.client_info.name.clone()))
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Count a request for the agents chip, under its agent's name
+    pub(super) fn note_request(&self, ctx: &RequestContext<RoleServer>) {
+        self.note_agent(Self::agent_name(ctx), &ctx.extensions);
     }
 
     /// One of the directory's lists, narrowed and cut as the tool asked
@@ -1672,15 +1693,7 @@ impl RadioTools {
 
     /// Remember which agent changed the player, for get_status
     fn note_change(&self, ctx: &RequestContext<RoleServer>, action: impl Into<String>) {
-        // 2026-07-28 clients name themselves on every request; older ones
-        // once, in initialize
-        let name = ctx
-            .meta
-            .client_info()
-            .map(|info| info.name)
-            .or_else(|| ctx.peer.peer_info().map(|p| p.client_info.name.clone()))
-            .filter(|name| !name.is_empty());
-        self.note_agent(name.clone(), &ctx.extensions);
+        let name = Self::agent_name(ctx);
         let by = name.unwrap_or_else(|| "an agent".into());
         *self.last_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastChange {
             by,
