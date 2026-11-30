@@ -839,6 +839,7 @@ impl RadioTools {
 
     #[tool(
         title = "Play a stream URL",
+        meta = super::widget::tool_meta(),
         description = "Play a radio station by its stream URL, and wait until it plays or \
                        fails (wait_seconds, default 10)",
         annotations(
@@ -874,6 +875,7 @@ impl RadioTools {
 
     #[tool(
         title = "Play a station",
+        meta = super::widget::tool_meta(),
         description = "Play a station found by search_stations, by its id, and wait until it \
                        plays or fails (wait_seconds, default 10). The play is counted in the \
                        directory only if the user allowed Report Play Count.",
@@ -903,6 +905,7 @@ impl RadioTools {
 
     #[tool(
         title = "Play a favorite",
+        meta = super::widget::tool_meta(),
         description = "Play a favorite station by its id (ids come from list_favorites), and \
                        wait until it plays or fails (wait_seconds, default 10)",
         annotations(
@@ -994,6 +997,7 @@ impl RadioTools {
 
     #[tool(
         title = "Player status",
+        meta = super::widget::tool_meta(),
         description = "What is playing: playback state, station, song, volume, stream format, \
                        recording, the last error and the last change an agent made",
         annotations(read_only_hint = true, open_world_hint = false)

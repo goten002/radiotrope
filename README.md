@@ -538,6 +538,33 @@ older clients work side by side. Data comes back as structured JSON with output 
 tool carries hints (read-only, destructive, open-world) that clients use when
 asking for confirmation.
 
+### The player card (MCP Apps)
+
+In a chat app that supports [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+(Claude Desktop, VS Code with GitHub Copilot, Goose and others that run
+`radiotrope --mcp` on your computer), the answer to *"play some jazz"* or *"what's playing?"* comes with a
+small player card in the chat: the station, the song if the station sends one,
+and buttons for stop and play, the previous and next favorite, mute and volume.
+
+- The buttons call the same tools the agent uses (`stop`, `play_favorite`,
+  `play_url`, `set_volume`, `set_muted`, plus `list_favorites` and `get_status`
+  to know what to show), so the app may ask you to allow them, as it does for
+  the agent.
+- Stop and play: agents have no pause tool, so the middle button stops and
+  starts the station. Previous and next go through your favorites, in your order.
+- The card shows the player as it was when it was drawn, asks again after
+  every button, and every 5 seconds while it is on screen. MCP has no way yet
+  for a server to push a song change into a card.
+- It shows and changes nothing you set in Radiotrope's window, and loads
+  nothing from the internet: it is one page inside the program, with no
+  station logos (they would have to come from the stations' own sites).
+- Apps without MCP Apps, Claude Code among them, show the same text answers as
+  before.
+
+For developers: the page is `crates/radiotrope-app/src/mcp/player_widget.html`,
+served as `ui://radiotrope/player.html`. `python3 scripts/mcp-widget-shots.py
+OUT_DIR` checks it in headless Chromium and takes pictures of it.
+
 ### Agents on other computers
 
 Network access (MCP Streamable HTTP) is off until you turn it on in

@@ -20,6 +20,7 @@ use radiotrope_app::providers::{
 };
 
 use super::tools::RadioTools;
+use super::widget;
 use crate::app::state::{AppCommand, AppSnapshot};
 
 /// A directory with two stations; searching it takes `delay`, and it
@@ -243,6 +244,16 @@ impl Session {
         self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
         reply["result"].clone()
+    }
+
+    /// A request, in the way of a 2026-07-28 client or of an older one
+    /// (after `legacy_handshake`)
+    async fn ask(&mut self, modern: bool, method: &str, params: Value) -> Value {
+        if modern {
+            self.modern(method, params).await
+        } else {
+            self.request(method, params).await
+        }
     }
 
     async fn call(&mut self, tool: &str, arguments: Value) -> Value {
@@ -1717,15 +1728,17 @@ async fn the_server_offers_tools_and_at_most_a_widget() {
         }
     }
 
-    // Resources, if there are any, are the widget's pages and nothing else:
-    // `ui://` addresses holding HTML. No templates, since a template's
-    // address is made up by the caller.
+    // Resources are the widget's pages and nothing else: `ui://` addresses
+    // holding HTML. There is one, the player card. No templates, since a
+    // template's address is made up by the caller.
     let resources = s.modern("resources/list", json!({})).await;
-    if resources["error"]["code"] != -32601 {
-        for resource in resources["result"]["resources"]
+    {
+        let resources = resources["result"]["resources"]
             .as_array()
-            .expect("resources")
-        {
+            .expect("resources");
+        let uris: Vec<_> = resources.iter().map(|r| &r["uri"]).collect();
+        assert_eq!(uris, [widget::PLAYER_URI], "the card is the only resource");
+        for resource in resources {
             let uri = resource["uri"].as_str().unwrap_or_default();
             assert!(uri.starts_with("ui://"), "{uri} is not a widget page");
             let mime = resource["mimeType"].as_str().unwrap_or_default();
@@ -1745,10 +1758,14 @@ async fn the_server_offers_tools_and_at_most_a_widget() {
         "radiotrope://settings",
         "radiotrope://config",
         "file:///config.json",
+        "ui://radiotrope/settings.html",
+        "ui://radiotrope/player.html/../config.json",
+        "ui://radiotrope/",
     ] {
         let read = s.modern("resources/read", json!({"uri": uri})).await;
         assert!(read["error"].is_object(), "{uri} can be read: {read}");
     }
+    assert_the_card_keeps_the_rule(&s.modern("tools/list", json!({})).await);
     let prompts = s.modern("prompts/list", json!({})).await;
     assert_eq!(prompts["error"]["code"], -32601, "{prompts}");
 
@@ -1784,13 +1801,274 @@ async fn the_server_offers_tools_and_at_most_a_widget() {
     assert!(s.read_within(Duration::from_millis(200)).await.is_none());
 }
 
-/// Today there is no widget yet, so the server offers tools alone. The
-/// worker who adds the widget changes this one; the rule above stays.
+/// What the card's page does, read from its HTML: it calls its seven tools
+/// and no other, names no setting, and loads nothing from anywhere
+fn assert_the_card_keeps_the_rule(tool_list: &Value) {
+    let html = include_str!("player_widget.html");
+    // The tools the card may call: playback, volume, the favorites it steps
+    // through, and the read-only status. To add one, read the rule first.
+    const CARD_TOOLS: [&str; 7] = [
+        "get_status",
+        "list_favorites",
+        "play_favorite",
+        "play_url",
+        "stop",
+        "set_volume",
+        "set_muted",
+    ];
+    // Every tool the server has, looked for by name in the page, so a tool
+    // added to the page is seen here whatever the page's code looks like
+    let mut called = Vec::new();
+    for name in tool_names(tool_list) {
+        if html.contains(&format!("\"{name}\"")) {
+            called.push(name);
+        }
+    }
+    called.sort_unstable();
+    let mut allowed = CARD_TOOLS.to_vec();
+    allowed.sort_unstable();
+    assert_eq!(called, allowed, "the tools the card calls");
+    // The page has one way to call a tool, and gives it names from its list
+    assert_eq!(html.matches("\"tools/call\"").count(), 1);
+    let calls = html.matches("callTool(").count();
+    assert!(calls > CARD_TOOLS.len(), "{calls}");
+    // All but `function callTool(` itself
+    assert_eq!(html.matches("callTool(TOOLS.").count(), calls - 1);
+
+    let lower = html.to_lowercase();
+    for word in SETTINGS_WORDS {
+        assert!(!lower.contains(word), "the card names {word:?}");
+    }
+    // Nothing is loaded and nothing is sent: no address at all in the page,
+    // no way to make a request, and none of the bridge's ways out of the
+    // card (opening a link, writing in the chat, asking the model)
+    for way_out in [
+        "http:",
+        "https:",
+        "//",
+        "url(",
+        "@import",
+        "<link",
+        "<iframe",
+        "<img",
+        "<form",
+        " src=",
+        "fetch(",
+        "xmlhttprequest",
+        "websocket",
+        "eventsource",
+        "sendbeacon",
+        "importscripts",
+        "eval(",
+        "innerhtml",
+        "document.write",
+        "localstorage",
+        "sessionstorage",
+        "cookie",
+        "ui/open-link",
+        "ui/message",
+        "ui/update-model-context",
+        "sampling/",
+    ] {
+        // `//` also starts this file's comments in the script: those lines
+        // are comments, not addresses
+        let found = lower.lines().any(|line| {
+            let code = line.trim_start();
+            !(way_out == "//" && code.starts_with("//")) && {
+                let code = match (way_out, code.find(" // ")) {
+                    ("//", Some(at)) => &code[..at],
+                    _ => code,
+                };
+                code.contains(way_out)
+            }
+        });
+        assert!(!found, "the card has {way_out:?}");
+    }
+}
+
+/// The capabilities are tools and the player card: its page as a read-only
+/// resource, and the MCP Apps extension. Exactly these.
 #[tokio::test]
-async fn until_there_is_a_widget_the_capabilities_are_tools_alone() {
+async fn the_capabilities_are_tools_and_the_player_card() {
+    let wanted = json!({
+        "tools": {},
+        "resources": {},
+        "extensions": {"io.modelcontextprotocol/ui": {}}
+    });
     let mut s = Session::start(Duration::ZERO).await;
     let discover = s.modern("server/discover", json!({})).await;
-    assert_eq!(discover["result"]["capabilities"], json!({"tools": {}}));
+    assert_eq!(discover["result"]["capabilities"], wanted);
+    let mut s = Session::start(Duration::ZERO).await;
+    let init = s.legacy_handshake("2025-11-25").await;
+    assert_eq!(init["capabilities"], wanted);
+}
+
+/// MCP Apps (spec 2026-01-26): the card's page is listed and read as
+/// `text/html;profile=mcp-app`, and asks the chat app's sandbox for nothing
+#[tokio::test]
+async fn the_player_card_is_served_as_an_mcp_app() {
+    let no_domains = json!({
+        "connectDomains": [],
+        "resourceDomains": [],
+        "frameDomains": [],
+        "baseUriDomains": []
+    });
+    for modern in [true, false] {
+        let mut s = Session::start(Duration::ZERO).await;
+        if !modern {
+            s.legacy_handshake("2025-11-25").await;
+        }
+        let list = s.ask(modern, "resources/list", json!({})).await;
+        let listed = &list["result"]["resources"];
+        assert_eq!(listed.as_array().map(Vec::len), Some(1), "{list}");
+        assert_eq!(listed[0]["uri"], "ui://radiotrope/player.html");
+        assert_eq!(listed[0]["mimeType"], "text/html;profile=mcp-app");
+        assert_eq!(listed[0]["name"], "player");
+        assert_eq!(listed[0]["title"], "Radiotrope player");
+        assert_eq!(listed[0]["_meta"]["ui"]["csp"], no_domains);
+        assert_eq!(listed[0]["_meta"]["ui"]["prefersBorder"], true);
+        assert!(list["result"]["nextCursor"].is_null(), "{list}");
+
+        let read = s
+            .ask(
+                modern,
+                "resources/read",
+                json!({"uri": "ui://radiotrope/player.html"}),
+            )
+            .await;
+        let contents = read["result"]["contents"].as_array().expect("contents");
+        assert_eq!(contents.len(), 1, "{read}");
+        let page = &contents[0];
+        assert_eq!(page["uri"], "ui://radiotrope/player.html");
+        assert_eq!(page["mimeType"], "text/html;profile=mcp-app");
+        // The sandbox's policy is built from this: every list empty, so no
+        // request and nothing loaded from outside the page
+        assert_eq!(page["_meta"]["ui"]["csp"], no_domains);
+        assert_eq!(page["_meta"]["ui"]["prefersBorder"], true);
+        assert!(page["_meta"]["ui"]["permissions"].is_null());
+        assert!(page["_meta"]["ui"]["domain"].is_null());
+        assert!(page["blob"].is_null());
+        let html = page["text"].as_str().expect("the page's text");
+        assert_eq!(html, include_str!("player_widget.html"));
+        assert_eq!(listed[0]["size"], html.len());
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        // The page's own policy, for a chat app that adds none
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+             script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; \
+             base-uri 'none'; form-action 'none'\">"
+        ));
+        // It speaks the version of the bridge this was written for
+        assert!(html.contains("var PROTOCOL = \"2026-01-26\";"));
+
+        // An address that isn't the card's: an error, not an empty answer
+        let other = s
+            .ask(
+                modern,
+                "resources/read",
+                json!({"uri": "ui://radiotrope/other.html"}),
+            )
+            .await;
+        // (the code for a resource that isn't there: 2026-07-28 changed it)
+        let not_found = if modern { -32602 } else { -32002 };
+        assert_eq!(other["error"]["code"], not_found, "{other}");
+        assert_eq!(other["error"]["message"], "No such resource");
+        let templates = s.ask(modern, "resources/templates/list", json!({})).await;
+        assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+        // Nothing to subscribe to
+        let subscribe = s
+            .ask(
+                modern,
+                "resources/subscribe",
+                json!({"uri": "ui://radiotrope/player.html"}),
+            )
+            .await;
+        assert!(subscribe["error"].is_object(), "{subscribe}");
+    }
+}
+
+/// The card is drawn under the answer of a play tool and of get_status:
+/// those four name its page in `_meta.ui.resourceUri`, and no other tool
+/// does. No tool is hidden from the model or from the card.
+#[tokio::test]
+async fn the_play_tools_and_the_status_name_the_card() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let list = s.modern("tools/list", json!({})).await;
+    let mut with_card = Vec::new();
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        let meta = &tool["_meta"];
+        if meta.is_null() {
+            continue;
+        }
+        assert_eq!(
+            *meta,
+            json!({"ui": {"resourceUri": "ui://radiotrope/player.html"}}),
+            "{tool}"
+        );
+        with_card.push(tool["name"].as_str().unwrap());
+    }
+    assert_eq!(
+        with_card,
+        ["get_status", "play_favorite", "play_station", "play_url"]
+    );
+    // An older client gets the same list
+    let mut s = Session::start(Duration::ZERO).await;
+    s.legacy_handshake("2025-11-25").await;
+    let legacy = s.request("tools/list", json!({})).await;
+    assert_eq!(legacy["result"]["tools"], list["result"]["tools"]);
+
+    // A client without MCP Apps gets the text answer it always got
+    let played = s
+        .call(
+            "play_url",
+            json!({"url": "http://jazz.test/stream", "wait_seconds": 0}),
+        )
+        .await;
+    assert!(text(&played).starts_with("Starting "), "{played}");
+    assert!(played["_meta"].is_null(), "{played}");
+}
+
+/// The card in a real browser: the stand-in chat app in
+/// widget_test_host.html follows the host side of MCP Apps, and its checks
+/// press every button. Needs Chromium or Chrome, so it runs only where
+/// `RADIOTROPE_WIDGET_BROWSER` names one:
+///
+/// ```sh
+/// RADIOTROPE_WIDGET_BROWSER=/usr/bin/chromium cargo test -p radiotrope-app the_card_works
+/// ```
+#[test]
+fn the_card_works_in_a_browser() {
+    let Some(browser) = std::env::var_os("RADIOTROPE_WIDGET_BROWSER") else {
+        eprintln!("skipped: RADIOTROPE_WIDGET_BROWSER is not set");
+        return;
+    };
+    let dir = TempDir(std::env::temp_dir().join(format!("radiotrope-widget-{}", rand_suffix())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let widget = serde_json::to_string(include_str!("player_widget.html")).unwrap();
+    let page = include_str!("widget_test_host.html")
+        .replace("/*WIDGET_HTML*/\"\"", &widget.replace("</", "<\\/"));
+    let file = dir.0.join("host.html");
+    std::fs::write(&file, page).unwrap();
+    let output = std::process::Command::new(browser)
+        .args(["--headless=new", "--disable-gpu", "--no-first-run"])
+        // Virtual time runs in the page's own process: keep the card there
+        .arg("--disable-features=IsolateSandboxedIframes")
+        .arg("--virtual-time-budget=60000")
+        .arg(format!(
+            "--user-data-dir={}",
+            dir.0.join("profile").display()
+        ))
+        .arg("--dump-dom")
+        .arg(format!("file://{}#test=1", file.display()))
+        .output()
+        .expect("the browser starts");
+    let dom = String::from_utf8_lossy(&output.stdout);
+    let result = dom
+        .split("<pre id=\"result\">")
+        .nth(1)
+        .and_then(|rest| rest.split("</pre>").next())
+        .unwrap_or("no result");
+    assert!(result.starts_with("PASS"), "{result}");
 }
 
 /// A play tool waits for the station, up to 30 s. A client that cancels the

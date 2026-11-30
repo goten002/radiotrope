@@ -10,6 +10,7 @@ pub mod presence;
 pub mod server;
 pub mod setup;
 pub mod tools;
+pub mod widget;
 
 #[cfg(test)]
 mod tests;
