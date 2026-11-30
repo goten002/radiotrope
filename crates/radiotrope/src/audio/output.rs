@@ -219,10 +219,18 @@ impl OutputErrors {
     /// The stream opened: it is the current device from now on. `lost`
     /// starts as whether it has already found its device gone, so a loss
     /// reported before now isn't wiped.
+    ///
+    /// The order matters, against [`OutputErrors::report`] on the audio
+    /// thread: `lost` is cleared before `gone` is read, never written from
+    /// a `gone` read earlier. A loss reported in between was otherwise
+    /// wiped by the write (`gone` read as false, the report raising `lost`,
+    /// then false written over it), and nothing would reopen the output.
     fn opened(&self) {
         self.generation.store(self.mine, Ordering::SeqCst);
-        self.lost
-            .store(self.gone.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.lost.store(false, Ordering::SeqCst);
+        if self.gone.load(Ordering::SeqCst) {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Called by cpal on the audio thread
