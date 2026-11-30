@@ -27,11 +27,16 @@ use crate::config::timeouts::PROBE_TIMEOUT_SECS;
 use crate::error::RadioError;
 
 use super::aac::{self, AAC_SAMPLE_RATES, AOT_PS, AOT_SBR};
+use super::fmp4_restart::{Fmp4Restarts, FRAGMENTS_PER_DEMUXER};
 use super::stats::DecoderStats;
 use super::types::CodecInfo;
 
 /// The format reader produced by a successful probe
 pub type ProbedFormat = Box<dyn FormatReader>;
+
+/// Starts a new demuxer where a fragmented MP4 stream stopped for one (see
+/// [`super::fmp4_restart`]). `None` when the stream has ended.
+type Restart = Box<dyn FnMut() -> Option<Result<ProbedFormat, RadioError>> + Send + Sync>;
 
 /// Unreadable stretches the demuxer may report in a row before the stream
 /// counts as broken. A live stream can carry garbage: an ICY reconnect
@@ -134,11 +139,58 @@ pub fn start_probe<R: Read + Seek + Send + Sync + 'static>(
 /// Building the source decodes the first packet, which reads from the
 /// stream and can block for as long as the station takes to send it. Doing
 /// that here keeps the caller (the engine's command loop) responsive.
+///
+/// An endless fragmented MP4 stream (an HLS station with fMP4 segments) is
+/// read by one demuxer after another: see [`super::fmp4_restart`].
 pub fn start_open<R: Read + Seek + Send + Sync + 'static>(
     reader: R,
     format_hint: Option<String>,
 ) -> Result<Receiver<Result<SymphoniaSource, RadioError>>, RadioError> {
-    spawn_probe(reader, format_hint, SymphoniaSource::from_probed)
+    start_open_restarting(reader, format_hint, FRAGMENTS_PER_DEMUXER)
+}
+
+/// [`start_open`], with a new demuxer every `fragments` fragments of a
+/// fragmented MP4 stream
+fn start_open_restarting<R: Read + Send + Sync + 'static>(
+    reader: R,
+    format_hint: Option<String>,
+    fragments: u32,
+) -> Result<Receiver<Result<SymphoniaSource, RadioError>>, RadioError> {
+    let reader = Fmp4Restarts::every(reader, fragments);
+    let stream = reader.clone();
+    let restart: Restart = Box::new(move || {
+        stream
+            .resume()
+            .then(|| probe(media_source(stream.clone()), Some("mp4")))
+    });
+    spawn_probe(reader, format_hint, move |format| {
+        let mut source = SymphoniaSource::from_probed(format)?;
+        source.restart = Some(restart);
+        Ok(source)
+    })
+}
+
+fn media_source<R: Read + Send + Sync + 'static>(reader: R) -> MediaSourceStream<'static> {
+    MediaSourceStream::new(Box::new(ReadOnlySource::new(reader)), Default::default())
+}
+
+/// Find the format of `mss` and make its demuxer
+fn probe(
+    mss: MediaSourceStream<'static>,
+    format_hint: Option<&str>,
+) -> Result<ProbedFormat, RadioError> {
+    let mut hint = Hint::new();
+    if let Some(ext) = format_hint {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| RadioError::Decode(format!("Probe error: {}", e)))
 }
 
 fn spawn_probe<R, T, F>(
@@ -147,30 +199,17 @@ fn spawn_probe<R, T, F>(
     finish: F,
 ) -> Result<Receiver<Result<T, RadioError>>, RadioError>
 where
-    R: Read + Seek + Send + Sync + 'static,
+    R: Read + Send + Sync + 'static,
     T: Send + 'static,
     F: FnOnce(ProbedFormat) -> Result<T, RadioError> + Send + 'static,
 {
-    let source = ReadOnlySource::new(reader);
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-
-    let format_opts = FormatOptions::default();
-    let metadata_opts = MetadataOptions::default();
-    let mut hint = Hint::new();
-
-    if let Some(ref ext) = format_hint {
-        hint.with_extension(ext);
-    }
+    let mss = media_source(reader);
 
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("symphonia-probe".to_string())
         .spawn(move || {
-            let probe = symphonia::default::get_probe();
-            let result = probe
-                .probe(&hint, mss, format_opts, metadata_opts)
-                .map_err(|e| RadioError::Decode(format!("Probe error: {}", e)))
-                .and_then(finish);
+            let result = probe(mss, format_hint.as_deref()).and_then(finish);
             let _ = tx.send(result);
         })
         .map_err(|e| RadioError::Audio(format!("Failed to spawn probe thread: {}", e)))?;
@@ -178,21 +217,33 @@ where
     Ok(rx)
 }
 
+/// The first audio track of `format`
+fn audio_track(format: &dyn FormatReader) -> Option<(u32, &AudioCodecParameters)> {
+    format.tracks().iter().find_map(|t| match &t.codec_params {
+        Some(CodecParameters::Audio(params))
+            if params.codec != symphonia::core::codecs::audio::CODEC_ID_NULL_AUDIO =>
+        {
+            Some((t.id, params))
+        }
+        _ => None,
+    })
+}
+
+/// Whether a decoder made for `a` goes on with `b`: the same codec with the
+/// same setup
+fn same_setup(a: &AudioCodecParameters, b: &AudioCodecParameters) -> bool {
+    a.codec == b.codec
+        && a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+        && a.extra_data == b.extra_data
+}
+
 /// Find the first audio track of `format` and make a decoder for it
 fn open_audio_track(
     format: &dyn FormatReader,
 ) -> Result<(u32, AudioCodecParameters, Box<dyn AudioDecoder>), RadioError> {
-    let (track_id, codec_params) = format
-        .tracks()
-        .iter()
-        .find_map(|t| match &t.codec_params {
-            Some(CodecParameters::Audio(params))
-                if params.codec != symphonia::core::codecs::audio::CODEC_ID_NULL_AUDIO =>
-            {
-                Some((t.id, params.clone()))
-            }
-            _ => None,
-        })
+    let (track_id, codec_params) = audio_track(format)
+        .map(|(id, params)| (id, params.clone()))
         .ok_or_else(|| RadioError::Decode("No audio track found".to_string()))?;
 
     let codec_name = codec_type_to_name(codec_params.codec);
@@ -229,6 +280,8 @@ pub struct SymphoniaSource {
     demux_errors: u32,
     /// Microseconds of audio decoded, for the stream buffer's byte rate
     decoded_time: Option<Arc<AtomicU64>>,
+    /// For a stream that is read by one demuxer after another
+    restart: Option<Restart>,
 }
 
 impl SymphoniaSource {
@@ -302,6 +355,7 @@ impl SymphoniaSource {
             decoder_stats: Arc::new(DecoderStats::new()),
             demux_errors: 0,
             decoded_time: None,
+            restart: None,
         };
 
         // Pre-decode the first frame to discover the actual output sample rate.
@@ -405,12 +459,39 @@ impl SymphoniaSource {
         Ok(())
     }
 
+    /// Go on with a new demuxer where the stream stopped for one: every
+    /// few fragments of an endless fragmented MP4, and at a new init
+    /// segment. The decoder plays on unless the new demuxer's track is set
+    /// up otherwise (the station changed its encoding). False when the
+    /// stream has ended, or can't be read any further.
+    fn restart_demuxer(&mut self) -> bool {
+        let format = match self.restart.as_mut().and_then(|restart| restart()) {
+            None => return false,
+            Some(Ok(format)) => format,
+            Some(Err(e)) => return self.fail(e.to_string()),
+        };
+        self.format = format;
+        match audio_track(self.format.as_ref()) {
+            Some((id, params)) if same_setup(params, &self.codec_params) => {
+                self.track_id = id;
+                true
+            }
+            _ => match self.reset_track() {
+                Ok(()) => true,
+                Err(e) => self.fail(e.to_string()),
+            },
+        }
+    }
+
     fn decode_next_packet(&mut self) -> bool {
         use symphonia::core::errors::Error;
 
         loop {
             match self.format.next_packet() {
                 Ok(None) => {
+                    if self.restart_demuxer() {
+                        continue;
+                    }
                     // Clean EOF — stream ended naturally, no error stored
                     return false;
                 }
@@ -469,6 +550,9 @@ impl SymphoniaSource {
                     }
                 }
                 Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if self.restart_demuxer() {
+                        continue;
+                    }
                     // Clean EOF — stream ended naturally, no error stored
                     return false;
                 }
@@ -1811,6 +1895,90 @@ mod tests {
                 assert_eq!(*slot.lock().unwrap(), None, "{encoded:?}");
                 assert_eq!(stats.snapshot().1, 0, "{encoded:?}");
             }
+        }
+
+        /// What `stream` plays as, read by a new demuxer every `fragments`
+        /// fragments: the samples, the rate they end at and the codec's
+        /// name then
+        fn played_restarting(stream: Vec<u8>, fragments: u32) -> (Vec<f32>, u32, String) {
+            let mut source =
+                start_open_restarting(Cursor::new(stream), Some("mp4".to_string()), fragments)
+                    .unwrap()
+                    .recv()
+                    .unwrap()
+                    .unwrap();
+            let slot = source.error_slot();
+            let stats = source.decoder_stats();
+            let samples: Vec<f32> = source.by_ref().collect();
+            assert_eq!(*slot.lock().unwrap(), None);
+            assert_eq!(stats.snapshot().1, 0, "decode errors");
+            (samples, source.sample_rate, source.codec_name().to_string())
+        }
+
+        #[test]
+        fn a_new_demuxer_every_few_fragments_plays_the_same() {
+            // An endless fMP4 stream is read by one demuxer after another
+            // (`fmp4_restart`), and the decoder plays on: not a sample is
+            // lost, repeated or changed
+            let he_aac_plays = he_aac_plays();
+            for (encoded, object_type, bit_rate) in [
+                (AudioObjectType::Mpeg4LowComplexity, 2, 128_000),
+                (AudioObjectType::Mpeg4HeAac, 5, 64_000),
+                (AudioObjectType::Mpeg4HeAacV2, 29, 32_000),
+            ] {
+                if object_type != 2 && !he_aac_plays {
+                    continue;
+                }
+                let stream = adts(encoded, bit_rate, 44_100, true);
+                let parts = fmp4(&stream, object_type, 44_100, 3, 24);
+                assert!(parts.len() > 8, "{} segments", parts.len());
+                let (whole, rate, name) = played_restarting(parts.concat(), u32::MAX);
+                assert!(
+                    whole.len() > 100_000,
+                    "{encoded:?}: {} samples",
+                    whole.len()
+                );
+                for fragments in [1, 3] {
+                    let (restarted, restarted_rate, restarted_name) =
+                        played_restarting(parts.concat(), fragments);
+                    assert_eq!(restarted.len(), whole.len(), "{encoded:?}, {fragments}");
+                    assert!(
+                        restarted == whole,
+                        "{encoded:?}, {fragments}: other samples"
+                    );
+                    assert_eq!((restarted_rate, &restarted_name), (rate, &name));
+                }
+            }
+        }
+
+        #[test]
+        fn a_new_init_segment_in_mid_stream_is_followed() {
+            // The station changes its encoding: stereo at 44.1 kHz, then
+            // mono at 32 kHz. The demuxer reads one init segment, so a new
+            // one starts at the second, with a decoder for it.
+            let first = adts(AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true);
+            let second = adts(AudioObjectType::Mpeg4LowComplexity, 64_000, 32_000, false);
+            let stream = [
+                fmp4(&first, 2, 44_100, 10, 0).concat(),
+                fmp4(&second, 2, 32_000, 10, 0).concat(),
+            ]
+            .concat();
+            let mut source = SymphoniaSource::new_with_hint(Cursor::new(stream), Some("mp4"))
+                .expect("the stream opens");
+            let slot = source.error_slot();
+            let stats = source.decoder_stats();
+            assert_eq!((source.sample_rate, source.channels), (44_100, 2));
+            let mut secs = [0.0, 0.0];
+            while source.next().is_some() {
+                let part = usize::from(source.sample_rate == 32_000);
+                assert_eq!(source.channels, [2, 1][part]);
+                secs[part] += 1.0 / (source.sample_rate as f32 * f32::from(source.channels));
+            }
+            assert_eq!(*slot.lock().unwrap(), None);
+            assert_eq!(stats.snapshot().1, 0, "decode errors");
+            assert!((1.4..1.7).contains(&secs[0]), "first: {} s", secs[0]);
+            assert!((1.4..1.7).contains(&secs[1]), "second: {} s", secs[1]);
+            assert_eq!(source.codec_name(), "AAC");
         }
 
         #[test]

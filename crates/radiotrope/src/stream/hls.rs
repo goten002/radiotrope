@@ -813,6 +813,19 @@ fn url_part(url: &str) -> Option<(&str, Part)> {
     Some((resource, (start.parse().ok()?, len.parse().ok()?)))
 }
 
+/// What tells one init segment (`#EXT-X-MAP`) from another: its address
+/// without the query, which on some stations is a token that changes with
+/// every playlist. The part of a file (see [`part_url`]) stays.
+fn init_key(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut url) => {
+            url.set_query(None);
+            url.into()
+        }
+        Err(_) => url.to_string(),
+    }
+}
+
 /// [`http_get`] for `part` of the resource, when one is given. A server
 /// that knows no ranges sends the whole resource, and the part is cut out
 /// of it.
@@ -1331,6 +1344,9 @@ impl SegmentDownloader {
         let mut sent_first = false;
         // fMP4 init segment (EXT-X-MAP) and its URL, until the first segment
         let mut init_segment: Option<(String, Vec<u8>)> = None;
+        // The init segment that the reader has: what tells it from another
+        // ([`init_key`]) and its bytes
+        let mut sent_init: Option<(String, Vec<u8>)> = None;
         let mut consecutive_failures: u32 = 0;
         // Audio bytes sent to the reader so far (stream offset for song info)
         let mut bytes_sent: u64 = 0;
@@ -1414,18 +1430,19 @@ impl SegmentDownloader {
 
             // fMP4 (EXT-X-MAP): fetch the init segment before the first media
             // segment, since the decoder can't start without it
+            let map_address = |map: &m3u8_rs::Map| {
+                let url = playlist_url.join(map.uri.trim()).ok()?;
+                let part = map
+                    .byte_range
+                    .as_ref()
+                    .map(|range| (range.offset.unwrap_or(0), range.length));
+                Some(part_url(url, part))
+            };
             let map_url = playlist
                 .segments
                 .iter()
                 .find_map(|s| s.map.as_ref())
-                .and_then(|map| {
-                    let url = playlist_url.join(map.uri.trim()).ok()?;
-                    let part = map
-                        .byte_range
-                        .as_ref()
-                        .map(|range| (range.offset.unwrap_or(0), range.length));
-                    Some(part_url(url, part))
-                });
+                .and_then(map_address);
             if !sent_first {
                 if let Some(map_url) = &map_url {
                     if init_segment.as_ref().map(|(url, _)| url) != Some(map_url) {
@@ -1451,12 +1468,24 @@ impl SegmentDownloader {
             // resource (`#EXT-X-BYTERANGE`) starts where the playlist says,
             // or else where the part before it ended.
             let mut part_end: Option<(Url, u64)> = None;
+            // The init segment of each of `segments`: an `#EXT-X-MAP` is for
+            // the segments after it, until the next one. A station that
+            // changes its encoding (an ad break, a new encoder) sends
+            // another.
+            let mut map_in_force: Option<String> = None;
+            let mut segment_maps: Vec<Option<String>> = Vec::new();
             let segments: Vec<_> = playlist
                 .segments
                 .iter()
-                .filter(|s| is_valid_segment_uri(&s.uri))
                 .filter_map(|s| {
+                    if let Some(map) = s.map.as_ref().and_then(map_address) {
+                        map_in_force = Some(map);
+                    }
+                    if !is_valid_segment_uri(&s.uri) {
+                        return None;
+                    }
                     let url = playlist_url.join(s.uri.trim()).ok()?;
+                    segment_maps.push(map_in_force.clone());
                     let part = s.byte_range.as_ref().map(|range| {
                         let follows = part_end
                             .take()
@@ -1514,7 +1543,8 @@ impl SegmentDownloader {
             let mut temporary_failure = false;
 
             // Process segments, skipping already-downloaded URLs
-            for (segment_url, segment) in segments.iter().skip(start_idx) {
+            let with_maps = segments.iter().zip(&segment_maps);
+            for ((segment_url, segment), segment_map) in with_maps.skip(start_idx) {
                 if self.stopped() {
                     return Ok(());
                 }
@@ -1549,20 +1579,41 @@ impl SegmentDownloader {
                     ));
                     continue;
                 }
-                // Before the segment is sent, so the first one's rate is
-                // known as soon as the reader has it
-                self.rates.record_segment(
-                    f64::from(segment.duration),
-                    data.len(),
-                    audio_bytes(&data, &audio_data, map_url.is_some()),
-                );
-                if !sent_first {
-                    // fMP4: prepend the init segment to the first segment
-                    if let Some((_, mut init)) = init_segment.take() {
-                        init.append(&mut audio_data);
-                        audio_data = init;
+                let audio_len = audio_bytes(&data, &audio_data, map_url.is_some());
+                // fMP4: the init segment goes in front of the first segment,
+                // and a new one in front of the first segment it is for. The
+                // decoder starts over at an init segment, so one that is
+                // the same again (from another server, say) is left out.
+                if let Some(map_url) = segment_map {
+                    let key = init_key(map_url);
+                    if sent_init.as_ref().map(|(sent, _)| sent) != Some(&key) {
+                        let fetched = match init_segment.take_if(|(url, _)| url == map_url) {
+                            Some((_, init)) => Ok(init),
+                            None => self.get_segment(&client, map_url),
+                        };
+                        match fetched {
+                            Ok(init) => {
+                                if sent_init.as_ref().map(|(_, sent)| sent) != Some(&init) {
+                                    audio_data = [&init[..], &audio_data].concat();
+                                }
+                                sent_init = Some((key, init));
+                            }
+                            // Without it the segment can't be played, and
+                            // the next one asks for it again
+                            Err(failure) => {
+                                last_failure =
+                                    Some(format!("HLS init segment {map_url}: {}", failure.reason));
+                                temporary_failure |= failure.temporary;
+                                failed_segments += 1;
+                                continue;
+                            }
+                        }
                     }
                 }
+                // Before the segment is sent, so the first one's rate is
+                // known as soon as the reader has it
+                self.rates
+                    .record_segment(f64::from(segment.duration), data.len(), audio_len);
 
                 if self.stopped() {
                     return Ok(());
@@ -3034,6 +3085,90 @@ mod tests {
             assert_eq!(url_part(&part), Some((url.as_str(), (616, 121_090))));
             assert_eq!(url_part(url.as_str()), None);
             assert_eq!(url_part("https://radio.example/seg.ts#bytes=x+1"), None);
+        }
+
+        /// A box of 16 bytes: `name`, then `fill`
+        fn small_box(name: &[u8; 4], fill: u8) -> Vec<u8> {
+            [&[0, 0, 0, 16][..], name, &[fill; 8]].concat()
+        }
+
+        #[test]
+        fn a_new_init_segment_goes_in_front_of_its_first_segment() {
+            // The station changes its encoding in mid-stream: a second
+            // `#EXT-X-MAP`, for the segments after it
+            let server = TestServer::start();
+            let playlist = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n\
+                #EXT-X-MAP:URI=\"init1.mp4\"\n\
+                #EXTINF:4.0,\nseg1.m4s\n#EXTINF:4.0,\nseg2.m4s\n\
+                #EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init2.mp4\"\n\
+                #EXTINF:4.0,\nseg3.m4s\n#EXTINF:4.0,\nseg4.m4s\n#EXT-X-ENDLIST\n";
+            server.route("/index.m3u8", Route::new(playlist));
+            let (init1, init2) = (small_box(b"ftyp", 1), small_box(b"ftyp", 2));
+            server.route("/init1.mp4", Route::new(init1.clone()));
+            server.route("/init2.mp4", Route::new(init2.clone()));
+            let segment = |n: u8| small_box(b"moof", n);
+            for n in 1..=4 {
+                server.route(&format!("/seg{n}.m4s"), Route::new(segment(n)));
+            }
+            let (mut reader, _) = HlsReader::new(&server.url("/index.m3u8"), None).unwrap();
+            let mut played = Vec::new();
+            reader.read_to_end(&mut played).unwrap();
+            let expected = [init1, segment(1), segment(2), init2, segment(3), segment(4)];
+            assert_eq!(played, expected.concat());
+            assert_eq!(server.hits("/init1.mp4"), 1);
+            assert_eq!(server.hits("/init2.mp4"), 1);
+        }
+
+        #[test]
+        fn the_same_init_segment_is_not_sent_again() {
+            // Under a new token it is not even asked for; under another
+            // name it is, and left out when it is the same
+            let server = TestServer::start();
+            let playlist = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n\
+                #EXT-X-MAP:URI=\"init.mp4?token=1\"\n#EXTINF:4.0,\nseg1.m4s\n\
+                #EXT-X-MAP:URI=\"init.mp4?token=2\"\n#EXTINF:4.0,\nseg2.m4s\n\
+                #EXT-X-MAP:URI=\"other.mp4\"\n#EXTINF:4.0,\nseg3.m4s\n#EXT-X-ENDLIST\n";
+            server.route("/index.m3u8", Route::new(playlist));
+            let init = small_box(b"ftyp", 1);
+            for path in ["/init.mp4?token=1", "/init.mp4?token=2", "/other.mp4"] {
+                server.route(path, Route::new(init.clone()));
+            }
+            let segment = |n: u8| small_box(b"moof", n);
+            for n in 1..=3 {
+                server.route(&format!("/seg{n}.m4s"), Route::new(segment(n)));
+            }
+            let (mut reader, _) = HlsReader::new(&server.url("/index.m3u8"), None).unwrap();
+            let mut played = Vec::new();
+            reader.read_to_end(&mut played).unwrap();
+            assert_eq!(played, [init, segment(1), segment(2), segment(3)].concat());
+            assert_eq!(server.hits("/init.mp4?token=1"), 1);
+            assert_eq!(server.hits("/init.mp4?token=2"), 0);
+            assert_eq!(server.hits("/other.mp4"), 1);
+        }
+
+        #[test]
+        fn segments_of_an_init_segment_that_fails_are_left_out() {
+            // They can't be decoded with the old one. It is asked for again
+            // with every one of its segments.
+            let server = TestServer::start();
+            let playlist = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n\
+                #EXT-X-MAP:URI=\"init1.mp4\"\n#EXTINF:4.0,\nseg1.m4s\n\
+                #EXT-X-MAP:URI=\"init2.mp4\"\n\
+                #EXTINF:4.0,\nseg2.m4s\n#EXTINF:4.0,\nseg3.m4s\n#EXT-X-ENDLIST\n";
+            server.route("/index.m3u8", Route::new(playlist));
+            server.route("/init1.mp4", Route::new(small_box(b"ftyp", 1)));
+            server.route("/init2.mp4", Route::status(404));
+            for n in 1..=3 {
+                server.route(&format!("/seg{n}.m4s"), Route::new(small_box(b"moof", n)));
+            }
+            let (mut reader, _) = HlsReader::new(&server.url("/index.m3u8"), None).unwrap();
+            let mut played = Vec::new();
+            reader.read_to_end(&mut played).unwrap();
+            assert_eq!(
+                played,
+                [small_box(b"ftyp", 1), small_box(b"moof", 1)].concat()
+            );
+            assert_eq!(server.hits("/init2.mp4"), 2);
         }
 
         #[test]
