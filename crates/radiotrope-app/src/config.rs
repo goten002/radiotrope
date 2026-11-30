@@ -165,6 +165,12 @@ pub mod mcp {
     /// hello don't hold a place for [`SESSION_IDLE`]
     pub const UNUSED_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
+    /// How long a 2026-07-28 client may keep the tool list (and what
+    /// `server/discover` says) before it asks again. Neither changes while
+    /// the player runs, so only an update of the player can make a kept
+    /// copy out of date, for this long at most.
+    pub const TOOL_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
     /// Most network sessions at once; one more is refused until one ends
     pub const MAX_SESSIONS: usize = 32;
 

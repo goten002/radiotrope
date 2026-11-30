@@ -575,6 +575,12 @@ const SHOTS: &[Shot] = &[
         "Connected and recently seen AI agents.",
     ),
     Shot::new(
+        "agents-bubble-one-address",
+        "bubble",
+        "agents-one-address",
+        "Two network agents on one computer, each with its own entry.",
+    ),
+    Shot::new(
         "phones-chip",
         "bubble",
         "phones-one",
@@ -1576,7 +1582,13 @@ fn after_open(ui: &App, shot: &Shot) {
         ui.set_snapshot_favorite_menu(shot.state.into());
     }
     if shot.screen == "bubble" {
-        ui.set_snapshot_bubble(shot.state.into());
+        // Every "agents…" state opens the agents chip's bubble
+        let bubble = if shot.state.starts_with("agents") {
+            "agents"
+        } else {
+            shot.state
+        };
+        ui.set_snapshot_bubble(bubble.into());
     }
     if shot.screen == "accent" && shot.state == "white" {
         ui.set_accent_color(Color::from_rgb_u8(0xff, 0xff, 0xff));
@@ -2304,6 +2316,16 @@ fn configure(ui: &App, shot: &Shot) {
                         connected: false,
                     },
                 ]));
+            } else if shot.state == "agents-one-address" {
+                // As the server counts them: two 2026-07-28 clients, which
+                // have no sessions, calling from one address
+                let presence = crate::mcp::presence::Presence::default();
+                let ip = LAN_IP.parse().expect("an address");
+                presence.client_seen(ip, "claude-code");
+                presence.client_seen(ip, "codex-mcp-client");
+                let rows = crate::agents_ui::agent_rows(&presence);
+                ui.set_agent_count(rows.len() as i32);
+                ui.set_agent_list(model(rows));
             } else if shot.state == "phones-one" {
                 ui.set_remote_phones(model([ConnectedPhone {
                     name: "Maya's phone".into(),

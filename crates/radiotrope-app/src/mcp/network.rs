@@ -430,7 +430,9 @@ async fn handle(
         return response;
     }
     // Which agent this is, for the menu bar's agents chip: its session, or
-    // without one the computer it calls from. The tools learn its name.
+    // without one the computer it calls from. The tools learn its name, and
+    // for a client without a session they count the request, since the
+    // name is what tells two such clients on one computer apart.
     let session = session_id(request.headers());
     let id = match &session {
         Some(session) => NetworkId::Session(session.clone()),
@@ -459,12 +461,13 @@ async fn handle(
     let presence = &from.presence;
     match method {
         http::Method::POST => {
-            // An initialize answer starts a session
-            let id = match session_id(response.headers()) {
-                Some(new) if session.is_none() => NetworkId::Session(new),
-                _ => id,
-            };
-            presence.network_seen(id, from.ip);
+            match (session_id(response.headers()), &session) {
+                // An initialize answer starts a session
+                (Some(new), None) => presence.network_seen(NetworkId::Session(new), from.ip),
+                (_, Some(_)) => presence.network_seen(id, from.ip),
+                // No session: the tools counted it (`note_request`)
+                (None, None) => {}
+            }
             response
         }
         // The agent's event stream: connected while it stays open. The
@@ -1134,6 +1137,84 @@ mod tests {
         format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}{comma}{MODERN_META}}}}}"#
         )
+    }
+
+    /// 2026-07-28 clients have no session to tell them apart, so two on
+    /// one computer are told apart by the names they give
+    #[test]
+    fn two_modern_agents_on_one_computer_are_two_agents() {
+        let tools = test_tools();
+        let presence = tools.presence();
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let ask = |agent: &str, method: &str, name: &str, params: &str| {
+            let name = if name.is_empty() {
+                String::new()
+            } else {
+                format!("\r\nMcp-Name: {name}")
+            };
+            let (status, _) = http(
+                port,
+                &post_request(
+                    port,
+                    &format!("\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}{name}"),
+                ),
+                &modern_body(method, params)
+                    .replace(r#""name":"modern""#, &format!(r#""name":"{agent}""#)),
+            );
+            assert!(status.contains(" 200 "), "{agent} {method}: {status}");
+        };
+        let names = || -> Vec<String> {
+            presence
+                .agents()
+                .iter()
+                .map(|agent| format!("{}, {}", agent.name(), agent.place_label()))
+                .collect()
+        };
+
+        // Whatever an agent asks, it is one agent: finding out about the
+        // server, listing the tools, calling one
+        ask("claude-code", "server/discover", "", "");
+        assert_eq!(names(), ["claude-code, This computer"]);
+        ask("claude-code", "tools/list", "", "");
+        ask(
+            "claude-code",
+            "tools/call",
+            "get_status",
+            r#""name":"get_status","arguments":{}"#,
+        );
+        assert_eq!(names(), ["claude-code, This computer"]);
+
+        // Another agent on the same computer is another entry, from its
+        // first request
+        ask("codex-mcp-client", "tools/list", "", "");
+        assert_eq!(
+            names(),
+            [
+                "claude-code, This computer",
+                "codex-mcp-client, This computer"
+            ]
+        );
+        assert!(presence.agents().iter().all(|agent| agent.is_network()));
+
+        // A request the server refuses counts for nobody
+        let (status, _) = http(
+            port,
+            &post_request(
+                port,
+                "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: prompts/list",
+            ),
+            &modern_body("prompts/list", "").replace(r#""name":"modern""#, r#""name":"stranger""#),
+        );
+        assert!(status.contains(" 404 "), "{status}");
+        assert_eq!(names().len(), 2);
     }
 
     #[test]

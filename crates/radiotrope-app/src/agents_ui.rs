@@ -190,17 +190,7 @@ pub(crate) fn watch(ui: &App, presence: Option<mcp::presence::Presence>) -> slin
         radiotrope_app::config::ui::AGENTS_REFRESH,
         move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let rows: Vec<AgentRow> = presence
-                .agents()
-                .iter()
-                .map(|a| AgentRow {
-                    name: a.name().into(),
-                    place: a.place_label().into(),
-                    network: a.is_network(),
-                    seen: a.seen_label().into(),
-                    connected: a.is_connected(),
-                })
-                .collect();
+            let rows = agent_rows(&presence);
             if shown.as_ref() == Some(&rows) {
                 return;
             }
@@ -338,6 +328,21 @@ fn token_error(e: &std::io::Error) -> String {
         "Can't make a new token: {}",
         radiotrope_app::text::io_reason(e)
     )
+}
+
+/// The agents chip's list: one row for each agent using the player now
+pub(crate) fn agent_rows(presence: &mcp::presence::Presence) -> Vec<AgentRow> {
+    presence
+        .agents()
+        .iter()
+        .map(|a| AgentRow {
+            name: a.name().into(),
+            place: a.place_label().into(),
+            network: a.is_network(),
+            seen: a.seen_label().into(),
+            connected: a.is_connected(),
+        })
+        .collect()
 }
 
 /// The line under THIS COMPUTER: the agents connected now, or that none is
