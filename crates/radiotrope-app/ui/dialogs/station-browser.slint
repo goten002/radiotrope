@@ -587,6 +587,11 @@ export component StationBrowserDialog inherits Rectangle {
             root.armed = "";
             root.undo-focused = false;
             root.closed();
+            // A long list went back to its first page: the keyboard's row
+            // is not in it any more
+            if root.active-row >= root.search-results.length {
+                root.active-row = -1;
+            }
         }
     }
     in-out property <string> search-query: "";

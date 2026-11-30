@@ -552,3 +552,59 @@ fn genre_list_speed(setup: &Setup) -> serde_json::Value {
         "typing_key_to_frame": spread(&typing),
     })
 }
+
+/// The dialog used for `UX2R_SOAK_MIN` minutes of the wall clock (60 when
+/// not set): searches, paging, scrolling, the filter lists, closing and
+/// opening again, around and around. Memory is noted every minute in
+/// `<label>-soak.json`.
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_soak() {
+    let minutes: u64 = std::env::var("UX2R_SOAK_MIN")
+        .ok()
+        .and_then(|minutes| minutes.parse().ok())
+        .unwrap_or(60);
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    let start = Instant::now();
+    let mut points = Vec::new();
+    let (mut rounds, mut noted) = (0u64, 0u64);
+    while start.elapsed() < Duration::from_secs(60 * minutes) {
+        let name = ["jazz", "", "rock", "news", "long"][(rounds % 5) as usize];
+        search.search(name);
+        search.logos_shown();
+        search.scroll_to_rows(100 * (1 + (rounds % 7) as usize));
+        for _ in 0..40 {
+            search.wheel(300.0);
+            search.frame();
+        }
+        for kind in ["country", "genre"] {
+            search.ui.set_filter_kind(kind.into());
+            search.ui.invoke_load_filter_entries(kind.into());
+            search.ui.set_filter_entries_text("ge".into());
+            search.ui.invoke_filter_filter_entries("ge".into());
+            search.frame();
+        }
+        search.close();
+        search.frames_for(Duration::from_millis(200));
+        search.reopen();
+        rounds += 1;
+        let minute = start.elapsed().as_secs() / 60;
+        if minute > noted {
+            noted = minute;
+            let point = serde_json::json!({
+                "minute": minute,
+                "rounds": rounds,
+                "rss_kb": resident_kb(),
+                "heap_kb": heap_kb(),
+                "rows": search.rows(),
+            });
+            println!("{point}");
+            points.push(point);
+            let _ = std::fs::write(
+                out_file("soak"),
+                serde_json::to_string_pretty(&points).expect("JSON"),
+            );
+        }
+    }
+}

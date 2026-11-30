@@ -451,6 +451,9 @@ export component App inherits PlatformWindow {
     in-out property <string> search-error <=> browser-dialog.search-error;
     in-out property <int> search-retry-in <=> browser-dialog.retry-in;
     in-out property <bool> has-more <=> browser-dialog.has-more;
+    out property <bool> browse-open: browser-dialog.show-dialog;
+    // How far the station browser's list is scrolled
+    in-out property <length> browse-scroll <=> browser-dialog.list-scroll;
     // Rows of the station browser on screen, and when they change
     out property <int> browse-visible-first: browser-dialog.visible-first;
     out property <int> browse-visible-count: browser-dialog.visible-count;

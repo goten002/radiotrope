@@ -541,6 +541,162 @@ fn a_new_search_drops_the_next_page_of_the_old_list() {
     assert_eq!(last.map(|station| station.name), Some("fast 200".into()));
 }
 
+#[test]
+fn the_next_page_is_added_to_the_list_on_screen() {
+    let mut search = Search::open_default();
+    let (list, logos) = (search.ui.get_search_results(), search.ui.get_browse_logos());
+    search.logos_shown();
+    let held = search.logos_held();
+    assert!(held > 0, "the rows on screen have their logos");
+
+    search.next_page();
+    assert_eq!(search.rows(), 200);
+    // The same lists, longer: the rows on screen are not made again
+    assert!(search.ui.get_search_results() == list);
+    assert!(search.ui.get_browse_logos() == logos);
+    assert_eq!(search.ui.get_browse_logos().row_count(), 200);
+    assert!(search.logos_held() >= held, "and keep their logos");
+}
+
+#[test]
+fn closing_lets_go_of_the_logos_and_of_a_long_list() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+
+    // A list of a few pages is there again when the dialog opens
+    search.close();
+    assert_eq!(search.logos_held(), 0, "no logo is held while closed");
+    assert_eq!(search.rows(), 200);
+    search.reopen();
+    search.logos_shown();
+
+    // A long one goes back to its first page, with the rest to ask for
+    for _ in 0..3 {
+        search.next_page();
+    }
+    assert_eq!(search.rows(), 500);
+    // Its next page is on its way as the dialog closes
+    search
+        .directory
+        .delay("cursor=500", Duration::from_millis(300));
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    assert_eq!(search.rows(), 100);
+    assert_eq!(search.ui.get_browse_logos().row_count(), 100);
+    assert!(search.ui.get_has_more());
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.ui.get_browse_scroll(), 0.0);
+    search.frames_for(Duration::from_millis(600));
+    assert_eq!(search.rows(), 100, "the late page is not added to it");
+    assert_eq!(search.logos_held(), 0, "and no logo is loaded for it");
+
+    search.reopen();
+    assert_eq!(search.first_name(), "Station 1");
+    search.next_page();
+    assert_eq!(search.rows(), 200);
+    let last = search.ui.get_search_results().row_data(199);
+    assert_eq!(last.map(|station| station.name), Some("Station 200".into()));
+}
+
+#[test]
+fn the_countries_and_genres_are_asked_for_once() {
+    let mut search = Search::open_default();
+    // A list opens while the side panel asks for its picks
+    search.ui.set_filter_kind("country".into());
+    search.ui.invoke_load_filter_entries("country".into());
+    search.ui.invoke_load_top_filters();
+    assert!(search.ui.get_filter_entries_loading());
+    assert!(search.ui.get_top_filters_loading());
+    search.frames_until("the lists", |ui| {
+        !ui.get_filter_entries_loading() && !ui.get_top_filters_loading()
+    });
+    assert_eq!(search.ui.get_filter_entries().row_count(), COUNTRIES.len());
+    assert_eq!(search.ui.get_top_countries().row_count(), 5);
+    assert_eq!(search.ui.get_top_genres().row_count(), 5);
+    assert_eq!(search.directory.asked("/v1/genres"), 1);
+    assert_eq!(search.directory.asked("/v1/countries"), 1);
+
+    // Opened again: they show at once, and nothing is asked
+    for kind in ["genre", "country", "genre"] {
+        search.ui.set_filter_kind(kind.into());
+        search.ui.invoke_load_filter_entries(kind.into());
+        assert!(!search.ui.get_filter_entries_loading());
+        search.frames_for(Duration::from_millis(50));
+    }
+    assert_eq!(search.ui.get_filter_entries().row_count(), GENRES);
+    search.ui.invoke_load_top_filters();
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(search.directory.asked("/v1/genres"), 1);
+    assert_eq!(search.directory.asked("/v1/countries"), 1);
+}
+
+#[test]
+fn esc_closes_the_dialog_while_the_directory_is_slow() {
+    let mut search = Search::open_default();
+    search.directory.delay("q=slow", Duration::from_millis(300));
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    assert!(search.ui.get_search_loading());
+    search.close();
+
+    // The answer comes to a closed dialog, which stays closed
+    search.frames_for(Duration::from_millis(600));
+    assert!(!search.ui.get_dialog_open());
+    assert!(!search.ui.get_search_loading());
+    assert_eq!(search.first_name(), "slow 1");
+}
+
+#[test]
+fn a_directory_that_fails_says_so_and_a_retry_recovers() {
+    let mut search = Search::open_default();
+    search.directory.failing.store(true, Ordering::Relaxed);
+    search.search("jazz");
+    assert_eq!(search.rows(), 0);
+    assert_ne!(search.ui.get_search_error(), "");
+    assert!(
+        search.ui.get_search_retry_in() > 0,
+        "it is tried again by itself"
+    );
+    // Esc still closes it
+    search.close();
+    search.reopen();
+
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.ui.invoke_retry_browse();
+    search.frames_until("the retry", |ui| !ui.get_search_loading());
+    assert_eq!(search.ui.get_search_error(), "");
+    assert_eq!(search.first_name(), "jazz 1");
+
+    // A next page that fails keeps the list, and the retry adds the page
+    search.directory.failing.store(true, Ordering::Relaxed);
+    search.next_page();
+    assert_eq!(search.rows(), 100);
+    assert_ne!(search.ui.get_search_error(), "");
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.ui.invoke_retry_browse();
+    search.frames_until("the page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.ui.get_search_error(), "");
+}
+
+#[test]
+fn nothing_found_and_a_short_list_end_the_list() {
+    let mut search = Search::open_default();
+    search.search("none");
+    assert_eq!(search.rows(), 0);
+    assert!(!search.ui.get_has_more());
+    assert_eq!(search.ui.get_search_error(), "");
+    search.search("few");
+    assert_eq!(search.rows(), 3);
+    assert!(!search.ui.get_has_more());
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[path = "search_review_measure.rs"]
 mod measure;
