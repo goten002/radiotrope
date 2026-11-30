@@ -1863,23 +1863,43 @@ mod tests {
     }
 
     impl AudioEngine {
-        /// The next event, whichever station it is about
+        /// The next event, whichever station it is about, leaving out
+        /// `CodecChanged`: that comes whenever the audio decoded says so (a
+        /// bitrate measured once 10 s of it are decoded, AAC turning out
+        /// to be AAC+), so before or after any other event depending on
+        /// how fast the machine is. The tests about it read
+        /// [`AudioEngine::next_codec_event`].
         fn next_event(&self) -> Option<AudioEvent> {
+            loop {
+                match self.try_recv_event()?.event {
+                    AudioEvent::CodecChanged(_) => continue,
+                    event => return Some(event),
+                }
+            }
+        }
+
+        /// The next event, `CodecChanged` too
+        fn next_codec_event(&self) -> Option<AudioEvent> {
             self.try_recv_event().map(|e| e.event)
         }
     }
 
-    /// Helper: wait for a specific event type within a timeout
-    fn wait_for_event(engine: &AudioEngine, timeout_ms: u64) -> Option<AudioEvent> {
-        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+    /// How long a test waits for an event that is to come. Far longer than
+    /// any takes on a loaded machine, and only waited out when it fails.
+    const EVENT_DEADLINE: Duration = Duration::from_secs(15);
+
+    /// The next event (see [`AudioEngine::next_event`]), or `None` if there
+    /// is none within [`EVENT_DEADLINE`]
+    fn wait_for_event(engine: &AudioEngine) -> Option<AudioEvent> {
+        let deadline = Instant::now() + EVENT_DEADLINE;
         loop {
             if let Some(evt) = engine.next_event() {
                 return Some(evt);
             }
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return None;
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -2141,16 +2161,13 @@ mod tests {
         let (engine, attempts) = engine_with_output(|_| true);
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { sample_count(&engine) > 0 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            sample_count(&engine) > 0
+        }));
 
         engine.simulate_output_loss();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 attempts.load(Ordering::SeqCst) == 2
             }),
             "the output was not reopened"
@@ -2160,7 +2177,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         let before = sample_count(&engine);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 sample_count(&engine) > before
             }),
             "nothing played on the new device"
@@ -2182,22 +2199,19 @@ mod tests {
         let (engine, attempts) = engine_with_output(|attempt| attempt != 2);
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |e| { has(e, |e| matches!(e, AudioEvent::Playing(_))) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+            has(e, |e| matches!(e, AudioEvent::Playing(_)))
+        }));
 
         engine.simulate_output_loss();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::OutputLost))
             }),
             "{events:?}"
         );
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(5), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::OutputRestored))
             }),
             "{events:?}"
@@ -2213,7 +2227,7 @@ mod tests {
 
         let before = sample_count(&engine);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 sample_count(&engine) > before
             }),
             "nothing played on the new device"
@@ -2286,7 +2300,7 @@ mod tests {
         // Let the last samples of an old output be counted first
         thread::sleep(Duration::from_millis(200));
         let before = sample_count(engine);
-        wait_until(engine, events, Duration::from_secs(3), |_| {
+        wait_until(engine, events, EVENT_DEADLINE, |_| {
             sample_count(engine) > before
         })
     }
@@ -2297,18 +2311,15 @@ mod tests {
             engine_following_default(|_, _| Opens::Default, test_config());
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { sample_count(&engine) > 0 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            sample_count(&engine) > 0
+        }));
         assert_eq!(tries(&tried), 1);
 
         // Headphones plugged in: Windows makes them the default
         set_default(&default, "headphones");
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 tries(&tried) == 2
             }),
             "playback didn't move to the new default"
@@ -2348,26 +2359,20 @@ mod tests {
         );
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { sample_count(&engine) > 0 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            sample_count(&engine) > 0
+        }));
 
         set_default(&default, "headphones");
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { tries(&tried) == 2 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            tries(&tried) == 2
+        }));
         assert!(
             keeps_playing(&engine, &mut events),
             "the old device must keep playing"
         );
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 tries(&tried) == 4
             }),
             "the new default was not tried again"
@@ -2411,7 +2416,7 @@ mod tests {
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 tries(&tried) == 3
             }),
             "the default was not tried again"
@@ -2431,12 +2436,9 @@ mod tests {
             engine_following_default(|_, _| Opens::Default, test_config());
         let mut events = Vec::new();
         set_default(&default, "headphones");
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { tries(&tried) == 2 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            tries(&tried) == 2
+        }));
 
         // The next station plays there
         engine.play(EndlessWav::new(), None, None);
@@ -2451,27 +2453,18 @@ mod tests {
             engine_following_default(|_, _| Opens::Default, test_config());
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { sample_count(&engine) > 0 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            sample_count(&engine) > 0
+        }));
         engine.pause();
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |e| { has(e, |e| matches!(e, AudioEvent::Paused)) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+            has(e, |e| matches!(e, AudioEvent::Paused))
+        }));
 
         set_default(&default, "headphones");
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |_| { tries(&tried) == 2 }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
+            tries(&tried) == 2
+        }));
         thread::sleep(Duration::from_millis(300));
         let paused_at = sample_count(&engine);
         thread::sleep(Duration::from_millis(500));
@@ -2541,7 +2534,7 @@ mod tests {
         thread::sleep(Duration::from_secs(2));
         engine.play(EndlessWav::new(), None, None);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::OutputLost))
                     && has(e, |e| matches!(e, AudioEvent::OutputRestored))
             }),
@@ -2592,18 +2585,15 @@ mod tests {
             engine_with_output_and(|attempt| attempt == 1 || attempt > 3, config);
         let mut events = Vec::new();
         start(&engine);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |e| { has(e, |e| matches!(e, AudioEvent::Playing(_))) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+            has(e, |e| matches!(e, AudioEvent::Playing(_)))
+        }));
         if pause {
             engine.pause();
         }
         engine.simulate_output_loss();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(5), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::OutputRestored))
             }),
             "{events:?}"
@@ -2634,6 +2624,14 @@ mod tests {
             },
             false,
             Duration::from_millis(100),
+        );
+        // A loaded machine may take longer than the helper waits to end it
+        let mut events = events;
+        assert!(
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+                has(e, |e| matches!(e, AudioEvent::Stopped))
+            }),
+            "{events:?}"
         );
         assert!(
             matches!(
@@ -2749,19 +2747,13 @@ mod tests {
         let (engine, _) = engine_with_output(|attempt| attempt == 1);
         let mut events = Vec::new();
         engine.play(EndlessWav::new(), None, None);
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |e| { has(e, |e| matches!(e, AudioEvent::Playing(_))) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+            has(e, |e| matches!(e, AudioEvent::Playing(_)))
+        }));
         engine.simulate_output_loss();
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(3),
-            |e| { has(e, |e| matches!(e, AudioEvent::OutputLost)) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
+            has(e, |e| matches!(e, AudioEvent::OutputLost))
+        }));
 
         // Stop and start another station: the engine still answers, and
         // the loss is reported again after Playing
@@ -2769,7 +2761,7 @@ mod tests {
         engine.stop();
         engine.play(EndlessWav::new(), None, None);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 e.iter()
                     .skip_while(|e| !matches!(e, AudioEvent::Playing(_)))
                     .any(|e| matches!(e, AudioEvent::OutputLost))
@@ -2783,7 +2775,7 @@ mod tests {
         engine.pause();
         engine.resume();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 e.iter()
                     .skip_while(|e| !matches!(e, AudioEvent::Resumed))
                     .any(|e| matches!(e, AudioEvent::OutputLost))
@@ -2832,14 +2824,14 @@ mod tests {
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing event, got {:?}", other),
         }
 
         engine.stop();
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected Stopped event, got {:?}", other),
         }
@@ -2853,7 +2845,7 @@ mod tests {
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 1);
                 assert_eq!(info.sample_rate, 44100);
@@ -2876,7 +2868,7 @@ mod tests {
 
         engine.play(Box::new(Cursor::new(wav)), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 2);
                 assert_eq!(info.sample_rate, 44100);
@@ -2913,7 +2905,7 @@ mod tests {
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
 
         // Wait for Playing
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -2924,7 +2916,7 @@ mod tests {
         engine.stop();
 
         // Wait for first Stopped event
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected Stopped, got {:?}", other),
         }
@@ -2949,7 +2941,7 @@ mod tests {
 
         // Start playing first clip
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected first Playing, got {:?}", other),
         }
@@ -2963,7 +2955,7 @@ mod tests {
 
         // The first clip stops, then the second plays
         expect_stopped(&engine);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 2);
                 assert_eq!(info.sample_rate, 48000);
@@ -2982,7 +2974,7 @@ mod tests {
 
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(msg)) => {
                 assert!(!msg.is_empty(), "Error message should not be empty");
             }
@@ -2998,7 +2990,7 @@ mod tests {
 
         engine.play(Box::new(Cursor::new(Vec::<u8>::new())), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(msg)) => {
                 assert!(!msg.is_empty());
             }
@@ -3014,7 +3006,7 @@ mod tests {
 
         // Send invalid data
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(_)) => {}
             other => panic!("Expected Error, got {:?}", other),
         }
@@ -3022,7 +3014,7 @@ mod tests {
 
         // Engine should still work - play valid data
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 1);
             }
@@ -3038,7 +3030,7 @@ mod tests {
 
         for _ in 0..3 {
             engine.play(Box::new(Cursor::new(vec![0xDE, 0xAD])), None, None);
-            match wait_for_event(&engine, 2000) {
+            match wait_for_event(&engine) {
                 Some(AudioEvent::Error(_)) => {}
                 other => panic!("Expected Error, got {:?}", other),
             }
@@ -3047,7 +3039,7 @@ mod tests {
 
         // Engine still works
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing after multiple errors, got {:?}", other),
         }
@@ -3081,7 +3073,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3142,7 +3134,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3154,7 +3146,7 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
         // Give the player time to fully drain after stop
         thread::sleep(Duration::from_millis(100));
 
@@ -3206,7 +3198,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3216,7 +3208,7 @@ mod tests {
 
         engine.send(AudioCommand::Stop);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected Stopped from raw send, got {:?}", other),
         }
@@ -3243,7 +3235,7 @@ mod tests {
         // Play a very short clip (10ms) - should end quickly
         engine.play(Box::new(Cursor::new(make_short_wav())), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -3251,7 +3243,7 @@ mod tests {
         // The clip's end is noticed, whatever progress events come first
         let mut events = Vec::new();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(5), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::Stopped))
             }),
             "Expected auto-Stopped for short clip, got {events:?}"
@@ -3279,7 +3271,7 @@ mod tests {
             None,
         );
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing with hint, got {:?}", other),
         }
@@ -3303,7 +3295,7 @@ mod tests {
 
         // Engine should still be responsive
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(_) => {
                 // Any event is acceptable after rapid commands
             }
@@ -3318,7 +3310,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3371,19 +3363,19 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         engine.pause();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Paused) => {}
             other => panic!("Expected Paused, got {:?}", other),
         }
 
         engine.resume();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Resumed) => {}
             other => panic!("Expected Resumed, got {:?}", other),
         }
@@ -3426,7 +3418,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -3448,13 +3440,13 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         engine.pause();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Paused) => {}
             other => panic!("Expected Paused, got {:?}", other),
         }
@@ -3476,19 +3468,19 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         engine.pause();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Paused) => {}
             other => panic!("Expected Paused, got {:?}", other),
         }
 
         engine.stop();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected Stopped after pause+stop, got {:?}", other),
         }
@@ -3501,13 +3493,13 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         engine.pause();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Paused) => {}
             other => panic!("Expected Paused, got {:?}", other),
         }
@@ -3516,7 +3508,7 @@ mod tests {
         let wav2 = make_wav(48000, 2, &vec![0i16; 48000]);
         engine.play(Box::new(Cursor::new(wav2)), None, None);
         expect_stopped(&engine);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.sample_rate, 48000);
                 assert_eq!(info.channels, 2);
@@ -3538,7 +3530,7 @@ mod tests {
 
         // Play first clip
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected first Playing, got {:?}", other),
         }
@@ -3547,7 +3539,7 @@ mod tests {
         let wav2 = make_wav(48000, 1, &vec![0i16; 48000]);
         engine.play(Box::new(Cursor::new(wav2)), None, None);
         expect_stopped(&engine);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected second Playing, got {:?}", other),
         }
@@ -3566,7 +3558,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -3594,7 +3586,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(EndlessWav::new(), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -3620,7 +3612,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3632,7 +3624,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
         // Give the player time to fully drain after stop.
         // The span-based processing in rodio may still be mid-span when stop
         // fires, so we need enough time for the audio thread to finish and
@@ -3657,7 +3649,7 @@ mod tests {
 
         // Play first clip
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3668,7 +3660,7 @@ mod tests {
 
         // Play second clip — should reset analysis
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3696,7 +3688,7 @@ mod tests {
 
         // Send invalid data — should fail with error, health monitor cleared
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(_)) => {}
             other => panic!("Expected Error, got {:?}", other),
         }
@@ -3704,7 +3696,7 @@ mod tests {
 
         // Play valid data — health monitor should be freshly created
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 1);
             }
@@ -3739,7 +3731,7 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -3776,7 +3768,7 @@ mod tests {
 
         // Play and stop quickly
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3785,7 +3777,7 @@ mod tests {
         }
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
 
         // Wait longer than the health timeout to verify monitor was cleared
         // (If it wasn't cleared, we'd potentially get false health events)
@@ -3814,7 +3806,7 @@ mod tests {
 
         // First playback
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             _ => {
                 engine.shutdown();
@@ -3823,11 +3815,11 @@ mod tests {
         }
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
 
         // Second playback — should create a fresh health monitor
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing on second play, got {:?}", other),
         }
@@ -3979,7 +3971,7 @@ mod tests {
         engine.play(Box::new(reader), None, None);
 
         // Should get Playing first
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4024,7 +4016,7 @@ mod tests {
         // Play a short clip that ends naturally
         engine.play(Box::new(Cursor::new(make_short_wav())), None, None);
 
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4068,7 +4060,7 @@ mod tests {
         engine.play(Box::new(reader), None, None);
 
         // Wait for Playing
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4085,7 +4077,7 @@ mod tests {
 
         // Engine should still work — play a valid stream
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.channels, 1);
             }
@@ -4100,13 +4092,13 @@ mod tests {
         let engine = test_engine();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         engine.pause();
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Paused) => {}
             other => panic!("Expected Paused, got {:?}", other),
         }
@@ -4139,7 +4131,7 @@ mod tests {
 
         // Send invalid data
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(_)) => {}
             other => panic!("Expected Error, got {:?}", other),
         }
@@ -4147,7 +4139,7 @@ mod tests {
 
         // Play valid data - volume should still be 0.3
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing after error, got {:?}", other),
         }
@@ -4187,7 +4179,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4213,7 +4205,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(EndlessWav::new(), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4238,7 +4230,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(EndlessWav::new(), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4263,7 +4255,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4291,7 +4283,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4299,7 +4291,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
 
         let s = stats.lock().unwrap();
         assert!(
@@ -4324,13 +4316,13 @@ mod tests {
 
         // Short clip that ends naturally
         engine.play(Box::new(Cursor::new(make_short_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
 
         // Wait for natural end
-        match wait_for_event(&engine, 3000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected auto-Stopped, got {:?}", other),
         }
@@ -4357,7 +4349,7 @@ mod tests {
 
         // Invalid data — decode error
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Error(_)) => {}
             other => panic!("Expected Error, got {:?}", other),
         }
@@ -4384,7 +4376,7 @@ mod tests {
 
         // First play
         engine.play(EndlessWav::new(), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4399,7 +4391,7 @@ mod tests {
         engine.play(Box::new(Cursor::new(wav2)), None, None);
         // The first station stops, then the second plays
         let second = loop {
-            match wait_for_event(&engine, 2000) {
+            match wait_for_event(&engine) {
                 Some(AudioEvent::Stopped) => continue,
                 other => break other,
             }
@@ -4441,18 +4433,23 @@ mod tests {
         Box::new(Cursor::new(make_wav(8000, 1, &vec![1000i16; 8000 * 60])))
     }
 
-    /// The bitrate the engine measures for the station it plays, if it
-    /// reports one within the first half of the minute
+    /// The bitrate the engine measures for the station it plays, or `None`
+    /// if the minute of it plays to the end without one. Waits on the
+    /// station rather than the clock: a loaded machine may take many
+    /// times the 3 s the minute takes at the tests' speed.
     fn bitrate_measured(engine: &AudioEngine) -> Option<u32> {
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        while Instant::now() < deadline {
-            match wait_for_event(engine, 50) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match engine.next_codec_event() {
                 Some(AudioEvent::CodecChanged(info)) => return info.bitrate,
-                Some(AudioEvent::Stopped) => panic!("the station ended"),
-                _ => {}
+                Some(AudioEvent::Stopped) => return None,
+                Some(_) => {}
+                None => {
+                    assert!(Instant::now() < deadline, "the minute never ended");
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
-        None
     }
 
     #[test]
@@ -4461,7 +4458,7 @@ mod tests {
         let stats = engine.shared_stats();
 
         engine.play(a_minute_at_128_kbps(), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => assert_eq!(info.bitrate, None),
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4489,7 +4486,7 @@ mod tests {
             stream_type: Some(StreamType::Hls),
             cancel: StreamCancel::new(),
         });
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => assert_eq!(info.bitrate, bitrate),
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4525,7 +4522,7 @@ mod tests {
             None,
             Some(128),
         );
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(info)) => {
                 assert_eq!(info.bitrate, Some(128));
             }
@@ -4561,7 +4558,7 @@ mod tests {
             None,
             None,
         );
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4600,7 +4597,7 @@ mod tests {
             None,
             None,
         );
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4668,7 +4665,7 @@ mod tests {
             None,
             Some(position.clone()),
         );
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -4732,14 +4729,14 @@ mod tests {
     }
 
     fn expect_playing(engine: &AudioEngine) {
-        match wait_for_event(engine, 2000) {
+        match wait_for_event(engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
     }
 
     fn expect_stopped(engine: &AudioEngine) {
-        match wait_for_event(engine, 2000) {
+        match wait_for_event(engine) {
             Some(AudioEvent::Stopped) => {}
             other => panic!("Expected Stopped, got {:?}", other),
         }
@@ -4869,12 +4866,20 @@ mod tests {
     /// run it: the volume goes down, the station is stopped, and the
     /// volume goes back to the user's for the next one. Returns how loud
     /// the end of the fade was, and the loudest sample after the stop.
+    ///
+    /// Volume matching is off: it starts a station it hasn't heard turned
+    /// down and brings it up as it learns how loud it is, so on a loaded
+    /// machine the station could still be getting louder between the
+    /// reading at the end of the fade and the stop, with no blip. Without
+    /// it the station plays at one level for each volume, and any sample
+    /// louder than the fade's is a real blip.
     fn fade_to_stop(engine: &AudioEngine) -> (f32, f32) {
+        engine.set_match_volume(false);
         engine.set_volume(1.0);
         engine.play_stream(resolved_stream(EndlessWav::new(), &StreamCancel::new()));
         expect_playing(engine);
-        thread::sleep(Duration::from_millis(100));
-        let full = heard_for(engine, 100);
+        // Past its fade in, however long a loaded machine takes
+        let full = steady_peak(engine);
         assert!(full > 0.1, "the station isn't heard: {full}");
 
         engine.set_volume(0.1);
@@ -4885,9 +4890,26 @@ mod tests {
         engine.stop();
         engine.set_volume(1.0);
         expect_stopped(engine);
-        // Anything still fading out or queued has played by then
-        thread::sleep(Duration::from_millis(300));
-        (faded, engine.take_output_peak())
+        (faded, played_out(engine))
+    }
+
+    /// Once a station is stopped, what was still to play (its own short
+    /// fade out, what the player had queued) plays out: wait until a
+    /// reading hears nothing, and return the loudest sample on the way. A
+    /// loaded machine may take far longer than the fade to play it.
+    fn played_out(engine: &AudioEngine) -> f32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut loudest = 0.0f32;
+        loop {
+            // Not `heard_for`: that would drop what played since the stop
+            thread::sleep(Duration::from_millis(100));
+            let peak = engine.take_output_peak();
+            if peak == 0.0 {
+                return loudest;
+            }
+            loudest = loudest.max(peak);
+            assert!(Instant::now() < deadline, "still heard: {peak}");
+        }
     }
 
     #[test]
@@ -4917,18 +4939,24 @@ mod tests {
     #[test]
     fn the_station_after_a_fade_to_a_stop_plays_at_the_volume_put_back() {
         let engine = test_engine();
-        fade_to_stop(&engine);
+        let (faded, _) = fade_to_stop(&engine);
         engine.play_stream(resolved_stream(EndlessWav::new(), &StreamCancel::new()));
         expect_playing(&engine);
-        thread::sleep(Duration::from_millis(100));
-        let full = heard_for(&engine, 100);
-        assert!(full > 0.1, "the next station is quiet: {full}");
+        // At full volume once its fade in is over (a loaded machine takes
+        // its time), not still at the fade's
+        let full = steady_peak(&engine);
+        assert!(
+            full > 0.1 && full > faded * 30.0,
+            "the next station is quiet: {full} after a fade to {faded}"
+        );
         engine.shutdown();
     }
 
     #[test]
     fn a_station_fading_out_keeps_its_volume_while_the_next_ones_changes() {
         let engine = test_engine();
+        // One level for each volume (see `fade_to_stop`)
+        engine.set_match_volume(false);
         engine.set_volume(0.1);
         engine.play_stream(resolved_stream(EndlessWav::new(), &StreamCancel::new()));
         expect_playing(&engine);
@@ -5057,7 +5085,7 @@ mod tests {
             "{event:?}"
         );
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        let events = events_for(&engine, 3000);
+        let events = events_for(&engine, 1);
         assert!(
             has(&events, |e| matches!(e, AudioEvent::Playing(_))),
             "{events:?}"
@@ -5075,30 +5103,32 @@ mod tests {
             .expect("the engine starts without a device")
     }
 
-    /// Every event within `ms`
-    fn events_for(engine: &AudioEngine, ms: u64) -> Vec<AudioEvent> {
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        let mut events = Vec::new();
-        while Instant::now() < deadline {
-            while let Some(event) = engine.next_event() {
-                events.push(event);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        events
+    /// How long a test listens for events that shouldn't come, once those
+    /// that should have come
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    /// The events from now on, once there are at least `count` of them
+    /// (or [`EVENT_DEADLINE`] has passed), and any that follow within
+    /// [`SETTLE`]: waits for the events rather than for a set time, which a
+    /// loaded machine may need more than
+    fn events_for(engine: &AudioEngine, count: usize) -> Vec<AudioEvent> {
+        marked_events_for(engine, count)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
     }
 
     #[test]
     fn an_engine_without_a_device_starts_and_says_so() {
         let engine = engine_without_device();
         assert!(matches!(
-            wait_for_event(&engine, 1000),
+            wait_for_event(&engine),
             Some(AudioEvent::OutputLost)
         ));
 
         // A station still starts, and is told there is nowhere to play it
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        let events = events_for(&engine, 1000);
+        let events = events_for(&engine, 2);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5112,9 +5142,9 @@ mod tests {
     #[test]
     fn a_failed_start_ends_in_stopped() {
         let engine = engine_without_device();
-        let _ = wait_for_event(&engine, 1000);
+        let _ = wait_for_event(&engine);
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        let events = events_for(&engine, 1000);
+        let events = events_for(&engine, 2);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5128,15 +5158,15 @@ mod tests {
     #[test]
     fn a_new_station_stops_the_old_one_first() {
         let engine = engine_without_device();
-        let _ = wait_for_event(&engine, 1000);
+        let _ = wait_for_event(&engine);
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        let events = events_for(&engine, 1000);
+        let events = events_for(&engine, 2);
         assert!(matches!(events.first(), Some(AudioEvent::Playing(_))));
 
         // Another station that plays: the old one's Stopped comes first,
         // and nothing about it comes after
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        let events = events_for(&engine, 1500);
+        let events = events_for(&engine, 3);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5151,7 +5181,7 @@ mod tests {
 
         // And one that fails: stopped, then failed and stopped
         engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None);
-        let events = events_for(&engine, 1000);
+        let events = events_for(&engine, 3);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5172,7 +5202,7 @@ mod tests {
         let (engine, attempts) = engine_with_output(|attempt| attempt != 1);
         let mut events = Vec::new();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(5), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::OutputRestored))
             }),
             "{events:?}"
@@ -5182,7 +5212,7 @@ mod tests {
 
         engine.play(EndlessWav::new(), None, None);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 sample_count(&engine) > 0
             }),
             "nothing played: {events:?}"
@@ -5303,7 +5333,7 @@ mod tests {
         // The output plays out what was decoded, then keeps running on
         // silence instead of waiting on the station
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(5), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 output_underruns(&engine) > 0
             }),
             "the output never ran dry"
@@ -5327,7 +5357,7 @@ mod tests {
         // The station sends again: playback carries on
         resume.store(true, Ordering::SeqCst);
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(10), |_| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |_| {
                 sample_count(&engine) > stalled_at
             }),
             "playback didn't carry on: {events:?}"
@@ -5346,14 +5376,38 @@ mod tests {
 
     // === Every event names its station ===
 
-    /// Every event within `ms`, with the station it is about
-    fn marked_events_for(engine: &AudioEngine, ms: u64) -> Vec<(Option<StreamId>, AudioEvent)> {
-        let deadline = Instant::now() + Duration::from_millis(ms);
+    /// [`events_for`], with the station each is about
+    fn marked_events_for(
+        engine: &AudioEngine,
+        count: usize,
+    ) -> Vec<(Option<StreamId>, AudioEvent)> {
+        marked_events_until(engine, |events| events.len() >= count)
+    }
+
+    /// The events from now on, with the station each is about, once `done`
+    /// holds of them (or [`EVENT_DEADLINE`] has passed), and any that follow
+    /// within [`SETTLE`]
+    fn marked_events_until(
+        engine: &AudioEngine,
+        done: impl Fn(&[(Option<StreamId>, AudioEvent)]) -> bool,
+    ) -> Vec<(Option<StreamId>, AudioEvent)> {
         let mut events = Vec::new();
-        while Instant::now() < deadline {
+        let take = |events: &mut Vec<_>| {
             while let Some(e) = engine.try_recv_event() {
-                events.push((e.stream, e.event));
+                // See `AudioEngine::next_event`
+                if !matches!(e.event, AudioEvent::CodecChanged(_)) {
+                    events.push((e.stream, e.event));
+                }
             }
+        };
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        while !done(&events) && Instant::now() < deadline {
+            take(&mut events);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let settled = Instant::now() + SETTLE;
+        while Instant::now() < settled {
+            take(&mut events);
             thread::sleep(Duration::from_millis(10));
         }
         events
@@ -5363,14 +5417,14 @@ mod tests {
     fn every_event_names_the_station_it_is_about() {
         let engine = engine_without_device();
         // Nothing loaded yet: the lost device is about no station
-        let events = marked_events_for(&engine, 300);
+        let events = marked_events_for(&engine, 1);
         assert!(
             matches!(events.as_slice(), [(None, AudioEvent::OutputLost)]),
             "{events:?}"
         );
 
         let first = engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        let events = marked_events_for(&engine, 1000);
+        let events = marked_events_for(&engine, 2);
         let a = Some(first);
         assert!(
             matches!(
@@ -5385,7 +5439,7 @@ mod tests {
         let second = engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
         assert_ne!(first, second);
         let b = Some(second);
-        let events = marked_events_for(&engine, 1000);
+        let events = marked_events_for(&engine, 3);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5400,7 +5454,7 @@ mod tests {
 
         // One that fails names itself
         let third = Some(engine.play(Box::new(Cursor::new(vec![0u8; 100])), None, None));
-        let events = marked_events_for(&engine, 1000);
+        let events = marked_events_for(&engine, 3);
         assert!(
             matches!(
                 events.as_slice(),
@@ -5422,13 +5476,15 @@ mod tests {
         let id = Some(engine.play(EndlessWav::new(), None, None));
         let mut events = Vec::new();
         assert!(
-            wait_until(&engine, &mut events, Duration::from_secs(3), |e| {
+            wait_until(&engine, &mut events, EVENT_DEADLINE, |e| {
                 has(e, |e| matches!(e, AudioEvent::Playing(_)))
             }),
             "{events:?}"
         );
         engine.stop();
-        let events = marked_events_for(&engine, 300);
+        let events = marked_events_until(&engine, |events| {
+            events.iter().any(|(_, e)| matches!(e, AudioEvent::Stopped))
+        });
         assert!(
             matches!(events.last(), Some((s, AudioEvent::Stopped)) if *s == id)
                 && events.iter().all(|(s, _)| *s == id),
@@ -5436,7 +5492,7 @@ mod tests {
         );
 
         engine.simulate_output_loss();
-        let events = marked_events_for(&engine, 1500);
+        let events = marked_events_for(&engine, 1);
         assert!(
             matches!(events.as_slice(), [(None, AudioEvent::OutputLost)]),
             "{events:?}"
@@ -5479,7 +5535,7 @@ mod tests {
 
         let before = Instant::now();
         engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -5511,7 +5567,7 @@ mod tests {
             None,
             None,
         );
-        match wait_for_event(&engine, 2000) {
+        match wait_for_event(&engine) {
             Some(AudioEvent::Playing(_)) => {}
             other => panic!("Expected Playing, got {:?}", other),
         }
@@ -5526,7 +5582,7 @@ mod tests {
         }
 
         engine.stop();
-        let _ = wait_for_event(&engine, 2000);
+        let _ = wait_for_event(&engine);
 
         let s = stats.lock().unwrap();
         assert_eq!(
@@ -5575,7 +5631,7 @@ mod tests {
         );
         engine.pause();
         let mut events = Vec::new();
-        let paused = wait_until(&engine, &mut events, Duration::from_secs(5), |events| {
+        let paused = wait_until(&engine, &mut events, EVENT_DEADLINE, |events| {
             events.iter().any(|e| matches!(e, AudioEvent::Paused))
         });
         assert!(paused, "never paused: {events:?}");
@@ -5584,14 +5640,27 @@ mod tests {
             "{events:?}"
         );
         // Nothing plays: once the decoder is far enough ahead, the count
-        // stands still
-        thread::sleep(Duration::from_millis(300));
-        let before = sample_count(&engine);
+        // stands still. A loaded machine takes its time getting there, so
+        // wait for two readings that agree rather than a set time; playing,
+        // at the tests' speed, would add 20 s of audio a second and never
+        // agree.
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        let mut before = sample_count(&engine);
+        loop {
+            thread::sleep(Duration::from_millis(300));
+            let now = sample_count(&engine);
+            if now == before {
+                break;
+            }
+            before = now;
+            assert!(Instant::now() < deadline, "it played while paused");
+        }
+        assert!(before < 44_100, "a second of it played while paused");
         thread::sleep(Duration::from_millis(300));
         assert_eq!(sample_count(&engine), before, "it played while paused");
 
         engine.resume();
-        let resumed = wait_until(&engine, &mut events, Duration::from_secs(5), |events| {
+        let resumed = wait_until(&engine, &mut events, EVENT_DEADLINE, |events| {
             events.iter().any(|e| matches!(e, AudioEvent::Resumed))
         });
         assert!(resumed, "{events:?}");
@@ -5617,12 +5686,9 @@ mod tests {
         engine.pause();
         engine.resume();
         let mut events = Vec::new();
-        assert!(wait_until(
-            &engine,
-            &mut events,
-            Duration::from_secs(5),
-            |events| { events.iter().any(|e| matches!(e, AudioEvent::Playing(_))) }
-        ));
+        assert!(wait_until(&engine, &mut events, EVENT_DEADLINE, |events| {
+            events.iter().any(|e| matches!(e, AudioEvent::Playing(_)))
+        }));
         thread::sleep(Duration::from_millis(200));
         while let Some(event) = engine.next_event() {
             events.push(event);
@@ -5644,7 +5710,7 @@ mod tests {
             })
             .unwrap();
             engine.play(Box::new(Cursor::new(make_one_second_wav())), None, None);
-            let playing = wait_for_event(&engine, 3000);
+            let playing = wait_for_event(&engine);
             drop(engine);
             let _ = done_tx.send(playing);
         });
@@ -5669,7 +5735,7 @@ mod tests {
         let engine = test_engine();
         engine.play(EndlessWav::new(), None, None);
         assert!(matches!(
-            wait_for_event(&engine, 3000),
+            wait_for_event(&engine),
             Some(AudioEvent::Playing(_))
         ));
         // The app keeps its own handle to the recorder
