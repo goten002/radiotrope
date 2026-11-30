@@ -9,6 +9,8 @@ import { StyledLineEdit } from "../styled-line-edit.slint";
 import { AccentButton, SecondaryButton } from "../buttons.slint";
 import { ScrollBar } from "../scroll-bar.slint";
 import { Platform } from "@platform/wifi.slint";
+import { VirtualKeyboard, KeyboardSize } from "../virtual-keyboard.slint";
+import { TextUtil } from "../components.slint";
 
 export struct BrowseStation {
     name: string,
@@ -572,8 +574,14 @@ export component StationBrowserDialog inherits Rectangle {
     property <bool> list-focused;
     property <int> focus-list-request;
     property <int> focus-search-request;
+    // The on-screen keyboard (the kiosk only): up after a tap on the search
+    // field; away after Search, its Hide key, a tap on the results, or
+    // when the field loses the focus. The dialog then ends above it.
+    property <bool> keyboard-open: false;
+    property <bool> keyboard-shown: root.touch && root.keyboard-open;
     changed show-dialog => {
         if !self.show-dialog {
+            root.keyboard-open = false;
             root.streams-row = -1;
             root.picked = "";
             root.armed = "";
@@ -720,6 +728,7 @@ export component StationBrowserDialog inherits Rectangle {
         }
         root.sort-shown = root.sort-row();
         root.show-dialog = true;
+        root.keyboard-open = detail == "osk";
         if detail == "streams" {
             root.open-streams(0);
         }
@@ -759,6 +768,10 @@ export component StationBrowserDialog inherits Rectangle {
     }
 
     if show-dialog: shell := DialogShell {
+        // Ends a little above the on-screen keyboard while it is up (from
+        // the top: a shorter shell would otherwise be centred)
+        y: 0;
+        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.space-6 : root.height;
         title: "Search Stations";
         // The card grows with the window, so a big one shows more stations
         card-width: root.wide ? Defaults.station-browser-panel-card-width
@@ -800,6 +813,13 @@ export component StationBrowserDialog inherits Rectangle {
                 height: root.field-height;
                 horizontal-stretch: 1;
                 clearable: true;
+                tap-to-type: root.touch;
+                tapped => { root.keyboard-open = true; }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.keyboard-open = false;
+                    }
+                }
                 init => { self.focus-input(); }
                 property <int> focus-request: root.focus-search-request;
                 changed focus-request => { self.focus-input(); }
@@ -816,6 +836,7 @@ export component StationBrowserDialog inherits Rectangle {
                 placeholder-text: "Search the station directory by name";
                 text <=> root.search-query;
                 accepted(query) => {
+                    root.keyboard-open = false;
                     if root.search-query != "" || root.shown-query != "" {
                         root.run-search();
                     }
@@ -850,9 +871,11 @@ export component StationBrowserDialog inherits Rectangle {
         // and at the right end the order and how many stations are listed.
         // In a window too narrow for long names the pills scroll sideways
         // (a drag, the wheel, or Tab to a pill); the count stays put.
-        // A wide window has the side panel instead.
+        // A wide window has the side panel instead. Not while the
+        // on-screen keyboard is up either: the results keep the room
         if !root.wide: HorizontalLayout {
-            height: root.pill-height;
+            height: root.keyboard-shown ? 0px : root.pill-height;
+            visible: !root.keyboard-shown;
 
             TouchArea {
                 horizontal-stretch: 1;
@@ -917,7 +940,8 @@ export component StationBrowserDialog inherits Rectangle {
                             popup-bounds: shell.popup-bounds;
                             show-popup: root.snapshot-overlay == "filter-country" || root.snapshot-overlay == "filter-keys"
                                 || root.snapshot-overlay == "filter-loading" || root.snapshot-overlay == "filter-error"
-                                || root.snapshot-overlay == "filter-no-match";
+                                || root.snapshot-overlay == "filter-no-match" || root.snapshot-overlay == "filter-osk";
+                            show-keyboard: root.snapshot-overlay == "filter-osk";
                             changed has-focus => {
                                 if self.has-focus {
                                     pills-flick.reveal(self.x, self.width);
@@ -1564,6 +1588,12 @@ export component StationBrowserDialog inherits Rectangle {
                     }
                 }
 
+                // While the on-screen keyboard is up, a tap on the results only
+                // puts it away (the list then has its full height to pick from)
+                if root.keyboard-shown: TouchArea {
+                    clicked => { root.keyboard-open = false; }
+                }
+
                 // The streams of a result, to play another than the one its
                 // row shows. Over the list, under the row's codec and bitrate
                 // (above them when there is no room below). It takes the keys
@@ -1752,6 +1782,46 @@ export component StationBrowserDialog inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    // The on-screen keyboard (the kiosk), across the bottom of the screen
+    // under the dialog, as for the Wi-Fi password. It types into the search
+    // field, which keeps the focus and the caret at the end of the text;
+    // Search searches and puts it away.
+    if root.show-dialog && root.keyboard-shown: Rectangle {
+        y: root.height - self.height;
+        height: KeyboardSize.height;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: -4px;
+        drop-shadow-color: Theme.shadow;
+
+        // A tap between the keys stays here
+        TouchArea {}
+
+        // Each key typed: the caret goes back to the end
+        property <string> typed: root.search-query;
+        changed typed => { root.focus-search-request += 1; }
+
+        VirtualKeyboard {
+            text <=> root.search-query;
+            done-label: "Search";
+            can-hide: true;
+            submitted(query) => {
+                root.keyboard-open = false;
+                if root.search-query != "" || root.shown-query != "" {
+                    root.run-search();
+                }
+            }
+            backspace() => {
+                root.search-query = TextUtil.drop-last(root.search-query);
+                // As in the field: emptied, the default list comes back
+                if root.search-query == "" && root.shown-query != "" {
+                    root.run-search();
+                }
+            }
+            hide-requested => { root.keyboard-open = false; }
         }
     }
 }

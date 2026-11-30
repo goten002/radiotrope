@@ -773,6 +773,30 @@ const SHOTS: &[Shot] = &[
         "Finger sizes at 640 x 480 with the longest pills: the row scrolls sideways.",
     ),
     Shot::new(
+        "search-osk-touch",
+        "search",
+        "osk",
+        "The kiosk's on-screen keyboard after a tap on the search field: the dialog ends above it, the pills make room for the first results.",
+    ),
+    Shot::new(
+        "search-osk-touch-min",
+        "search",
+        "osk",
+        "The on-screen keyboard at 640 x 480: the field and the first results above it.",
+    ),
+    Shot::new(
+        "search-filter-osk-touch",
+        "search",
+        "filter-osk",
+        "The country list with the on-screen keyboard after a tap on its text box, \"uni\" typed: the list over the dialog, the keyboard under it.",
+    ),
+    Shot::new(
+        "search-filter-osk-touch-min",
+        "search",
+        "filter-osk",
+        "The country list with the on-screen keyboard at 640 x 480.",
+    ),
+    Shot::new(
         "search-undo",
         "search",
         "results",
@@ -1616,7 +1640,7 @@ fn use_filter_list(ui: &App, state: &str) {
     // The list opens when the overlay's change is seen
     slint::platform::update_timers_and_animations();
     match state {
-        "filter-country" => type_text(ui, "uni"),
+        "filter-country" | "filter-osk" => type_text(ui, "uni"),
         "filter-no-match" => type_text(ui, "Atlantis"),
         // Down from the text box goes into the list, then moves in it
         "filter-keys" => {
@@ -2161,6 +2185,7 @@ fn configure(ui: &App, shot: &Shot) {
                     | "next-loading"
                     | "next-error"
                     | "keyboard"
+                    | "osk"
                     | "streams"
                     | "sort"
                     | "sorted"
@@ -2740,6 +2765,10 @@ mod zoom_stats_tests;
 #[cfg(test)]
 #[path = "status_chip_test.rs"]
 mod status_chip_tests;
+
+#[cfg(test)]
+#[path = "osk_test.rs"]
+mod osk_tests;
 
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "labels_femtovg_test.rs"]

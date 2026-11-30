@@ -14,6 +14,14 @@ pub fn steady_digits(text: &str) -> String {
         .collect()
 }
 
+/// `text` without its last character (a whole `char`, so "café" loses
+/// the "é"): the on-screen keyboard's Backspace
+pub fn drop_last(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next_back();
+    chars.as_str().to_string()
+}
+
 pub use radiotrope_library::text::*;
 
 #[cfg(test)]
@@ -26,5 +34,13 @@ mod tests {
         assert_eq!(steady_digits("REC 0:01 · 71.1 KB"), "REC 4:44 · 44.4 KB");
         assert_eq!(steady_digits("Stopped"), "Stopped");
         assert_eq!(steady_digits(""), "");
+    }
+
+    #[test]
+    fn drop_last_takes_one_whole_character() {
+        assert_eq!(drop_last("jazz"), "jaz");
+        assert_eq!(drop_last("café"), "caf");
+        assert_eq!(drop_last("£"), "");
+        assert_eq!(drop_last(""), "");
     }
 }

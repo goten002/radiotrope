@@ -2,8 +2,10 @@
 // screen, 44 px keys, letters with Shift, a symbols layer with every
 // character a Wi-Fi password can hold. The text it types lives in the
 // owner (`text`); Backspace goes through `backspace` because Slint can't
-// cut a string.
+// cut a string. The Wi-Fi password uses it, and on the kiosk Search
+// Stations' field and its filter lists, which add a key that hides it.
 import { Theme } from "defaults.slint";
+import { Icon } from "component-primitives.slint";
 
 component KeyButton inherits Rectangle {
     in property <string> key;
@@ -17,6 +19,8 @@ component KeyButton inherits Rectangle {
     in property <color> text-color: Theme.text-primary;
     // A latched key (Shift): accent-tinted until pressed again
     in property <bool> latched: false;
+    // Drawn in place of the text (`key` stays empty)
+    in property <image> icon;
     callback pressed();
 
     height: Theme.control-touch;
@@ -42,6 +46,15 @@ component KeyButton inherits Rectangle {
         clicked => { root.pressed(); }
     }
 
+    if root.icon.width > 0: Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 24px;
+        height: 24px;
+        source: root.icon;
+        colorize: root.text-color;
+    }
+
     Text {
         text: root.key;
         color: !root.enabled ? Theme.disabled-text
@@ -55,13 +68,24 @@ component KeyButton inherits Rectangle {
     }
 }
 
+// The keyboard's height, for laying out around it before it shows: four
+// rows of keys, the gaps between them and the padding (VirtualKeyboard's
+// layout below)
+export global KeyboardSize {
+    out property <length> height: 4 * Theme.control-touch + 3 * 5px + 2 * 6px;
+}
+
 export component VirtualKeyboard inherits Rectangle {
     in-out property <string> text: "";
     // Done is greyed while the text is shorter than this
     in property <int> min-length: 0;
     in property <string> done-label: "Done";
+    // A key at the start of the bottom row that puts the keyboard away
+    // (`hide-requested`); the Wi-Fi password has Cancel instead
+    in property <bool> can-hide: false;
     callback submitted(string);
     callback backspace();
+    callback hide-requested();
 
     property <bool> shift: false;
     property <bool> symbols: false;
@@ -141,6 +165,14 @@ export component VirtualKeyboard inherits Rectangle {
 
         HorizontalLayout {
             spacing: 5px;
+            if root.can-hide: KeyButton {
+                icon: @image-url("icons/keyboard-hide.svg");
+                spoken: "Hide keyboard";
+                text-color: Theme.text-secondary;
+                horizontal-stretch: 0;
+                width: 64px;
+                pressed => { root.hide-requested(); }
+            }
             KeyButton {
                 key: root.symbols ? "ABC" : "?123";
                 spoken: root.symbols ? "Letters" : "Symbols";

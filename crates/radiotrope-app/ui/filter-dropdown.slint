@@ -4,7 +4,8 @@
 // wide window, the same choice as a short list that is always in view.
 
 import { Theme } from "defaults.slint";
-import { Icon, FocusRing, ButtonKeys, PopupCard, PopupBounds, StatusPanel, ChipVariant } from "components.slint";
+import { Icon, FocusRing, ButtonKeys, PopupCard, PopupBounds, StatusPanel, ChipVariant, TextUtil } from "components.slint";
+import { VirtualKeyboard, KeyboardSize } from "virtual-keyboard.slint";
 import { KeyListCursor } from "key-list.slint";
 import { StyledLineEdit } from "styled-line-edit.slint";
 import { ScrollBar } from "scroll-bar.slint";
@@ -161,8 +162,11 @@ export component FilterDropdown inherits Rectangle {
     out property <bool> open: popup.is-open;
     // A pill as wide as its text, for a row of filters
     in property <bool> compact: false;
-    // Finger-sized: the field, its ✕ and the list's rows are 44px targets
+    // Finger-sized: the field, its ✕ and the list's rows are 44px targets.
+    // A tap on the list's text box then brings up the on-screen keyboard.
     in property <bool> touch: false;
+    // Open the list with the on-screen keyboard up (the snapshot tool)
+    in property <bool> show-keyboard;
     // A plain row that opens the whole list, under a short list of picks:
     // it shows `row-label`, and the picks above it show the choice
     in property <bool> as-row: false;
@@ -208,6 +212,9 @@ export component FilterDropdown inherits Rectangle {
     changed show-popup => {
         if root.show-popup {
             root.open-list();
+            if root.touch && root.show-keyboard {
+                root.show-typing(true);
+            }
         } else if root.open {
             popup.close();
         }
@@ -216,8 +223,25 @@ export component FilterDropdown inherits Rectangle {
     function open-list() {
         if !root.open {
             root.active-row = -1;
+            root.typing = false;
             root.opening();
             keys.focus();
+            popup.show();
+        }
+    }
+
+    // The on-screen keyboard is up (`touch` only). The list is then drawn
+    // from the top of the dialog's body down to the keyboard at the bottom
+    // of the screen, with fewer rows. A popup keeps the size it opened
+    // with, so it opens again in the other shape; the typed text and the
+    // rows stay.
+    property <bool> typing: false;
+
+    function show-typing(on: bool) {
+        if root.typing != on {
+            popup.close();
+            root.typing = on;
+            root.active-row = -1;
             popup.show();
         }
     }
@@ -383,10 +407,18 @@ export component FilterDropdown inherits Rectangle {
     // whole rows: up to eight, fewer when the window is short
     property <bool> window-limits: root.popup-bounds.window-bottom > root.popup-bounds.window-top;
     property <length> limit-bottom: root.window-limits ? root.popup-bounds.window-bottom : root.popup-bounds.bottom;
-    property <length> below: root.limit-bottom - root.absolute-position.y - root.height - Theme.space-2;
+    property <length> below: root.typing
+        ? root.keyboard-top - root.popup-bounds.top - Theme.space-6
+        : root.limit-bottom - root.absolute-position.y - root.height - Theme.space-2;
     // The text box and the space around it and the list
     property <length> chrome: root.box-height + 3 * Theme.space-6;
-    property <int> max-rows: clamp(floor((root.below - root.chrome - 2 * Theme.space-4) / root.row-height), 3, 8);
+    property <int> max-rows: clamp(floor((root.below - root.chrome - 2 * Theme.space-4) / root.row-height),
+        root.typing ? 1 : 3, 8);
+    // While typing: where the keyboard starts (window coordinates), flush
+    // with the bottom of the screen
+    property <length> window-end: root.window-limits
+        ? root.popup-bounds.window-bottom + Theme.viewport-inset : root.popup-bounds.bottom;
+    property <length> keyboard-top: root.window-end - KeyboardSize.height;
     // More rows than show: the list scrolls, and leaves room for its bar
     property <bool> scrolls: root.row-count > root.max-rows;
     property <length> body-height: root.listing
@@ -396,14 +428,23 @@ export component FilterDropdown inherits Rectangle {
         root.popup-bounds.right - root.popup-bounds.left);
 
     popup := PopupWindow {
-        x: clamp(root.absolute-position.x, root.popup-bounds.left,
-            root.popup-bounds.right - root.popup-width) - root.absolute-position.x;
-        y: root.height + Theme.space-2;
-        width: root.popup-width;
+        x: root.typing ? root.popup-bounds.left - root.absolute-position.x
+            : clamp(root.absolute-position.x, root.popup-bounds.left,
+                root.popup-bounds.right - root.popup-width) - root.absolute-position.x;
+        y: root.typing ? root.popup-bounds.top - root.absolute-position.y : root.height + Theme.space-2;
+        width: root.typing ? root.popup-bounds.right - root.popup-bounds.left : root.popup-width;
         // A popup keeps the size it opened with: it is as tall as the
-        // list gets, and the card in it follows the rows
-        height: root.chrome + max(176px, root.max-rows * root.row-height + 2 * Theme.space-4);
+        // list gets, and the card in it follows the rows. While typing it
+        // reaches down over the keyboard.
+        height: root.typing ? root.window-end - root.popup-bounds.top
+            : root.chrome + max(176px, root.max-rows * root.row-height + 2 * Theme.space-4);
         close-policy: close-on-click-outside;
+
+        // While typing, a tap between the list and the keyboard closes
+        // the list, as a tap outside it does
+        if root.typing: TouchArea {
+            clicked => { popup.close(); }
+        }
 
         PopupCard {
             y: 0;
@@ -440,6 +481,8 @@ export component FilterDropdown inherits Rectangle {
                         label: "Filter \{root.plural}";
                         placeholder-text: "Type to filter";
                         clearable: true;
+                        tap-to-type: root.touch;
+                        tapped => { root.show-typing(true); }
                         init => { self.focus-input(); }
                         text <=> root.filter-text;
                         edited(text) => { root.filter-entries(text); }
@@ -447,6 +490,14 @@ export component FilterDropdown inherits Rectangle {
                         accepted(text) => {
                             if root.first-match {
                                 root.pick(root.entries[0]);
+                            }
+                        }
+                        // Each key typed on the on-screen keyboard: the
+                        // caret goes back to the end
+                        property <string> typed: root.filter-text;
+                        changed typed => {
+                            if root.typing {
+                                self.focus-input();
                             }
                         }
                     }
@@ -589,6 +640,28 @@ export component FilterDropdown inherits Rectangle {
                     }
                 }
             }
+        }
+
+        // The on-screen keyboard, at the bottom of the screen. Done picks
+        // the first match, as Enter does; with none it puts the keyboard
+        // away.
+        if root.typing: VirtualKeyboard {
+            y: parent.height - self.height;
+            width: parent.width;
+            border-radius: Theme.radius-md;
+            text <=> root.filter-text;
+            can-hide: true;
+            property <string> typed: root.filter-text;
+            changed typed => { root.filter-entries(self.typed); }
+            submitted(text) => {
+                if root.first-match {
+                    root.pick(root.entries[0]);
+                } else {
+                    root.show-typing(false);
+                }
+            }
+            backspace() => { root.filter-text = TextUtil.drop-last(root.filter-text); }
+            hide-requested => { root.show-typing(false); }
         }
     }
 }
