@@ -33,13 +33,14 @@ impl SharedVolume {
         Arc::new(Self(AtomicU32::new(gain.to_bits())))
     }
 
-    /// Linear gain
+    /// Linear gain. Release: whoever sees it also sees the hold of a
+    /// station that left before it was set (see [`target`]).
     pub(crate) fn set(&self, gain: f32) {
-        self.0.store(gain.to_bits(), Ordering::Relaxed);
+        self.0.store(gain.to_bits(), Ordering::Release);
     }
 
     pub(crate) fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
+        f32::from_bits(self.0.load(Ordering::Acquire))
     }
 }
 
@@ -77,7 +78,7 @@ impl Leaving {
     }
 
     fn held(&self) -> Option<f32> {
-        let gain = f32::from_bits(self.held.load(Ordering::Relaxed));
+        let gain = f32::from_bits(self.held.load(Ordering::Acquire));
         (!gain.is_nan()).then_some(gain)
     }
 }
@@ -111,7 +112,7 @@ where
     ) -> Self {
         let rate = inner.sample_rate().get();
         Self {
-            gain: leaving.held().unwrap_or_else(|| volume.get()),
+            gain: target(&volume, &leaving),
             inner,
             volume,
             glide: glide(rate),
@@ -133,6 +134,20 @@ where
         self.rng = x;
         (x >> 8) as f32 / (1u32 << 24) as f32
     }
+}
+
+/// The gain a station plays at: the volume, or the one it held when it
+/// left, which the volume set after it left doesn't touch.
+///
+/// The volume is read first. The engine holds a leaving station's volume
+/// before it sets the next one, so a volume read before the hold is the
+/// old one, and one read after it was set comes with the hold. Read the
+/// other way round, the audio thread could find no hold, and then the
+/// volume set just after it: the stopped station heard, for a sample or
+/// two, gliding up to the volume put back for the next one.
+fn target(volume: &SharedVolume, leaving: &Leaving) -> f32 {
+    let volume = volume.get();
+    leaving.held().unwrap_or(volume)
 }
 
 fn glide(rate: u32) -> f32 {
@@ -169,8 +184,7 @@ where
             self.rate = rate;
             self.glide = glide(rate);
         }
-        // A leaving station isn't touched by the volume set after it left
-        let target = self.leaving.held().unwrap_or_else(|| self.volume.get());
+        let target = target(&self.volume, &self.leaving);
         self.gain += (target - self.gain) * self.glide;
         if (target - self.gain).abs() < 1e-5 {
             self.gain = target;

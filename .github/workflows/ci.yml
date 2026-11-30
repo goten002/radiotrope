@@ -9,6 +9,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # A warning from the Slint compiler (a deprecated property, an unused
+  # one...) fails the build here, in every job that compiles the UI. Local
+  # and package builds only print it.
+  SLINT_COMPILER_DENY_WARNINGS: 1
 
 # A newer push to the same branch or PR replaces the run still going
 concurrency:
@@ -20,7 +24,7 @@ jobs:
     name: Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev
@@ -32,7 +36,7 @@ jobs:
     name: Check (Rust 1.95)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
         with:
@@ -47,7 +51,7 @@ jobs:
     name: Linux install
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -90,7 +94,7 @@ jobs:
     name: Check (embedded)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -100,17 +104,19 @@ jobs:
 
   # The label tests draw the app with FemtoVG, the desktop renderer, on
   # Mesa's software OpenGL (EGL with no display): without it they would
-  # skip, and RADIOTROPE_REQUIRE_FEMTOVG makes a skip a failure.
+  # skip, and RADIOTROPE_REQUIRE_FEMTOVG makes a skip a failure. The runner
+  # has no GPU, so Mesa's software device is the one that gives a context;
+  # LIBGL_ALWAYS_SOFTWARE is not set, because Mesa warns about it when a
+  # program picks the EGL device itself, as these tests do.
   test:
     name: Test
     runs-on: ubuntu-latest
     env:
-      LIBGL_ALWAYS_SOFTWARE: 1
       RADIOTROPE_REQUIRE_FEMTOVG: 1
       # The MPRIS test starts a D-Bus daemon of its own
       RADIOTROPE_REQUIRE_DBUS: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri dbus
@@ -132,7 +138,7 @@ jobs:
     name: AAC decoders
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -144,10 +150,14 @@ jobs:
         run: cargo check -p radiotrope-cli -p radiotrope-probe --no-default-features
       # Ubuntu's libfdk-aac2 is the build with HE-AAC taken out, so the
       # full library is built from the upstream source (test only; nothing
-      # of it is shipped)
+      # of it is shipped). The release's tarball, checked by its sum.
       - name: Install libfdk-aac (with HE-AAC)
         run: |
-          git clone --depth 1 --branch v2.0.3 https://github.com/mstorsjo/fdk-aac.git /tmp/fdk-aac
+          set -eu
+          curl -fsSL --retry 3 -o /tmp/fdk-aac.tar.gz https://github.com/mstorsjo/fdk-aac/archive/refs/tags/v2.0.3.tar.gz
+          echo "e25671cd96b10bad896aa42ab91a695a9e573395262baed4e4a2ff178d6a3a78  /tmp/fdk-aac.tar.gz" | sha256sum -c --quiet -
+          mkdir /tmp/fdk-aac
+          tar -xzf /tmp/fdk-aac.tar.gz -C /tmp/fdk-aac --strip-components=1
           cmake -S /tmp/fdk-aac -B /tmp/fdk-aac/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
           cmake --build /tmp/fdk-aac/build -j "$(nproc)"
           sudo cmake --install /tmp/fdk-aac/build
@@ -190,7 +200,7 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -210,7 +220,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -225,7 +235,7 @@ jobs:
     name: UI snapshots
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -243,7 +253,7 @@ jobs:
             --bin radiotrope -- --ui-snapshots ui-snapshots --theme dark
           find ui-snapshots -name '*.png' | wc -l
           test -n "$(find ui-snapshots -name '*.png')"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ui-snapshots-dark
@@ -258,7 +268,7 @@ jobs:
     name: UI lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 scripts/lint-ui-semantics.py
 
   # Windows is a release target: lint the Windows-only code and run the
@@ -267,7 +277,7 @@ jobs:
     name: Windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -305,7 +315,7 @@ jobs:
     name: Packaging scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: shellcheck
         run: |
           shellcheck --version

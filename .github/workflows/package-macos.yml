@@ -53,7 +53,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
@@ -118,7 +118,7 @@ jobs:
           echo "Developer ID signing and notarization are not set up yet"
           exit 1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-macos
           path: |
@@ -141,10 +141,10 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       # Only the check scripts: the app is the one from the DMG
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-macos
           path: dist
@@ -246,7 +246,7 @@ jobs:
         if: always()
         run: hdiutil detach mnt || hdiutil detach -force mnt || true
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: success() || failure()
         with:
           name: macos-package-smoke-${{ matrix.arch }}
