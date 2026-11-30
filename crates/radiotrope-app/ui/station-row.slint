@@ -25,12 +25,21 @@ export component StationRowSurface inherits Rectangle {
         ? Theme.text-secondary : Theme.text-tertiary;
 
     border-radius: Theme.radius-md;
-    // The current row keeps an accent tint while highlighted, a stronger one
-    background: root.lifted ? Theme.elevated
-        : root.highlighted && root.current ? Theme.accent-tint-strong
-        : root.highlighted ? Theme.pressed-bg
-        : root.current ? Theme.accent-tint : transparent;
-    animate background { duration: Theme.fast; }
+    // What the row is, the current station's tint, changes at once. A list
+    // that reuses its rows (the search results) hands a row another
+    // station as it scrolls or resizes: a fade would show the tint leaving
+    // a station that never had it (FIX-5).
+    background: root.current ? Theme.accent-tint : transparent;
+
+    // What the pointer and the keys do to the row fades in and out, over
+    // the tint: the current row gets the stronger tint while highlighted
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.lifted ? Theme.elevated
+            : !root.highlighted ? transparent
+            : root.current ? Theme.accent-tint-raise : Theme.pressed-bg;
+        animate background { duration: Theme.fast; }
+    }
 
     if root.current: Rectangle {
         x: 0;

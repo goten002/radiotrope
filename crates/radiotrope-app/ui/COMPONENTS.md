@@ -21,6 +21,7 @@ labels, status text, and help. Use “…” only for ongoing activity.
 | `accent-graphic`, `on-accent-graphic` | Accent marks that carry meaning (stars, checks, playing bars and the row rail, spinners, the radio in a logo tile, slider and progress fills, switches, the visualizer, active edges), and what is drawn on them. The accent itself where it reaches 3:1, else darkened (light theme) or lightened (dark theme) only as far as it takes. |
 | `accent-text` | Links and accent text on neutral layers or accent tints, and an icon that is part of that text. 4.5:1. Underline hovered or focused links. |
 | `accent-tint`, `accent-tint-strong` | Background of the current or selected row and of accent chips, and the same while hovered or highlighted. |
+| `accent-tint-raise` | A highlight that fades in over `accent-tint` and makes it `accent-tint-strong` (`StationRowSurface`). A row's own tint is not animated: lists reuse their rows. |
 | `accent-glow` | Decorative top and side glows only. |
 | `accent`, `accent-hover`, `accent-pressed`, `accent-soft`, `selected-bg`, `selection-mark` | Earlier names of `accent-fill` (and its states), `accent-tint` (twice) and `accent-graphic`. Don't use them in new code. |
 | `logo-tile` | Behind a station logo or the radio in its place. Use `StationLogo`. |
@@ -29,7 +30,7 @@ labels, status text, and help. Use “…” only for ongoing activity.
 | `danger-armed`, `danger-pressed` | Tints for two-press confirmation and press feedback. |
 | `hover-bg`, `pressed-bg` | Interaction surfaces for rows and secondary controls. |
 | `disabled-bg`, `disabled-border`, `disabled-text` | Unavailable controls: a fill and edge quieter than an enabled control's. Use secondary text for read-only content. |
-| `focus-ring`, `focus-ring-width`, `focus-ring-offset` | The contrast-safe focus indicator and its geometry. |
+| `focus-ring`, `focus-ring-width`, `focus-ring-offset` | The focus indicator (`accent-graphic`, so 3:1 on every layer for any accent) and its geometry: a 2px ring with a 2px gap around the control. Use `FocusRing`. |
 | `selection-bg`, `selection-fg` | Selected text in an editor. |
 | `viz-bg`, `viz-track` | The visualizer well and track. |
 | `font-2xs`, `font-xs`, `font-sm`, `font-md` | Scales (10px), captions (11px), details (12px), and field labels (12px). 10px is the smallest text. |
@@ -94,7 +95,7 @@ dialogs.
 | `Chip`, `ChipVariant` | Compact neutral, accent, danger, success, or warning status. Set `clickable` (adds a thin edge) or `closable` for interactive status. |
 | `AccentButton`, `SecondaryButton`, `DangerButton` | Primary, supporting, and destructive actions. |
 | `IconButton`, `Icon` | A named icon-only action or a decorative glyph. |
-| `ButtonKeys`, `FocusRing` | Space/Enter handlers and visible keyboard focus for custom controls. |
+| `ButtonKeys`, `FocusRing`, `FocusMode` | Space/Enter handlers and visible keyboard focus for custom controls. The ring shows only while the keyboard is in use (`FocusMode.keyboard`, the web's `:focus-visible`): a key scope of your own (a popup's `FocusScope`) calls `FocusMode.key-used()` in its key handler; Rust says when the pointer is pressed. |
 | `Field`, `StyledLineEdit` | A label and single-line editor with an optional Clear button. The field shows an accent edge while it has the caret and the full focus ring when reached with Tab. |
 | `Toggle`, `Picker`, `PickerOption`, `MultiPickerOption`, `PickerChoice` | An on/off setting or a small set of segmented choices. `MultiPickerOption` is for options where several can be on (read as checkboxes). |
 | `ScrollBar` | Vertical thumb, track paging, and drag handling for an existing Flickable: a quiet thumb at rest, the track once hovered. Handle keyboard scrolling in the viewport. |
@@ -128,7 +129,10 @@ dialogs.
   DangerButton or `destructive-armed-label` on the footer to keep its width
   steady and use the same visible and spoken “Press Again to Remove” label.
 - Use `ChipVariant.neutral` for Ready and Stopped, `ChipVariant.accent` for
-  connecting and playing, and `ChipVariant.danger` for errors.
+  what is live or active now (connecting, playing, a phone listening, a
+  network connected, a server running), and `ChipVariant.danger` for errors.
+  `ChipVariant.success` is only for a result: something just finished well
+  (favorites imported, "Connected to …" for a few seconds).
 - Set `clearable: true` for optional form fields and search queries. Clear
   appears only while the enabled field has a value, returns focus to the
   field, and emits `cleared()`. Leave it off for required form fields.

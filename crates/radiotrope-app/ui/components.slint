@@ -4,8 +4,8 @@
 // headers, info rows, chips, icon buttons, form fields)
 
 import { Theme, Defaults } from "defaults.slint";
-import { Icon, FocusRing, ButtonKeys } from "component-primitives.slint";
-export { Icon, FocusRing, ButtonKeys }
+import { Icon, FocusRing, FocusMode, ButtonKeys } from "component-primitives.slint";
+export { Icon, FocusRing, FocusMode, ButtonKeys }
 import { ScrollBar } from "scroll-bar.slint";
 import { AccentButton, SecondaryButton, DangerButton } from "buttons.slint";
 
@@ -927,6 +927,7 @@ export component DialogShell inherits Rectangle {
         accessible-label: root.title;
         accessible-description: root.subtitle;
         capture-key-pressed(event) => {
+            FocusMode.key-used();
             if root.closing {
                 return accept;
             }
@@ -1834,6 +1835,7 @@ export component Dropdown inherits Rectangle {
                 init => { self.focus(); }
 
                 key-pressed(event) => {
+                    FocusMode.key-used();
                     if event.text == Key.Escape {
                         popup.close();
                         return accept;

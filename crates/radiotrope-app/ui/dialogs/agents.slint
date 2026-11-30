@@ -339,7 +339,7 @@ export component AgentsDialog inherits Rectangle {
                             accessible-label: self.text;
                             accessible-live-region: polite;
                             text: root.status-error ? "Can't start" : root.status;
-                            variant: root.status-error ? ChipVariant.danger : ChipVariant.success;
+                            variant: root.status-error ? ChipVariant.danger : ChipVariant.accent;
                             dot: !root.status-error;
                         }
                     }

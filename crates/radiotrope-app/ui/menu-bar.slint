@@ -1,7 +1,7 @@
 import { DesktopShortcuts, ShortcutAction } from "shortcuts.slint";
 import { Theme, Defaults, ViewOptions } from "defaults.slint";
 import { ScrollBar } from "scroll-bar.slint";
-import { Icon, AgentsChip, ButtonKeys, FocusRing, PopupCard, MenuSeparator, Picker, Chip, ChipVariant } from "components.slint";
+import { Icon, AgentsChip, ButtonKeys, FocusRing, FocusMode, PopupCard, MenuSeparator, Picker, Chip, ChipVariant } from "components.slint";
 import { VizStyle } from "visualization.slint";
 import { Platform } from "@platform/wifi.slint";
 import { Updates } from "updates.slint";
@@ -64,7 +64,7 @@ export component PhonesBubble inherits PopupCard {
                 alignment: center;
                 Chip {
                     text: "Listening";
-                    variant: ChipVariant.success;
+                    variant: ChipVariant.accent;
                     keep: true;
                 }
             }
@@ -768,6 +768,7 @@ component MenuPane inherits Rectangle {
                 if MenuNav.active < 0 { self.focus(); }
             }
             key-pressed(event) => {
+                FocusMode.key-used();
                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
                     return reject;
                 }

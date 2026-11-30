@@ -2,7 +2,7 @@
 // search results, the country and genre picker.
 
 import { Theme } from "defaults.slint";
-import { FocusRing } from "component-primitives.slint";
+import { FocusRing, FocusMode } from "component-primitives.slint";
 
 // The list's one Tab stop. It stands for the active row: place it over
 // that row (x, y, width, height) inside the scrolled content, so the focus
@@ -74,12 +74,16 @@ export component KeyListCursor inherits FocusScope {
 
     focus-gained(reason) => {
         root.tab-focus = reason == FocusReason.tab-navigation;
+        if root.tab-focus {
+            FocusMode.key-used();
+        }
         // Arrive on the active row, or pick one, and bring it into view
         root.go(root.has-active ? root.active : root.start);
     }
     focus-lost => { root.tab-focus = false; }
 
     key-pressed(event) => {
+        FocusMode.key-used();
         if root.key(event) == EventResult.accept {
             return accept;
         }

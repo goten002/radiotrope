@@ -1,7 +1,7 @@
 import { ShortcutAction } from "shortcuts.slint";
 import { Theme, Defaults } from "defaults.slint";
 import { ScrollBar } from "scroll-bar.slint";
-import { Icon, IconButton, ButtonKeys, FocusRing, PopupCard, MenuSeparator, ChoiceRow, StatusPanel } from "components.slint";
+import { Icon, IconButton, ButtonKeys, FocusRing, FocusMode, PopupCard, MenuSeparator, ChoiceRow, StatusPanel } from "components.slint";
 import { StyledLineEdit } from "styled-line-edit.slint";
 import { AccentButton } from "buttons.slint";
 import { DesktopShortcuts } from "shortcuts.slint";
@@ -588,6 +588,7 @@ component FavoriteRow inherits Rectangle {
                 init => { self.focus(); }
 
                 key-pressed(event) => {
+                    FocusMode.key-used();
                     if event.text == Key.Escape {
                         menu.close();
                         return accept;

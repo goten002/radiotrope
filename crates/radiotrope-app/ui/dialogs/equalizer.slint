@@ -1,5 +1,5 @@
 import { Theme, Defaults } from "../defaults.slint";
-import { DialogShell, Toggle, FocusRing, PopupCard, ChoiceRow, SectionHeader, Icon } from "../components.slint";
+import { DialogShell, Toggle, FocusRing, FocusMode, PopupCard, ChoiceRow, SectionHeader, Icon } from "../components.slint";
 
 component EqFader inherits Rectangle {
     in property <string> label;
@@ -472,6 +472,7 @@ export component EqualizerDialog inherits Rectangle {
                             init => { self.focus(); }
 
                             key-pressed(event) => {
+                                FocusMode.key-used();
                                 if event.text == Key.Escape {
                                     preset-popup.close();
                                     return accept;
