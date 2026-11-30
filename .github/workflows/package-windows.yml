@@ -64,7 +64,7 @@ jobs:
       # the result.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -140,18 +140,18 @@ jobs:
             if (-not (Test-Path "$check\$name\$f")) { throw "$f is missing from the probe's zip" }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-windows-${{ matrix.arch }}
           path: dist/radiotrope-${{ steps.version.outputs.version }}-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-probe-windows-${{ matrix.arch }}
           path: dist/radiotrope-probe-${{ steps.version.outputs.version }}-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
       # The unpacked files, for the installer job only
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: stage-windows-${{ matrix.arch }}
           path: dist/stage/${{ matrix.arch }}/
@@ -163,12 +163,12 @@ jobs:
     needs: build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: stage-windows-x64
           path: dist/stage/x64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: stage-windows-arm64
           path: dist/stage/arm64
@@ -188,7 +188,7 @@ jobs:
             "/DOutputDir=$PWD\dist" packaging\windows\radiotrope.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem dist\*.exe | Format-Table Name, Length -AutoSize
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-windows-installer
           path: dist/radiotrope-*-setup.exe
@@ -209,7 +209,7 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist-windows-installer
           path: dist

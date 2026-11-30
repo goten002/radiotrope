@@ -48,6 +48,11 @@ build() {
   # pacman (the AUR helper) brings the updates: the player never looks for
   # them itself, and has no update rows in its Help menu
   export RADIOTROPE_UPDATES=off
+  # Code that the build writes under target/ (Slint's UI, the OpenGL
+  # bindings) is known to the player by its full path, which starts with
+  # makepkg's $srcdir: name it from the top of the source instead, as the
+  # rest of the code is
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$srcdir/$pkgname-$pkgver=."
   # The two programs, man pages and completions
   make all CARGO_FLAGS=--frozen
 }

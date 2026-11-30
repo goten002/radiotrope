@@ -84,5 +84,6 @@ modules:
           - .git
           - target
           - build
+          - dist-stage
           - packaging/flatpak/.flatpak-builder
       - cargo-sources.json
