@@ -633,3 +633,259 @@ fn the_pill_row_scrolls_sideways_with_the_wheel_and_with_tab() {
         "Tab back to the order shows it again"
     );
 }
+
+/// The window showing `shot` in a window of its own size
+fn open_sized(shot: &str, width: f32, height: f32, touch: bool) -> (App, Rc<Cell<Duration>>) {
+    let platform = HeadlessPlatform::default();
+    let made = platform.window.clone();
+    let time = platform.time.clone();
+    slint::platform::set_platform(Box::new(platform)).expect("no other Slint platform yet");
+    let options = Options {
+        theme: Theme::Dark,
+        scale: Some(0.5),
+        size: Size::Exact(width, height),
+        touch,
+        ..Options::default()
+    };
+    let shot = SHOTS
+        .iter()
+        .find(|candidate| candidate.name == shot)
+        .expect("the shot exists");
+    let staged = stage(&made, shot, "dark", &options).expect("the screen opens");
+    settle(&time);
+    (staged.ui, time)
+}
+
+/// Every search asked for, as (name, country code, genre slug, order)
+type Asked = Rc<RefCell<Vec<[String; 4]>>>;
+
+fn all_searches(ui: &App) -> Asked {
+    let searched = Asked::default();
+    ui.on_search_stations({
+        let searched = searched.clone();
+        move |name, country, genre, order| {
+            searched
+                .borrow_mut()
+                .push([name, country, genre, order].map(|part| part.to_string()))
+        }
+    });
+    searched
+}
+
+fn top_names(entries: ModelRc<FilterEntry>) -> Vec<String> {
+    entries.iter().map(|entry| entry.name.to_string()).collect()
+}
+
+#[test]
+fn the_side_panel_is_used_by_keyboard() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    // Its picks: the five with the most stations, most first
+    assert_eq!(
+        top_names(ui.get_top_countries()),
+        [
+            "United States",
+            "Germany",
+            "France",
+            "United Kingdom",
+            "Greece"
+        ]
+    );
+    assert_eq!(
+        top_names(ui.get_top_genres()),
+        ["Classical", "Jazz", "Hip Hop", "Soul", "Blues"]
+    );
+    let searched = all_searches(&ui);
+    let last = |what: &str| {
+        let asked = searched.borrow().last().cloned().expect(what);
+        (asked[1].clone(), asked[2].clone(), asked[3].clone())
+    };
+    let picked = |country: &str, genre: &str, order: &str| {
+        (country.to_string(), genre.to_string(), order.to_string())
+    };
+
+    // From the search field: its ✕, Search, then the countries, on the
+    // first. Enter picks it
+    press_times(&ui, &time, Key::Tab, 3);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("a country"), picked("US", "", "popular"));
+    // Down, Enter: another one instead
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("another country"), picked("DE", "", "popular"));
+    // Enter on the one in force clears it
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("no country"), picked("", "", "popular"));
+    assert_eq!(searched.borrow().len(), 3);
+
+    // Tab: All countries. Enter opens the whole list with its text box
+    // ready; a country that is not among the five is picked by typing
+    press(&ui, Key::Tab);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(ui.get_filter_kind(), "country");
+    type_text(&ui, &time, "portu");
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("a country from the list"), picked("PT", "", "popular"));
+    // Esc in the list closes the list only
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(ui.get_dialog_open());
+    // Back in the countries, it follows the five as a sixth row: End,
+    // then Enter clears it
+    press(&ui, Key::Backtab);
+    settle(&time);
+    press(&ui, Key::End);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("no country again"), picked("", "", "popular"));
+
+    // All countries, then the genres: the second is Jazz
+    press_times(&ui, &time, Key::Tab, 2);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("a genre"), picked("", "jazz", "popular"));
+
+    // All genres, then the orders, on Best match. A name is typed, so
+    // there are three: Down is Name, A to Z and End is Most played
+    let orders = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_search_order_changed({
+        let orders = orders.clone();
+        move |order| orders.borrow_mut().push(order.to_string())
+    });
+    press_times(&ui, &time, Key::Tab, 2);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("an order"), picked("", "jazz", "name"));
+    press(&ui, Key::End);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("the last order"), picked("", "jazz", "most-played"));
+    assert_eq!(*orders.borrow(), ["name", "most-played"]);
+    // The order in force again: nothing to do
+    let searches = searched.borrow().len();
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(searched.borrow().len(), searches);
+    assert_eq!(orders.borrow().len(), 2);
+
+    // The next Tab is the results, then Close
+    press_times(&ui, &time, Key::Tab, 2);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn reset_filters_in_the_side_panel_leaves_the_order() {
+    let (ui, time) = open_sized("search-filtered", 1200.0, 800.0, false);
+    ui.set_search_order("name".into());
+    settle(&time);
+    let searched = all_searches(&ui);
+
+    // From the search field: its ✕, Search, Reset Filters
+    press_times(&ui, &time, Key::Tab, 3);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(
+        *searched.borrow(),
+        [["jazz", "", "", "name"].map(String::from)]
+    );
+    assert_eq!(ui.get_search_order(), "name");
+    // Reset Filters went away with the focus on it: Esc still closes
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn a_window_resized_across_the_width_keeps_its_filters_and_order() {
+    let (ui, time) = open("search-filtered");
+    ui.set_search_order("name".into());
+    settle(&time);
+    let searched = all_searches(&ui);
+    let kept = ["jazz", "GB", "jazz", "name"].map(String::from);
+    // The pills: no side panel has asked for its picks
+    assert_eq!(ui.get_top_countries().row_count(), 0);
+
+    // The focus on the Country pill, which goes away as the window widens
+    press_times(&ui, &time, Key::Tab, 3);
+    ui.window().set_size(LogicalSize::new(1200.0, 800.0));
+    settle(&time);
+    // The search field has the focus: Enter searches, with what was set
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(ui.get_top_countries().row_count(), 5, "the panel shows");
+    assert_eq!(*searched.borrow(), std::slice::from_ref(&kept));
+
+    // The focus on Reset Filters in the panel, and back to the pills
+    press_times(&ui, &time, Key::Tab, 3);
+    ui.window().set_size(LogicalSize::new(800.0, 600.0));
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*searched.borrow(), [kept.clone(), kept]);
+    assert_eq!(ui.get_search_order(), "name");
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn finger_sizes_keep_the_pills_in_a_wide_window() {
+    // The kiosk build on a screen wider than any Pi panel
+    let (ui, time) = open_sized("search-results", 1920.0, 1080.0, true);
+    assert_eq!(
+        ui.get_top_countries().row_count(),
+        0,
+        "no side panel asked for its picks"
+    );
+    // From the field: its ✕, Search, Country, Genre, the order: a pill
+    let (searched, picked) = orders(&ui);
+    press_times(&ui, &time, Key::Tab, 5);
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*picked.borrow(), ["name"]);
+    assert_eq!(searched.borrow().len(), 1);
+}
+
+#[test]
+fn a_click_on_a_pick_in_the_side_panel_sets_the_filter() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    // Down the panel's first rows, under its Country heading, until a
+    // click lands on a country
+    let button = slint::platform::PointerEventButton::Left;
+    let mut y = 170.0;
+    while searched.borrow().is_empty() && y < 300.0 {
+        let position = slint::LogicalPosition::new(180.0, y);
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&time);
+        y += 10.0;
+    }
+    assert!(ui.get_dialog_open(), "the clicks were inside the dialog");
+    let asked = searched.borrow().first().cloned().expect("a pick");
+    assert_eq!(asked[0], "jazz");
+    assert_ne!(asked[1], "", "a country is set");
+    assert_eq!(asked[2], "");
+}

@@ -225,6 +225,8 @@ pub(crate) fn setup(
                                     keep_filter_entries(kind, filter_entries(kind, &categories));
                                 }
                                 show_filter_entries(&ui);
+                                // The side panel's picks follow the lists
+                                show_top_filters(&ui);
                             }
                             // Another list is open by now, or an older
                             // answer is on screen: it stays
@@ -245,6 +247,45 @@ pub(crate) fn setup(
         });
     }
     install_filter(ui);
+
+    // The side panel of a wide window shows (or Try Again in it): its
+    // picks, the countries and genres with the most stations. Lists
+    // loaded before give them at once; otherwise the directory is asked.
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_load_top_filters(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if show_top_filters(&ui) || ui.get_top_filters_loading() {
+                return;
+            }
+            ui.set_top_filters_error(Default::default());
+            ui.set_top_filters_loading(true);
+            let ui_weak = ui_weak.clone();
+            std::thread::Builder::new()
+                .name("load-top-filters".into())
+                .spawn(move || {
+                    let results = browse_directory().and_then(|p| p.browse_categories());
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = ui_weak.upgrade() else { return };
+                        match results {
+                            Ok(categories) => {
+                                for kind in ["country", "genre"] {
+                                    keep_filter_entries(kind, filter_entries(kind, &categories));
+                                }
+                                show_top_filters(&ui);
+                            }
+                            Err(e) => {
+                                // The same words as the search window
+                                let problem = ServiceProblem::of(&e);
+                                ui.set_top_filters_error(problem.message().into());
+                                ui.set_top_filters_loading(false);
+                            }
+                        }
+                    });
+                })
+                .ok();
+        });
+    }
 
     // play-station callback
     {
@@ -680,6 +721,38 @@ pub(crate) fn keep_filter_entries(kind: &str, entries: Vec<FilterEntry>) {
     ALL_FILTER_ENTRIES.with_borrow_mut(|all| all.insert(kind.to_string(), entries));
 }
 
+/// How many countries and genres the side panel offers to pick from
+/// (`in-top` in station-browser.slint looks at as many)
+const TOP_FILTERS: usize = 5;
+
+/// The entries with the most stations, most first; ones with as many stay
+/// A to Z, as the list is
+fn top_entries(all: &[FilterEntry]) -> Vec<FilterEntry> {
+    let mut top = all.to_vec();
+    top.sort_by_key(|entry| std::cmp::Reverse(entry.station_count));
+    top.truncate(TOP_FILTERS);
+    top
+}
+
+/// Show the side panel's picks, from the lists once both are loaded.
+/// False while they are not.
+pub(crate) fn show_top_filters(ui: &App) -> bool {
+    let top = ALL_FILTER_ENTRIES.with_borrow(|all| {
+        Some((
+            top_entries(all.get("country")?),
+            top_entries(all.get("genre")?),
+        ))
+    });
+    let Some((countries, genres)) = top else {
+        return false;
+    };
+    ui.set_top_countries(ModelRc::from(std::rc::Rc::new(VecModel::from(countries))));
+    ui.set_top_genres(ModelRc::from(std::rc::Rc::new(VecModel::from(genres))));
+    ui.set_top_filters_error(Default::default());
+    ui.set_top_filters_loading(false);
+    true
+}
+
 /// Narrow the open filter list as its text box is typed in
 pub(crate) fn install_filter(ui: &App) {
     let ui_weak = ui.as_weak();
@@ -1014,6 +1087,35 @@ mod tests {
         // A country by its code
         assert_eq!(names("gb"), ["United Kingdom"]);
         assert!(names("atlantis").is_empty());
+    }
+
+    #[test]
+    fn the_panel_picks_the_five_with_the_most_stations() {
+        let counted = |name: &str, count: i32| FilterEntry {
+            station_count: count,
+            ..entry(name, name)
+        };
+        // A to Z, as the lists are kept
+        let all = [
+            counted("Austria", 40),
+            counted("Belgium", 7),
+            counted("France", 900),
+            counted("Germany", 2500),
+            counted("Greece", 40),
+            counted("Ireland", 0),
+            counted("United States", 6300),
+        ];
+        let names = |entries: &[FilterEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.name.to_string()).collect()
+        };
+        assert_eq!(
+            names(&top_entries(&all)),
+            ["United States", "Germany", "France", "Austria", "Greece"],
+            "most stations first, a tie A to Z"
+        );
+        // Fewer than five: all of them
+        assert_eq!(names(&top_entries(&all[..2])), ["Austria", "Belgium"]);
+        assert!(top_entries(&[]).is_empty());
     }
 
     #[test]
