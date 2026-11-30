@@ -52,7 +52,9 @@ pub(crate) fn setup(
         let row_logos = row_logos.clone();
         let ctx = ctx.clone();
         ui.on_browse_rows_changed(move || {
-            if let Some(ui) = ctx.ui.upgrade() {
+            // Not for a dialog that just closed (its list may change as
+            // it goes): nothing shows logos then
+            if let Some(ui) = ctx.ui.upgrade().filter(|ui| ui.get_browse_open()) {
                 row_logos.refresh(&ui);
             }
         });
@@ -60,9 +62,12 @@ pub(crate) fn setup(
     {
         let row_logos = row_logos.clone();
         let ctx = ctx.clone();
+        let state = browse_state.clone();
+        let gen = browse_logo_gen.clone();
         ui.on_browse_closed(move || {
             if let Some(ui) = ctx.ui.upgrade() {
                 row_logos.release(&ui);
+                shorten_closed_list(&ui, &state, &gen);
                 row_logos::return_freed_memory();
             }
         });
@@ -110,7 +115,7 @@ pub(crate) fn setup(
                 .name("load-more".into())
                 .spawn(move || {
                     let results = fetch_browse_page(&query, offset);
-                    let _ = slint::invoke_from_event_loop(move || {
+                    crate::ui_thread::post(move || {
                         let Some(ui) = ui_weak.upgrade() else { return };
                         // A new search or the other mode's list replaced this
                         // one meanwhile (and cleared its loading mark)
@@ -200,50 +205,18 @@ pub(crate) fn setup(
     }
 
     // A filter's list opens: the countries or genres. Once loaded they
-    // show at once, and the directory is asked again behind them.
+    // show at once; the directory is asked again behind them only when
+    // they were loaded a while ago.
     {
         let ui_weak = ui.as_weak();
-        ui.on_load_filter_entries(move |kind| {
+        ui.on_load_filter_entries(move |_kind| {
             let Some(ui) = ui_weak.upgrade() else { return };
             if !show_filter_entries(&ui) {
                 ui.set_filter_entries(ModelRc::default());
                 ui.set_filter_entries_error(Default::default());
                 ui.set_filter_entries_loading(true);
             }
-            let ui_weak = ui_weak.clone();
-            let kind = kind.to_string();
-            std::thread::Builder::new()
-                .name("load-filters".into())
-                .spawn(move || {
-                    let results = browse_directory().and_then(|p| p.browse_categories());
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(ui) = ui_weak.upgrade() else { return };
-                        match results {
-                            Ok(categories) => {
-                                // One answer has both lists
-                                for kind in ["country", "genre"] {
-                                    keep_filter_entries(kind, filter_entries(kind, &categories));
-                                }
-                                show_filter_entries(&ui);
-                                // The side panel's picks follow the lists
-                                show_top_filters(&ui);
-                            }
-                            // Another list is open by now, or an older
-                            // answer is on screen: it stays
-                            Err(e) => {
-                                if ui.get_filter_kind() == kind.as_str()
-                                    && ui.get_filter_entries_loading()
-                                {
-                                    // The same words as the search window
-                                    let problem = ServiceProblem::of(&e);
-                                    ui.set_filter_entries_error(problem.message().into());
-                                    ui.set_filter_entries_loading(false);
-                                }
-                            }
-                        }
-                    });
-                })
-                .ok();
+            ask_for_filter_lists(&ui);
         });
     }
     install_filter(ui);
@@ -255,35 +228,11 @@ pub(crate) fn setup(
         let ui_weak = ui.as_weak();
         ui.on_load_top_filters(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            if show_top_filters(&ui) || ui.get_top_filters_loading() {
-                return;
+            if !show_top_filters(&ui) {
+                ui.set_top_filters_error(Default::default());
+                ui.set_top_filters_loading(true);
             }
-            ui.set_top_filters_error(Default::default());
-            ui.set_top_filters_loading(true);
-            let ui_weak = ui_weak.clone();
-            std::thread::Builder::new()
-                .name("load-top-filters".into())
-                .spawn(move || {
-                    let results = browse_directory().and_then(|p| p.browse_categories());
-                    let _ = slint::invoke_from_event_loop(move || {
-                        let Some(ui) = ui_weak.upgrade() else { return };
-                        match results {
-                            Ok(categories) => {
-                                for kind in ["country", "genre"] {
-                                    keep_filter_entries(kind, filter_entries(kind, &categories));
-                                }
-                                show_top_filters(&ui);
-                            }
-                            Err(e) => {
-                                // The same words as the search window
-                                let problem = ServiceProblem::of(&e);
-                                ui.set_top_filters_error(problem.message().into());
-                                ui.set_top_filters_loading(false);
-                            }
-                        }
-                    });
-                })
-                .ok();
+            ask_for_filter_lists(&ui);
         });
     }
 
@@ -328,6 +277,101 @@ pub(crate) fn setup(
                 refresh_favorites(&ui, &ctx.favorites, &ctx.logos);
             }
         });
+    }
+}
+
+/// A closed dialog keeps a list this long as it is, to open on again
+const CLOSED_LIST_ROWS: usize = 3 * SEARCH_PAGE_SIZE;
+
+/// The dialog closed. It opens again on the list it had, at the place it
+/// was scrolled to; a list paged far down would hold memory for as long as
+/// the app runs, so a long one goes back to its first page, at the top.
+fn shorten_closed_list(ui: &App, state: &Mutex<(BrowseQuery, usize)>, gen: &AtomicU64) {
+    let results = ui.get_search_results();
+    if results.row_count() <= CLOSED_LIST_ROWS {
+        return;
+    }
+    let first_page: Vec<BrowseStation> = results.iter().take(SEARCH_PAGE_SIZE).collect();
+    // A page on its way belongs after the rows let go: it is dropped
+    gen.fetch_add(1, Ordering::Relaxed);
+    lock(state).1 = 0;
+    ui.set_search_loading_more(false);
+    ui.set_browse_scroll(0.0);
+    ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(vec![
+        slint::Image::default();
+        first_page.len()
+    ]))));
+    ui.set_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(first_page))));
+    // The rest is asked for again when the list is scrolled to its end
+    ui.set_has_more(true);
+    // A failed next page was the old list's
+    ui.set_search_error(Default::default());
+}
+
+/// How long the countries and genres are shown as loaded, before the
+/// directory is asked for them again (its lists change by the day)
+const FILTER_LISTS_FRESH: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+thread_local! {
+    /// The countries and genres are being asked for
+    static FILTER_LISTS_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When they last came
+    static FILTER_LISTS_LOADED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Ask the directory for its countries and genres (one answer has both),
+/// for the open filter list and the side panel's picks. Not while they
+/// are on their way already, or came a moment ago.
+fn ask_for_filter_lists(ui: &App) {
+    let fresh = FILTER_LISTS_LOADED
+        .get()
+        .is_some_and(|loaded| loaded.elapsed() < FILTER_LISTS_FRESH);
+    if fresh || FILTER_LISTS_ASKED.replace(true) {
+        return;
+    }
+    let ui_weak = ui.as_weak();
+    let spawned = std::thread::Builder::new()
+        .name("load-filters".into())
+        .spawn(move || {
+            let results = browse_directory().and_then(|p| p.browse_categories());
+            crate::ui_thread::post(move || {
+                FILTER_LISTS_ASKED.set(false);
+                let Some(ui) = ui_weak.upgrade() else { return };
+                match results {
+                    Ok(categories) => {
+                        FILTER_LISTS_LOADED.set(Some(std::time::Instant::now()));
+                        let mut changed = false;
+                        for kind in ["country", "genre"] {
+                            changed |= keep_filter_entries(kind, filter_entries(kind, &categories));
+                        }
+                        // The same lists as on screen stay as they are: an
+                        // open one keeps its rows and its place
+                        if changed || ui.get_filter_entries_loading() {
+                            show_filter_entries(&ui);
+                        }
+                        if changed || ui.get_top_filters_loading() {
+                            show_top_filters(&ui);
+                        }
+                    }
+                    Err(e) => {
+                        // The same words as the search window. Lists
+                        // loaded before stay on screen.
+                        let problem = ServiceProblem::of(&e);
+                        if ui.get_filter_entries_loading() {
+                            ui.set_filter_entries_error(problem.message().into());
+                            ui.set_filter_entries_loading(false);
+                        }
+                        if ui.get_top_filters_loading() {
+                            ui.set_top_filters_error(problem.message().into());
+                            ui.set_top_filters_loading(false);
+                        }
+                    }
+                }
+            });
+        });
+    if spawned.is_err() {
+        FILTER_LISTS_ASKED.set(false);
     }
 }
 
@@ -388,12 +432,21 @@ fn fetch_browse_page(
 /// The directory the station browser lists, made once: it remembers where
 /// each list's next page starts
 fn browse_directory() -> radiotrope_app::error::Result<Arc<RadiotropeProvider>> {
-    static DIRECTORY: std::sync::OnceLock<Arc<RadiotropeProvider>> = std::sync::OnceLock::new();
-    if let Some(directory) = DIRECTORY.get() {
+    let mut made = lock(&DIRECTORY);
+    if let Some(directory) = made.as_ref() {
         return Ok(directory.clone());
     }
     let directory = Arc::new(RadiotropeProvider::new()?);
-    Ok(DIRECTORY.get_or_init(|| directory).clone())
+    *made = Some(directory.clone());
+    Ok(directory)
+}
+
+static DIRECTORY: Mutex<Option<Arc<RadiotropeProvider>>> = Mutex::new(None);
+
+/// List another directory from now on (a test's own, on a local port)
+#[cfg(test)]
+pub(crate) fn use_directory(directory: RadiotropeProvider) {
+    *lock(&DIRECTORY) = Some(Arc::new(directory));
 }
 
 /// Replace the browser list with the first page of `query`, fetched in the
@@ -426,7 +479,7 @@ fn start_browse(
         .name("station-browse".into())
         .spawn(move || {
             let results = fetch_browse_page(&query, 0);
-            let _ = slint::invoke_from_event_loop(move || {
+            crate::ui_thread::post(move || {
                 let Some(ui) = ui_weak.upgrade() else { return };
                 if gen.load(Ordering::Relaxed) != my_gen {
                     return;
@@ -461,23 +514,36 @@ fn show_browse_results(
             }
         }
     }
-    let (mut items, mut logos) = if append {
-        (
-            ui.get_search_results().iter().collect::<Vec<_>>(),
-            ui.get_browse_logos().iter().collect::<Vec<_>>(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
     // No logos yet: rows get theirs as they come on screen
-    logos.resize(items.len() + new_items.len(), slint::Image::default());
-    items.extend(new_items);
-    ui.set_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(items))));
-    ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(logos))));
+    let no_logos = vec![slint::Image::default(); new_items.len()];
+    if !(append && add_rows(ui, &new_items, &no_logos)) {
+        ui.set_search_results(ModelRc::from(std::rc::Rc::new(VecModel::from(new_items))));
+        ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(no_logos))));
+    }
     ui.set_has_more(results.has_more);
     ui.set_search_error(Default::default());
     BROWSE_FAILURES.set(0);
     row_logos.refresh(ui);
+}
+
+/// Add a page to the end of the list on screen: the rows there stay as
+/// they are, so a long list costs a page no more than a short one. False
+/// when the list is not one made here (nothing is added).
+fn add_rows(ui: &App, stations: &[BrowseStation], logos: &[slint::Image]) -> bool {
+    let (results, shown) = (ui.get_search_results(), ui.get_browse_logos());
+    let lists = (
+        results.as_any().downcast_ref::<VecModel<BrowseStation>>(),
+        shown.as_any().downcast_ref::<VecModel<slint::Image>>(),
+    );
+    let (Some(results), Some(shown)) = lists else {
+        return false;
+    };
+    if results.row_count() != shown.row_count() {
+        return false;
+    }
+    results.extend_from_slice(stations);
+    shown.extend_from_slice(logos);
+    true
 }
 
 thread_local! {
@@ -716,9 +782,29 @@ fn name_from_slug(slug: &str) -> String {
         .join(" ")
 }
 
-/// Keep a kind's entries for its filter's list
-pub(crate) fn keep_filter_entries(kind: &str, entries: Vec<FilterEntry>) {
-    ALL_FILTER_ENTRIES.with_borrow_mut(|all| all.insert(kind.to_string(), entries));
+/// Forget the lists, as in a window just started
+#[cfg(test)]
+pub(crate) fn forget_filter_entries() {
+    ALL_FILTER_ENTRIES.with_borrow_mut(|all| all.clear());
+    FILTER_LISTS_ASKED.set(false);
+    FILTER_LISTS_LOADED.set(None);
+}
+
+/// Keep a kind's entries for its filter's list. False when they are the
+/// ones kept already.
+pub(crate) fn keep_filter_entries(kind: &str, entries: Vec<FilterEntry>) -> bool {
+    let same = |a: &FilterEntry, b: &FilterEntry| {
+        a.code == b.code && a.name == b.name && a.station_count == b.station_count
+    };
+    ALL_FILTER_ENTRIES.with_borrow_mut(|all| {
+        let kept = all.get(kind).is_some_and(|kept| {
+            kept.len() == entries.len() && kept.iter().zip(&entries).all(|(a, b)| same(a, b))
+        });
+        if !kept {
+            all.insert(kind.to_string(), entries);
+        }
+        !kept
+    })
 }
 
 /// How many countries and genres the side panel offers to pick from

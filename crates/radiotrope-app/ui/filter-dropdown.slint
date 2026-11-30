@@ -552,6 +552,10 @@ export component FilterDropdown inherits Rectangle {
                                 width: parent.width;
                                 content-width: self.width;
                                 content-height: root.row-count * root.row-height + 2 * Theme.space-4;
+                                // Other rows now: they start at the top,
+                                // where the best match is
+                                property <string> typed: root.filter-text;
+                                changed typed => { self.content-y = 0; }
 
                                 // Scroll just far enough to show the row
                                 function reveal(row: int) {
@@ -564,35 +568,43 @@ export component FilterDropdown inherits Rectangle {
                                     self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
                                 }
 
-                                entry-layout := VerticalLayout {
+                                // Only the rows in view (and one either
+                                // side) exist, however long the list: all
+                                // the genres would cost every key typed a
+                                // few hundred rows to make
+                                entry-rows := Rectangle {
                                     width: entry-flick.width;
-                                    padding: Theme.space-4;
-                                    padding-right: root.scrolls ? Theme.space-12 : Theme.space-4;
+                                    height: entry-flick.content-height;
+                                    property <length> row-width: self.width - Theme.space-4
+                                        - (root.scrolls ? Theme.space-12 : Theme.space-4);
+                                    property <int> first: max(0, floor(-entry-flick.content-y / root.row-height) - 1);
+                                    property <int> pool: root.max-rows + 3;
+                                    property <int> count: max(0, min(root.row-count - self.first, self.pool));
 
-                                    if root.any-row: FilterRow {
+                                    for k in entry-rows.count: FilterRow {
+                                        // Each row keeps its entry while it
+                                        // stays in view, so hover doesn't hop
+                                        // between rows as the list scrolls
+                                        property <int> list-row: entry-rows.first
+                                            + mod(k - mod(entry-rows.first, entry-rows.count) + entry-rows.count, entry-rows.count);
+                                        property <bool> is-any: root.any-row && self.list-row == 0;
+                                        property <int> index: self.list-row - (root.any-row ? 1 : 0);
+                                        property <FilterEntry> entry: root.entries[self.index];
+                                        x: Theme.space-4;
+                                        y: Theme.space-4 + self.list-row * root.row-height;
+                                        width: entry-rows.row-width;
                                         height: root.row-height;
-                                        name: root.any-label;
+                                        name: self.is-any ? root.any-label : self.entry.name;
+                                        station-count: self.is-any ? 0 : self.entry.station-count;
+                                        flag: self.entry.flag;
                                         show-flag: root.show-flags;
-                                        selected: root.selected-code == "";
-                                        key-active: cursor.has-focus && root.active-row == 0;
-                                        row-index: 0;
-                                        row-count: root.row-count;
-                                        clicked => { root.pick-row(0); }
-                                    }
-
-                                    for entry[index] in root.entries: FilterRow {
-                                        height: root.row-height;
-                                        property <int> list-row: index + (root.any-row ? 1 : 0);
-                                        name: entry.name;
-                                        station-count: entry.station-count;
-                                        flag: entry.flag;
-                                        show-flag: root.show-flags;
-                                        selected: entry.code == root.selected-code;
+                                        selected: self.is-any ? root.selected-code == ""
+                                            : self.entry.code == root.selected-code;
                                         key-active: cursor.has-focus ? root.active-row == self.list-row
-                                            : root.first-match && index == 0;
+                                            : root.first-match && self.index == 0;
                                         row-index: self.list-row;
                                         row-count: root.row-count;
-                                        clicked => { root.pick(entry); }
+                                        clicked => { root.pick-row(self.list-row); }
                                     }
                                 }
 
@@ -602,8 +614,7 @@ export component FilterDropdown inherits Rectangle {
                                     property <FilterEntry> entry: root.entries[root.active-row - (root.any-row ? 1 : 0)];
                                     x: Theme.space-4;
                                     y: Theme.space-4 + max(0, root.active-row) * root.row-height;
-                                    width: entry-layout.width - Theme.space-4
-                                        - (root.scrolls ? Theme.space-12 : Theme.space-4);
+                                    width: entry-rows.row-width;
                                     height: root.row-height;
                                     count: root.row-count;
                                     active: root.active-row;

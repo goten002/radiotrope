@@ -2773,3 +2773,7 @@ mod osk_tests;
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "labels_femtovg_test.rs"]
 mod labels_femtovg_tests;
+
+#[cfg(test)]
+#[path = "search_review_test.rs"]
+mod search_review_tests;

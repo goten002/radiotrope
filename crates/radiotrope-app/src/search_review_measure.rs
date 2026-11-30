@@ -1,0 +1,617 @@
+//! Measurements of Search Stations, not run with the tests:
+//!
+//! ```sh
+//! UX2R_OUT=<folder> UX2R_LABEL=before cargo test --release -p radiotrope-app \
+//!     --bin radiotrope measure_memory -- --ignored --nocapture
+//! ```
+//!
+//! and the same with `measure_speed`, each in a run of its own (memory is
+//! the process's). They write `<folder>/<label>-memory.json` and
+//! `<label>-speed.json`. The renderer is Slint's software renderer, as on
+//! the kiosk; the frame times are this machine's.
+
+use super::*;
+
+/// Resident memory of the process, in kB
+fn resident_kb() -> u64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages: u64 = statm
+        .split(' ')
+        .nth(1)
+        .and_then(|pages| pages.parse().ok())
+        .unwrap_or(0);
+    pages * 4
+}
+
+/// Heap in use (what the program holds, whatever the allocator keeps), in kB
+fn heap_kb() -> u64 {
+    // SAFETY: mallinfo2 only reads the allocator's counters
+    let info = unsafe { libc::mallinfo2() };
+    (info.uordblks as u64 + info.hblkhd as u64) / 1024
+}
+
+fn out_file(kind: &str) -> std::path::PathBuf {
+    let folder = std::env::var("UX2R_OUT").unwrap_or_else(|_| ".".into());
+    let label = std::env::var("UX2R_LABEL").unwrap_or_else(|_| "run".into());
+    let _ = std::fs::create_dir_all(&folder);
+    std::path::Path::new(&folder).join(format!("{label}-{kind}.json"))
+}
+
+fn ms(time: Duration) -> f64 {
+    (time.as_secs_f64() * 1e5).round() / 100.0
+}
+
+/// Middle, 95th percentile and longest of some times, in ms
+fn spread(times: &[Duration]) -> serde_json::Value {
+    let mut sorted = times.to_vec();
+    sorted.sort();
+    let at = |part: f64| {
+        sorted
+            .get(((sorted.len() as f64 - 1.0) * part).round() as usize)
+            .copied()
+            .unwrap_or_default()
+    };
+    serde_json::json!({
+        "frames": sorted.len(),
+        "p50_ms": ms(at(0.5)),
+        "p95_ms": ms(at(0.95)),
+        "max_ms": ms(at(1.0)),
+        "over_16ms": sorted.iter().filter(|t| **t > Duration::from_millis(16)).count(),
+    })
+}
+
+impl Search {
+    /// Save the window as it was drawn last, when `UX2R_SHOTS` names a folder
+    fn shot(&self, name: &str) {
+        let Ok(folder) = std::env::var("UX2R_SHOTS") else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&folder);
+        let name = name.replace([' ', '(', ')'], "-");
+        let _ = image::save_buffer(
+            std::path::Path::new(&folder).join(format!("{name}.png")),
+            self.pixels.as_bytes(),
+            self.pixels.width(),
+            self.pixels.height(),
+            image::ColorType::Rgb8,
+        );
+    }
+}
+
+fn totals(frames: &[Frame]) -> Vec<Duration> {
+    frames.iter().map(Frame::total).collect()
+}
+
+impl Search {
+    /// Wheel down until the list has `rows` rows (or its end), a notch a
+    /// frame. The frames drawn.
+    fn scroll_to_rows(&mut self, rows: usize) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + 20 * PATIENCE;
+        while self.rows() < rows && (self.ui.get_has_more() || self.ui.get_search_loading_more()) {
+            assert!(
+                Instant::now() < deadline,
+                "scrolling never reached {rows} rows"
+            );
+            self.wheel(-240.0);
+            if self.ui.get_search_loading_more() {
+                self.jobs.run_next(Duration::from_millis(2));
+            }
+            frames.push(self.frame());
+        }
+        frames
+    }
+}
+
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_memory() {
+    let mut points: Vec<serde_json::Value> = Vec::new();
+    let mut mark = |what: &str, search: &Search| {
+        let (rss, heap) = (resident_kb(), heap_kb());
+        crate::row_logos::return_freed_memory();
+        let point = serde_json::json!({
+            "at": what,
+            "rss_kb": rss,
+            "rss_trimmed_kb": resident_kb(),
+            "heap_kb": heap,
+            "rows": search.rows(),
+            "logos_held": search.logos_held(),
+        });
+        println!("{point}");
+        points.push(point);
+    };
+
+    let mut search = Search::open("search-popular", Options::default(), false);
+    search.close();
+    // What the fixture left in the list is not the app's
+    search.ui.set_search_results(ModelRc::default());
+    search.ui.set_browse_logos(ModelRc::default());
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("window, dialog never opened", &search);
+
+    search.reopen();
+    search.search("");
+    search.logos_shown();
+    mark(
+        "dialog open, first page (100 rows), logos on screen",
+        &search,
+    );
+
+    search.scroll_to_rows(1000);
+    search.logos_shown();
+    mark("scrolled through 10 pages (1000 rows)", &search);
+    search.scroll_to_rows(2500);
+    search.logos_shown();
+    mark(
+        "scrolled through 25 pages (2500 rows, the list's end)",
+        &search,
+    );
+
+    search.close();
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("dialog closed after 2500 rows", &search);
+
+    search.reopen();
+    for round in 0..200 {
+        let name = ["jazz", "rock", "news", ""][round % 4];
+        search.search(name);
+        search.logos_shown();
+    }
+    mark(
+        "200 searches (filter and sort changes), dialog open",
+        &search,
+    );
+    search.close();
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("dialog closed after the 200 searches", &search);
+
+    for round in 1..=50 {
+        search.reopen();
+        if search.rows() == 0 {
+            search.search("");
+        }
+        search.logos_shown();
+        search.scroll_to_rows(300);
+        search.logos_shown();
+        search.close();
+        for _ in 0..10 {
+            search.frame();
+        }
+        if round % 10 == 0 {
+            mark(
+                &format!("opened, scrolled 3 pages and closed {round} times"),
+                &search,
+            );
+        }
+    }
+
+    // An hour of the app's clock with the dialog open, a frame every 100 ms
+    search.reopen();
+    if search.rows() == 0 {
+        search.search("");
+    }
+    search.logos_shown();
+    mark("dialog open again, before the idle hour", &search);
+    for tick in 1..=36_000 {
+        search
+            .time
+            .set(search.time.get() + Duration::from_millis(84));
+        search.frame();
+        if tick % 9_000 == 0 {
+            mark(
+                &format!("open and idle for {} min of the app's clock", tick / 600),
+                &search,
+            );
+        }
+    }
+    search.close();
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("dialog closed at the end", &search);
+
+    let file = out_file("memory");
+    std::fs::write(&file, serde_json::to_string_pretty(&points).expect("JSON")).expect("the file");
+    println!("wrote {}", file.display());
+}
+
+/// One window size of the speed run
+struct Setup {
+    name: &'static str,
+    size: (f32, f32),
+    touch: bool,
+    /// Draw only what changed, as a screen's renderer does
+    keep_buffer: bool,
+}
+
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_speed() {
+    let mut setups = Vec::new();
+    for (name, size, touch) in [
+        ("min 640x480", (640.0, 480.0), false),
+        ("default 800x600", (800.0, 600.0), false),
+        ("1100x720 (side panel)", (1100.0, 720.0), false),
+        ("1920x1080 (side panel)", (1920.0, 1080.0), false),
+        ("kiosk 800x480 touch", (800.0, 480.0), true),
+        ("kiosk 640x480 touch", (640.0, 480.0), true),
+    ] {
+        for keep_buffer in [false, true] {
+            setups.push(Setup {
+                name,
+                size,
+                touch,
+                keep_buffer,
+            });
+        }
+    }
+    let mut runs = Vec::new();
+    for setup in setups {
+        // Each on a thread of its own: Slint's platform is the thread's
+        let setup = std::sync::Arc::new(setup);
+        let of = setup.clone();
+        let mut run = std::thread::spawn(move || speed_of(&of))
+            .join()
+            .expect("the run finished");
+        let of = setup.clone();
+        let genres = std::thread::spawn(move || genre_list_speed(&of))
+            .join()
+            .expect("the genre list's run finished");
+        run.insert("genre_list".into(), genres);
+        let run = serde_json::Value::from(run);
+        println!("measured {} ({})", run["setup"], run["drawing"]);
+        runs.push(run);
+    }
+    let file = out_file("speed");
+    std::fs::write(&file, serde_json::to_string_pretty(&runs).expect("JSON")).expect("the file");
+    println!("wrote {}", file.display());
+}
+
+fn speed_of(setup: &Setup) -> serde_json::Map<String, serde_json::Value> {
+    let options = Options {
+        size: Size::Exact(setup.size.0, setup.size.1),
+        touch: setup.touch,
+        ..Options::default()
+    };
+    let mut search = Search::open("search-popular", options, setup.keep_buffer);
+    let mut out = serde_json::Map::new();
+    out.insert("setup".into(), setup.name.into());
+    out.insert(
+        "drawing".into(),
+        if setup.keep_buffer {
+            "what changed"
+        } else {
+            "whole frame"
+        }
+        .into(),
+    );
+
+    // The dialog opens: its first frame
+    search.close();
+    search.ui.set_search_results(ModelRc::default());
+    search.ui.set_browse_logos(ModelRc::default());
+    search.frame();
+    let start = Instant::now();
+    search.reopen();
+    out.insert("open_first_frame_ms".into(), ms(start.elapsed()).into());
+
+    // Its first list: asked, answered, on screen
+    let start = Instant::now();
+    let frames = search.search("");
+    out.insert("first_page_ms".into(), ms(start.elapsed()).into());
+    out.insert(
+        "first_page_ui_thread_ms".into(),
+        ms(frames.iter().map(|f| f.jobs).max().unwrap_or_default()).into(),
+    );
+    search.logos_shown();
+
+    // Typing a name in the search field: a key and its frame
+    let mut typing = Vec::new();
+    for c in "smooth jazz radio".chars() {
+        let start = Instant::now();
+        type_text(&search.ui, &c.to_string());
+        search.frame();
+        typing.push(start.elapsed());
+    }
+    out.insert("typing_key_to_frame".into(), spread(&typing));
+
+    // Enter: asked, answered, on screen (a directory with no latency)
+    let mut enters = Vec::new();
+    let mut shows = Vec::new();
+    for _ in 0..10 {
+        let start = Instant::now();
+        press(&search.ui, Key::Return);
+        let frames = search.frames_until("the results", |ui| !ui.get_search_loading());
+        enters.push(start.elapsed());
+        shows.push(frames.iter().map(|f| f.jobs).max().unwrap_or_default());
+        search.logos_shown();
+    }
+    out.insert("enter_to_results".into(), spread(&enters));
+    out.insert("enter_results_ui_thread".into(), spread(&shows));
+
+    // The filters' lists: the first time (the flags are decoded), then again
+    if !search.ui.get_top_filters_loading() && search.ui.get_top_countries().row_count() == 0 {
+        search.ui.set_filter_kind("country".into());
+        let start = Instant::now();
+        search.ui.invoke_load_filter_entries("country".into());
+        let call = start.elapsed();
+        let frames = search.frames_until("the countries", |ui| !ui.get_filter_entries_loading());
+        out.insert("filter_list_first_ms".into(), ms(start.elapsed()).into());
+        out.insert(
+            "filter_list_first_ui_thread_ms".into(),
+            ms(call + frames.iter().map(|f| f.jobs).max().unwrap_or_default()).into(),
+        );
+    } else {
+        // The side panel asked for them as it opened
+        let frames = search.frames_until("the panel's picks", |ui| !ui.get_top_filters_loading());
+        out.insert(
+            "filter_list_first_ui_thread_ms".into(),
+            ms(frames.iter().map(|f| f.jobs).max().unwrap_or_default()).into(),
+        );
+    }
+    search.frames_for(Duration::from_millis(100));
+    search.ui.set_filter_kind("genre".into());
+    let start = Instant::now();
+    search.ui.invoke_load_filter_entries("genre".into());
+    out.insert(
+        "filter_list_again_call_ms".into(),
+        ms(start.elapsed()).into(),
+    );
+    let asked = search.directory.asked("/v1/genres");
+    search.frames_for(Duration::from_millis(100));
+    out.insert(
+        "filter_list_again_asks_directory".into(),
+        (search.directory.asked("/v1/genres") > asked || asked > 1).into(),
+    );
+    // Typing in a list's text box narrows it
+    let mut typing = Vec::new();
+    for text in ["g", "ge", "gen", "genr", "genre", "genre 1", "genre 12"] {
+        search.ui.set_filter_entries_text(text.into());
+        let start = Instant::now();
+        search.ui.invoke_filter_filter_entries(text.into());
+        typing.push(start.elapsed());
+    }
+    out.insert("filter_list_typing_ui_thread".into(), spread(&typing));
+
+    // Scrolling the first page, logos arriving: a notch a frame
+    let mut frames = Vec::new();
+    for _ in 0..80 {
+        search.wheel(-60.0);
+        frames.push(search.frame());
+    }
+    for _ in 0..80 {
+        search.wheel(60.0);
+        frames.push(search.frame());
+    }
+    out.insert("scroll_frame".into(), spread(&totals(&frames)));
+    out.insert(
+        "scroll_frame_draw".into(),
+        spread(&frames.iter().map(|f| f.draw).collect::<Vec<_>>()),
+    );
+
+    // The next pages: what putting each on screen costs the window's thread
+    let mut pages = serde_json::Map::new();
+    let mut all = Vec::new();
+    while search.rows() < 2000 && search.ui.get_has_more() {
+        let before = search.rows();
+        let frames = search.next_page();
+        let job = frames.iter().map(|f| f.jobs).max().unwrap_or_default();
+        let whole = frames.iter().map(Frame::total).max().unwrap_or_default();
+        all.push(whole);
+        if [100, 500, 1000, 1900].contains(&before) {
+            pages.insert(
+                format!("at_{before}_rows"),
+                serde_json::json!({ "ui_thread_ms": ms(job), "frame_ms": ms(whole) }),
+            );
+        }
+    }
+    out.insert("next_page".into(), pages.into());
+    out.insert("next_page_frame".into(), spread(&all));
+
+    // A long list scrolled fast, logos arriving and leaving
+    let mut frames = Vec::new();
+    for _ in 0..200 {
+        search.wheel(-400.0);
+        frames.push(search.frame());
+    }
+    out.insert("scroll_2000_rows_frame".into(), spread(&totals(&frames)));
+    out.insert(
+        "scroll_2000_rows_ui_thread".into(),
+        spread(&frames.iter().map(|f| f.jobs).collect::<Vec<_>>()),
+    );
+
+    // The window dragged across the side panel's width and back
+    if !setup.touch && setup.size.0 >= 800.0 {
+        let mut frames = Vec::new();
+        let widths = (1000..=1200)
+            .step_by(8)
+            .chain((1000..=1200).rev().step_by(8));
+        for width in widths {
+            search
+                .window
+                .set_size(LogicalSize::new(width as f32, setup.size.1));
+            let size = search.window.size();
+            search.pixels = SharedPixelBuffer::new(size.width, size.height);
+            let start = Instant::now();
+            search.frame();
+            frames.push(start.elapsed());
+        }
+        out.insert("resize_across_1100_frame".into(), spread(&frames));
+    }
+
+    // Esc while the next page is on its way
+    search
+        .directory
+        .delay("/v1/stations", Duration::from_millis(300));
+    search
+        .ui
+        .invoke_search_stations("held".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    press(&search.ui, Key::Escape);
+    let mut frames = Vec::new();
+    for _ in 0..12 {
+        let start = Instant::now();
+        search.frame();
+        frames.push(start.elapsed());
+    }
+    out.insert(
+        "esc_while_loading".into(),
+        serde_json::json!({ "closed": !search.ui.get_dialog_open(), "frame": spread(&frames) }),
+    );
+    out
+}
+
+/// The genre filter's list, open: the directory's genres come in (273
+/// rows), then a name is typed in its text box, a key a frame
+fn genre_list_speed(setup: &Setup) -> serde_json::Value {
+    let wide = !setup.touch && setup.size.0 >= 1100.0;
+    let options = Options {
+        size: Size::Exact(setup.size.0, setup.size.1),
+        touch: setup.touch,
+        ..Options::default()
+    };
+    // The list is open as the snapshot tool opens it, with its few genres
+    let shot = if wide {
+        "search-more-genre-w1100"
+    } else {
+        "search-filter-genre"
+    };
+    let mut search = Search::open(shot, options, setup.keep_buffer);
+    for _ in 0..20 {
+        search.frame();
+    }
+    search.ui.set_filter_kind("genre".into());
+    search.ui.set_filter_entries(ModelRc::default());
+    search.frame();
+    let start = Instant::now();
+    search.ui.invoke_load_filter_entries("genre".into());
+    let mut frames = search.frames_until("the genres", |ui| {
+        !ui.get_filter_entries_loading() && ui.get_filter_entries().row_count() > 0
+    });
+    frames.push(search.frame());
+    let shown = start.elapsed();
+    let rows = search.ui.get_filter_entries().row_count();
+    search.shot(&format!("{}-genre-list", setup.name));
+
+    // The wheel over the list
+    let size = search
+        .ui
+        .window()
+        .size()
+        .to_logical(search.ui.window().scale_factor());
+    let mut scrolling = Vec::new();
+    for _ in 0..60 {
+        let start = Instant::now();
+        let position = slint::LogicalPosition::new(
+            if wide { 150.0 } else { size.width * 0.4 },
+            size.height * 0.75,
+        );
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: -60.0,
+            });
+        search.frame();
+        scrolling.push(start.elapsed());
+    }
+
+    let mut typing = Vec::new();
+    for c in "genre 12".chars() {
+        let start = Instant::now();
+        type_text(&search.ui, &c.to_string());
+        search.frame();
+        typing.push(start.elapsed());
+    }
+    // And back to the whole list, a key at a time
+    for _ in 0..8 {
+        let start = Instant::now();
+        press(&search.ui, Key::Backspace);
+        search.frame();
+        typing.push(start.elapsed());
+    }
+    serde_json::json!({
+        "rows": rows,
+        "rows_after_typing_and_erasing": search.ui.get_filter_entries().row_count(),
+        "shown_ms": ms(shown),
+        "show_frame": spread(&totals(&frames)),
+        "scroll_frame": spread(&scrolling),
+        "typing_key_to_frame": spread(&typing),
+    })
+}
+
+/// The dialog used for `UX2R_SOAK_MIN` minutes of the wall clock (60 when
+/// not set): searches, paging, scrolling, the filter lists, closing and
+/// opening again, around and around. Memory is noted every minute in
+/// `<label>-soak.json`.
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_soak() {
+    let minutes: u64 = std::env::var("UX2R_SOAK_MIN")
+        .ok()
+        .and_then(|minutes| minutes.parse().ok())
+        .unwrap_or(60);
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    let start = Instant::now();
+    let mut points = Vec::new();
+    let (mut rounds, mut noted) = (0u64, 0u64);
+    while start.elapsed() < Duration::from_secs(60 * minutes) {
+        let name = ["jazz", "", "rock", "news", "long"][(rounds % 5) as usize];
+        search.search(name);
+        search.logos_shown();
+        search.scroll_to_rows(100 * (1 + (rounds % 7) as usize));
+        for _ in 0..40 {
+            search.wheel(300.0);
+            search.frame();
+        }
+        for kind in ["country", "genre"] {
+            search.ui.set_filter_kind(kind.into());
+            search.ui.invoke_load_filter_entries(kind.into());
+            search.ui.set_filter_entries_text("ge".into());
+            search.ui.invoke_filter_filter_entries("ge".into());
+            search.frame();
+        }
+        search.close();
+        search.frames_for(Duration::from_millis(200));
+        search.reopen();
+        // The test directory's own log is not the app's memory
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        rounds += 1;
+        let minute = start.elapsed().as_secs() / 60;
+        if minute > noted {
+            noted = minute;
+            let point = serde_json::json!({
+                "minute": minute,
+                "rounds": rounds,
+                "rss_kb": resident_kb(),
+                "heap_kb": heap_kb(),
+                "rows": search.rows(),
+            });
+            println!("{point}");
+            points.push(point);
+            let _ = std::fs::write(
+                out_file("soak"),
+                serde_json::to_string_pretty(&points).expect("JSON"),
+            );
+        }
+    }
+}

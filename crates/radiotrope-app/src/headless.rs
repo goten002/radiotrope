@@ -15,11 +15,18 @@ pub struct HeadlessPlatform {
     pub window: Rc<Cell<Option<Rc<MinimalSoftwareWindow>>>>,
     /// The clock Slint's timers and animations run on
     pub time: Rc<Cell<Duration>>,
+    /// Draw only what changed since the last frame, into the same buffer,
+    /// as a screen's renderer does; otherwise every frame is drawn whole
+    pub keep_buffer: bool,
 }
 
 impl Platform for HeadlessPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let window = MinimalSoftwareWindow::new(if self.keep_buffer {
+            RepaintBufferType::ReusedBuffer
+        } else {
+            RepaintBufferType::NewBuffer
+        });
         self.window.set(Some(window.clone()));
         Ok(window)
     }
