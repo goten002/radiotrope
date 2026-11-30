@@ -1332,6 +1332,94 @@ mod tests {
         assert_allowed_capabilities(&event_json(&body)["result"]["capabilities"]);
     }
 
+    /// For trying the player card in an MCP Apps host by hand (the reference
+    /// host of the MCP Apps repository, for one): the server, on a fixed
+    /// port, in front of a pretend player that takes the commands and makes
+    /// no sound. It runs until it is killed.
+    ///
+    /// ```sh
+    /// RADIOTROPE_WIDGET_PORT=8766 cargo test -p radiotrope-app \
+    ///     a_pretend_player_for_an_mcp_apps_host -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "serves until killed; run by hand"]
+    fn a_pretend_player_for_an_mcp_apps_host() {
+        use crate::app::state::{AppCommand, AppSnapshot};
+        use radiotrope::audio::PlaybackState;
+        use radiotrope_app::data::favorites::FavoritesManager;
+        use radiotrope_app::data::types::Favorite;
+
+        let port = std::env::var("RADIOTROPE_WIDGET_PORT").unwrap_or_else(|_| "8766".into());
+        let (tx, commands) = crossbeam_channel::unbounded();
+        let state = Arc::new(std::sync::Mutex::new(AppSnapshot {
+            volume: 0.4,
+            ..AppSnapshot::default()
+        }));
+        let mut favorites = FavoritesManager::new();
+        for (name, url) in [
+            ("Jazz FM", "http://jazz.test/stream"),
+            ("Blues Radio", "http://blues.test/stream"),
+            ("Radio Ελληνική Μουσική 24/7", "http://greek.test/stream"),
+        ] {
+            favorites.add(Favorite::new(name, url)).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("radiotrope-widget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tools = RadioTools::new(
+            tx,
+            state.clone(),
+            Arc::new(std::sync::Mutex::new(favorites)),
+        )
+        .with_test_setup(
+            radiotrope_app::providers::ProviderRegistry::new(),
+            dir.join("favorites.json"),
+        );
+        let _server = start(
+            &Options {
+                address: format!("127.0.0.1:{port}"),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        println!("pretend player on http://127.0.0.1:{port}/mcp");
+        let mut seq = 0;
+        for command in commands {
+            let mut s = state.lock().unwrap();
+            match command {
+                AppCommand::Play {
+                    url, name, taken, ..
+                } => {
+                    seq += 1;
+                    s.play_seq = seq;
+                    s.playback = PlaybackState::Playing;
+                    // Blues Radio sends no song titles
+                    let has_titles = !url.contains("blues");
+                    s.title = if has_titles { "So What" } else { "" }.into();
+                    s.artist = if has_titles { "Miles Davis" } else { "" }.into();
+                    s.station_name = name;
+                    s.stream_url = Some(url.clone());
+                    s.station_url = Some(url);
+                    s.codec_name = "MP3".into();
+                    s.bitrate = Some(128);
+                    s.last_error = None;
+                    if let Some(taken) = taken {
+                        let _ = taken.send(seq);
+                    }
+                }
+                AppCommand::Stop => {
+                    s.playback = PlaybackState::Stopped;
+                    s.title.clear();
+                    s.artist.clear();
+                }
+                AppCommand::SetVolume(volume) => s.volume = volume,
+                AppCommand::Mute => s.is_muted = true,
+                AppCommand::Unmute => s.is_muted = false,
+                _ => {}
+            }
+        }
+    }
+
     /// Without a session, hanging up is how a 2026-07-28 client cancels: a
     /// play that waits for its station stops waiting then
     #[test]

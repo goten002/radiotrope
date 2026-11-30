@@ -8,14 +8,19 @@
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::service::NotificationContext;
-use rmcp::{tool_handler, RoleServer, ServerHandler, ServiceExt};
+use rmcp::model::{
+    ExtensionCapabilities, Implementation, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::service::{NotificationContext, RequestContext};
+use rmcp::{tool_handler, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 
 use crate::app::state::{AppCommand, AppSnapshot};
 use radiotrope_app::data::favorites::FavoritesManager;
 
 use super::tools::RadioTools;
+use super::widget;
 
 /// Guidance clients pass to the model with the tool list
 const INSTRUCTIONS: &str = "Radiotrope is an internet radio player running on the user's \
@@ -45,17 +50,49 @@ impl ServerHandler for RadioTools {
     // One thing beside tools is allowed: an MCP Apps widget, which is the
     // `io.modelcontextprotocol/ui` extension and read-only `ui://` resources
     // holding its HTML. Nothing else may be a resource, and the widget shows
-    // and changes no setting.
+    // and changes no setting. There is one such page, the player card in
+    // widget.rs: playback, volume and stepping through the favorites.
     // `the_server_offers_tools_and_at_most_a_widget` in tests.rs holds the
     // server to this; read the rule before changing that test.
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(
-                Implementation::new("radiotrope", env!("CARGO_PKG_VERSION"))
-                    .with_title("Radiotrope")
-                    .with_website_url("https://github.com/goten002/radiotrope"),
-            )
-            .with_instructions(INSTRUCTIONS)
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(widget::UI_EXTENSION.into(), Default::default());
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                // The card's page: no subscriptions, and the list never changes
+                .enable_resources()
+                .enable_extensions_with(extensions)
+                .build(),
+        )
+        .with_server_info(
+            Implementation::new("radiotrope", env!("CARGO_PKG_VERSION"))
+                .with_title("Radiotrope")
+                .with_website_url("https://github.com/goten002/radiotrope"),
+        )
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(widget::resources()))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        match widget::read(&request.uri) {
+            Some(page) => Ok(ReadResourceResult::new(vec![page]).into()),
+            None => Err(McpError::resource_not_found(
+                "No such resource",
+                Some(serde_json::json!({"uri": request.uri})),
+            )),
+        }
     }
 
     // Older clients name themselves once, in initialize
