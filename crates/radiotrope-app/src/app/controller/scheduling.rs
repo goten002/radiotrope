@@ -1411,14 +1411,18 @@ mod tests {
     /// first one. The tone's level only changes with those, so two readings
     /// that agree are its level.
     fn steady(controller: &AppController) -> f32 {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
         let mut last = loudest(controller, 100);
         loop {
             let peak = loudest(controller, 100);
-            let settled = last > 0.0 && (peak - last).abs() <= last * 0.005;
-            if settled || Instant::now() >= deadline {
+            if last > 0.0 && (peak - last).abs() <= last * 0.005 {
                 return peak.max(last);
             }
+            // A level that never settles is no level to compare with
+            assert!(
+                Instant::now() < deadline,
+                "the level never settled: {last}, then {peak}"
+            );
             last = peak;
         }
     }
@@ -1458,12 +1462,23 @@ mod tests {
         // what its player had queued) plays out: wait until a reading hears
         // nothing, keeping the loudest sample on the way. A busy machine may
         // take far longer than the fade's 400 ms (20 ms here) to play it.
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        // A reading of nothing only counts if the output took audio twice
+        // meanwhile, so that one whole pull of it was silent: a busy
+        // machine's output may take nothing for longer than a reading, and
+        // that silence would end the wait before the stop had been played
+        // (and before a blip in it was looked for).
+        let engine = controller.engine.as_ref().unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
         let mut after = 0.0f32;
         loop {
             // Not `loudest`: that would drop what played since the stop
+            let pulls = engine.output_pulls();
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let peak = controller.engine.as_ref().unwrap().take_output_peak();
+            while engine.output_pulls() < pulls + 2 {
+                assert!(Instant::now() < deadline, "the output takes nothing");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let peak = engine.take_output_peak();
             if peak == 0.0 {
                 break;
             }

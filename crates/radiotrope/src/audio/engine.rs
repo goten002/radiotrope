@@ -610,6 +610,15 @@ impl AudioEngine {
         self.output_peak.take()
     }
 
+    /// How many times [`EngineOutput::Silent`] has taken audio (every
+    /// 10 ms, or less often on a busy machine). Always 0 on a device. For
+    /// tests of what is heard: [`AudioEngine::take_output_peak`] is 0 both
+    /// when silence played and when nothing was taken at all, and a pull
+    /// counted has its loudest sample in the peak already.
+    pub fn output_pulls(&self) -> u64 {
+        self.output_peak.pulls()
+    }
+
     /// Act as if the output device had just gone away
     #[cfg(test)]
     fn simulate_output_loss(&self) {
@@ -4466,6 +4475,9 @@ mod tests {
         assert_eq!(bitrate_measured(&engine), Some(128));
         let shown = stats.lock().unwrap().codec_info.as_ref().unwrap().bitrate;
         assert_eq!(shown, Some(128));
+        // Said once: the other tests' event reader leaves `CodecChanged`
+        // out, so only here would one sent again and again be noticed
+        assert_eq!(bitrate_measured(&engine), None, "said again");
 
         engine.shutdown();
     }
@@ -4850,14 +4862,18 @@ mod tests {
     /// readings in a row agree, as a slow machine may still be bringing the
     /// volume in, or catching up on its output, at the first one
     fn steady_peak(engine: &AudioEngine) -> f32 {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + EVENT_DEADLINE;
         let mut last = heard_for(engine, 100);
         loop {
             let peak = heard_for(engine, 100);
-            let settled = last > 0.0 && (peak - last).abs() <= last * 0.005;
-            if settled || std::time::Instant::now() >= deadline {
+            if last > 0.0 && (peak - last).abs() <= last * 0.005 {
                 return peak.max(last);
             }
+            // A level that never settles is no level to compare with
+            assert!(
+                Instant::now() < deadline,
+                "the level never settled: {last}, then {peak}"
+            );
             last = peak;
         }
     }
@@ -4897,12 +4913,23 @@ mod tests {
     /// fade out, what the player had queued) plays out: wait until a
     /// reading hears nothing, and return the loudest sample on the way. A
     /// loaded machine may take far longer than the fade to play it.
+    ///
+    /// A reading of nothing only counts if the output took audio twice
+    /// meanwhile, so that one whole pull of it was silent: on a loaded
+    /// machine the output may take nothing for longer than a reading, and
+    /// that silence would end the wait before the station was played out
+    /// (and before a blip in it was looked for).
     fn played_out(engine: &AudioEngine) -> f32 {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + EVENT_DEADLINE;
         let mut loudest = 0.0f32;
         loop {
             // Not `heard_for`: that would drop what played since the stop
+            let pulls = engine.output_pulls();
             thread::sleep(Duration::from_millis(100));
+            while engine.output_pulls() < pulls + 2 {
+                assert!(Instant::now() < deadline, "the output takes nothing");
+                thread::sleep(Duration::from_millis(10));
+            }
             let peak = engine.take_output_peak();
             if peak == 0.0 {
                 return loudest;
@@ -4972,8 +4999,10 @@ mod tests {
             &StreamCancel::new(),
         ));
         engine.set_volume(1.0);
-        thread::sleep(Duration::from_millis(300));
-        let after = engine.take_output_peak();
+        // Until the old station's fade has played, however long a loaded
+        // machine takes: 300 ms could end before it had begun
+        let after = played_out(&engine);
+        assert!(after > 0.0, "the old station's fade wasn't heard");
         assert!(after <= quiet * 1.01, "{after} after {quiet}");
         engine.shutdown();
     }

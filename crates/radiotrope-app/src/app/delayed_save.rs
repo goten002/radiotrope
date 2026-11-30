@@ -277,20 +277,60 @@ mod tests {
         (saver, saves)
     }
 
+    /// Wait until `done` holds, for as long as a busy machine may take
+    /// (15 s, only waited out when it fails)
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Long enough for a save that shouldn't come to have come
+    const SETTLE: Duration = Duration::from_millis(150);
+
     #[test]
     fn requests_close_together_are_saved_once_after_the_delay() {
-        let (saver, saves) = counting(Duration::from_millis(200));
-        saver.request();
-        saver.request();
-        std::thread::sleep(Duration::from_millis(50));
-        saver.request();
-        assert_eq!(saves.load(Ordering::SeqCst), 0);
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(saves.load(Ordering::SeqCst), 1);
+        // On a busy machine this thread can be kept waiting longer than
+        // the delay between two requests: they are then not close
+        // together, and the save between them is right. Tell by the clock
+        // whether that happened, and if so try again with a longer delay.
+        let mut delay = Duration::from_millis(200);
+        let (saver, saves) = loop {
+            let (saver, saves) = counting(delay);
+            let first = Instant::now();
+            saver.request();
+            saver.request();
+            std::thread::sleep(delay / 4);
+            saver.request();
+            // Read before the clock: nothing is saved before the delay is
+            // over, counted from before the first request
+            let saved = saves.load(Ordering::SeqCst);
+            if first.elapsed() < delay {
+                assert_eq!(saved, 0, "saved before the delay was over");
+                break (saver, saves);
+            }
+            assert!(delay < Duration::from_secs(10), "the machine is too busy");
+            delay *= 4;
+        };
+        assert!(
+            eventually(|| saves.load(Ordering::SeqCst) >= 1),
+            "not saved"
+        );
+        std::thread::sleep(SETTLE);
+        assert_eq!(saves.load(Ordering::SeqCst), 1, "saved more than once");
 
         // A later request is a new save
         saver.request();
-        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            eventually(|| saves.load(Ordering::SeqCst) >= 2),
+            "not saved"
+        );
+        std::thread::sleep(SETTLE);
         assert_eq!(saves.load(Ordering::SeqCst), 2);
     }
 
@@ -312,7 +352,11 @@ mod tests {
         let (saver, saves) = counting(Duration::from_secs(60));
         saver.request();
         saver.request_now();
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            eventually(|| saves.load(Ordering::SeqCst) >= 1),
+            "not saved"
+        );
+        std::thread::sleep(SETTLE);
         assert_eq!(saves.load(Ordering::SeqCst), 1);
     }
 
@@ -341,14 +385,17 @@ mod tests {
             },
         );
         saver.request_now();
-        std::thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            errors.text(),
-            "Can't save favorites: no space left on device"
+        // 20 + 40 + 80 ms of retries, asked for by nobody. What was
+        // shown on the way is in `shown`: reading the text between two
+        // tries would depend on how busy the machine is.
+        assert!(
+            eventually(|| tries.load(Ordering::SeqCst) >= 4 && errors.text().is_empty()),
+            "{} tries, showing {:?}",
+            tries.load(Ordering::SeqCst),
+            errors.text()
         );
-
-        // 20 + 40 + 80 ms of retries, asked for by nobody
-        std::thread::sleep(Duration::from_millis(800));
+        // And no more tries once it worked
+        std::thread::sleep(SETTLE);
         assert_eq!(tries.load(Ordering::SeqCst), 4);
         assert_eq!(errors.text(), "");
         assert_eq!(
@@ -388,7 +435,11 @@ mod tests {
             },
         );
         saver.request_now();
-        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            eventually(|| tries.load(Ordering::SeqCst) >= 2),
+            "no second save"
+        );
+        std::thread::sleep(SETTLE);
         assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
 

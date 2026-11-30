@@ -591,17 +591,28 @@ mod tests {
     }
 
     /// The audio (not the silence) of `output` until it ends, with each
-    /// sample's format. Panics if it doesn't end within 5 s.
+    /// sample's format. Panics if it doesn't end within 30 s: far longer
+    /// than a loaded machine takes, and only waited out when it fails.
     fn audio_of(output: &mut PcmOutput) -> Vec<(f32, u16, u32)> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut out = Vec::new();
+        let mut silent = 0u32;
         loop {
             assert!(Instant::now() < deadline, "the output never ended");
             let in_audio = output.pos < output.samples.len();
             let (ch, rate) = (output.channels.get(), output.sample_rate.get());
             match output.next() {
                 Some(s) if in_audio => out.push((s, ch, rate)),
-                Some(_) => thread::yield_now(),
+                // The decoder is behind: let it run, a few times in each
+                // stretch of silence. Not at every sample: on a loaded
+                // machine each time can cost a time slice, and a stretch
+                // is hundreds of samples.
+                Some(_) => {
+                    silent += 1;
+                    if silent.is_multiple_of(256) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 None => return out,
             }
         }

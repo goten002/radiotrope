@@ -146,7 +146,15 @@ where
 /// volume set just after it: the stopped station heard, for a sample or
 /// two, gliding up to the volume put back for the next one.
 fn target(volume: &SharedVolume, leaving: &Leaving) -> f32 {
+    target_with(volume, leaving, || {})
+}
+
+/// [`target`], with `between` run between its two reads: the tests put the
+/// engine's steps there. Nothing is left of it in `target`.
+#[inline(always)]
+fn target_with(volume: &SharedVolume, leaving: &Leaving, between: impl FnOnce()) -> f32 {
     let volume = volume.get();
+    between();
     leaving.held().unwrap_or(volume)
 }
 
@@ -303,6 +311,110 @@ mod tests {
         let rest: Vec<f32> = s.collect();
         assert_eq!(rest.len(), 96_000 - 1_000);
         assert!(rest.iter().all(|&x| x == 0.005));
+    }
+
+    /// The end of a fade to a stop, as the engine runs it: the station
+    /// keeps the volume it has, then the volume is put back
+    fn stop_and_put_back(volume: &SharedVolume, leaving: &Leaving) {
+        leaving.hold(volume.get());
+        volume.set(1.0);
+    }
+
+    #[test]
+    fn the_volume_put_back_is_never_the_stopped_stations_wherever_the_stop_falls() {
+        // The audio thread reads twice; the engine's two steps can fall
+        // before, between and after those reads in six ways. In each, the
+        // station plays at the fade's 0.01, never at the 1.0 put back.
+        // Read the other way round (the hold first), the steps both falling
+        // between the reads gave 1.0: the blip at the end of a fade.
+        for (hold_at, set_at) in [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)] {
+            let volume = SharedVolume::new(0.01);
+            let leaving = Leaving::new();
+            let step = |at: u8| {
+                if hold_at == at {
+                    leaving.hold(volume.get());
+                }
+                if set_at == at {
+                    volume.set(1.0);
+                }
+            };
+            step(0);
+            let heard = target_with(&volume, &leaving, || step(1));
+            step(2);
+            assert_eq!(heard, 0.01, "hold at {hold_at}, volume back at {set_at}");
+            assert_eq!(target(&volume, &leaving), 0.01);
+        }
+    }
+
+    #[test]
+    fn the_volume_put_back_is_never_the_stopped_stations_on_two_threads() {
+        // The same on two threads at full speed, many times over: one
+        // reads as the audio thread does, the other stops the station and
+        // puts the volume back. On a CPU that may reorder the two writes or
+        // the two reads (ARM), this is what the Release and Acquire on the
+        // volume are for. It can't fail by chance: only if the order is
+        // wrong.
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+        use std::time::Instant;
+
+        // As many rounds as fit in the time, on a busy machine fewer
+        const ROUNDS: usize = 20_000;
+        const TIME: Duration = Duration::from_secs(2);
+        let rounds: Arc<Vec<_>> = Arc::new(
+            (0..ROUNDS)
+                .map(|_| (SharedVolume::new(0.01), Leaving::new()))
+                .collect(),
+        );
+        // The round the reader is on (from 1), and whether to go on
+        let at = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (rounds, at, done) = (rounds.clone(), at.clone(), done.clone());
+            thread::spawn(move || {
+                let mut wrong = None;
+                for (round, (volume, leaving)) in rounds.iter().enumerate() {
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    at.store(round + 1, Ordering::SeqCst);
+                    // Until the hold is seen, and then past the volume
+                    // being put back
+                    let (mut reads, mut after_hold) = (0u32, 0);
+                    while after_hold < 32 {
+                        let heard = target(volume, leaving);
+                        if heard != 0.01 {
+                            wrong.get_or_insert((round, heard));
+                        }
+                        if after_hold > 0 || leaving.held().is_some() {
+                            after_hold += 1;
+                        }
+                        // One CPU for both threads: let the other one run
+                        reads += 1;
+                        if reads.is_multiple_of(4096) {
+                            thread::yield_now();
+                        }
+                    }
+                }
+                wrong
+            })
+        };
+        let started = Instant::now();
+        for (round, (volume, leaving)) in rounds.iter().enumerate() {
+            if started.elapsed() >= TIME {
+                // The reader may be on this round already: end it
+                done.store(true, Ordering::SeqCst);
+                stop_and_put_back(volume, leaving);
+                break;
+            }
+            // Once the reader is reading this round
+            while at.load(Ordering::SeqCst) <= round {
+                thread::yield_now();
+            }
+            stop_and_put_back(volume, leaving);
+        }
+        let wrong = reader.join().unwrap();
+        assert_eq!(wrong, None, "(round, gain) heard at the volume put back");
     }
 
     #[test]
