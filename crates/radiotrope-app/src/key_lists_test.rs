@@ -1,7 +1,7 @@
 //! The lists with the keyboard only, in the real `App`, headless: each is
 //! one Tab stop with an active row that the arrows move. Search Stations'
-//! filters too: shown with their button, picked by typing or with the
-//! arrows, and reset.
+//! pills too: the filters picked by typing or with the arrows and reset,
+//! and the order picked from its list.
 
 use std::cell::RefCell;
 
@@ -160,9 +160,8 @@ fn the_list_is_one_tab_stop_in_search() {
         move |station| played.borrow_mut().push(station.name.to_string())
     });
 
-    // From the field: its ✕, Filters, Search, the list (the filters are
-    // hidden)
-    press_times(&ui, &time, Key::Tab, 4);
+    // From the field: its ✕, Search, Country, Genre, the order, the list
+    press_times(&ui, &time, Key::Tab, 6);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(*played.borrow(), ["Station 1"]);
@@ -180,7 +179,7 @@ fn searches(ui: &App) -> Rc<RefCell<Vec<(String, String)>>> {
     let searched = Rc::new(RefCell::new(Vec::new()));
     ui.on_search_stations({
         let searched = searched.clone();
-        move |_, country, genre| {
+        move |_, country, genre, _| {
             searched
                 .borrow_mut()
                 .push((country.to_string(), genre.to_string()))
@@ -189,18 +188,38 @@ fn searches(ui: &App) -> Rc<RefCell<Vec<(String, String)>>> {
     searched
 }
 
+/// Every search asked for, as (name, order), and every order picked
+type Orders = (Rc<RefCell<Vec<(String, String)>>>, Rc<RefCell<Vec<String>>>);
+
+fn orders(ui: &App) -> Orders {
+    let searched = Rc::new(RefCell::new(Vec::new()));
+    let picked = Rc::new(RefCell::new(Vec::new()));
+    ui.on_search_stations({
+        let searched = searched.clone();
+        move |name, _, _, order| {
+            searched
+                .borrow_mut()
+                .push((name.to_string(), order.to_string()))
+        }
+    });
+    ui.on_search_order_changed({
+        let picked = picked.clone();
+        move |order| picked.borrow_mut().push(order.to_string())
+    });
+    (searched, picked)
+}
+
 #[test]
-fn filters_are_shown_picked_and_reset_by_keyboard() {
+fn filters_are_picked_and_reset_by_keyboard() {
     let (ui, time) = open("search-results");
+    ui.set_search_order("name".into());
+    settle(&time);
     let searched = searches(&ui);
     let asked = |index: usize| searched.borrow()[index].clone();
 
-    // From the search field: its ✕, then Filters. Enter shows the filters.
-    press_times(&ui, &time, Key::Tab, 2);
-    press(&ui, Key::Return);
-    settle(&time);
-    // Search, then Country: Enter opens its list, with the text box ready
-    press_times(&ui, &time, Key::Tab, 2);
+    // From the search field: its ✕, Search, then Country: Enter opens its
+    // list, with the text box ready
+    press_times(&ui, &time, Key::Tab, 3);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(ui.get_filter_kind(), "country");
@@ -229,21 +248,140 @@ fn filters_are_shown_picked_and_reset_by_keyboard() {
     settle(&time);
     assert_eq!(asked(1), ("GB".to_string(), "blues".to_string()));
 
-    // Genre's ✕, then Reset Filters
+    // Genre's ✕, then Reset
     press_times(&ui, &time, Key::Tab, 2);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(asked(2), (String::new(), String::new()));
     assert_eq!(searched.borrow().len(), 3);
+    // The order is no filter: Reset left it alone
+    assert_eq!(ui.get_search_order(), "name");
+    // Reset went away with the focus on it: Esc still closes
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn the_order_is_picked_by_keyboard_and_searches_again() {
+    let (ui, time) = open("search-results");
+    let (searched, picked) = orders(&ui);
+
+    // From the search field: its ✕, Search, Country, Genre, the order.
+    // Enter opens its list on the order in force; Down, Enter picks the next
+    press_times(&ui, &time, Key::Tab, 5);
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*picked.borrow(), ["name"]);
+    assert_eq!(
+        *searched.borrow(),
+        [("jazz".to_string(), "name".to_string())]
+    );
+    assert_eq!(ui.get_search_order(), "name");
+
+    // The focus is back on the pill. A name is typed, so the list has a
+    // third row: Most played
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::End);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*picked.borrow(), ["name", "most-played"]);
+    assert_eq!(searched.borrow()[1].1, "most-played");
+
+    // Esc closes the list only, and picks nothing
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(ui.get_dialog_open());
+    assert_eq!(picked.borrow().len(), 2);
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn most_played_is_offered_only_with_a_name() {
+    let (ui, time) = open("search-popular");
+    let (searched, picked) = orders(&ui);
+
+    // Back from the empty search field: Close, the list, the order. Its
+    // list ends with Name, A to Z
+    press_times(&ui, &time, Key::Backtab, 3);
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::End);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*picked.borrow(), ["name"]);
+    assert_eq!(*searched.borrow(), [(String::new(), "name".to_string())]);
+}
+
+#[test]
+fn try_again_under_the_list_leaves_the_focus_in_the_dialog() {
+    let (ui, time) = open("search-next-page-error");
+    let retried = Rc::new(Cell::new(0));
+    ui.on_retry_browse({
+        let retried = retried.clone();
+        let ui = ui.as_weak();
+        move || {
+            retried.set(retried.get() + 1);
+            // As the window does: the error goes while the page loads
+            ui.unwrap().set_search_error("".into());
+        }
+    });
+
+    // From the search field: its ✕, Search, Country and its ✕, Genre and
+    // its ✕, Reset, the order, the list, then Try Again in the bar
+    press_times(&ui, &time, Key::Tab, 10);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(retried.get(), 1);
+    // The bar went away with the focus on its button: Esc still closes
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn a_retry_on_its_own_leaves_the_focus_in_the_dialog() {
+    let (ui, time) = open("search-next-page-error");
+    let retried = Rc::new(Cell::new(0));
+    ui.on_retry_browse({
+        let retried = retried.clone();
+        let ui = ui.as_weak();
+        move || {
+            retried.set(retried.get() + 1);
+            ui.unwrap().set_search_error("".into());
+        }
+    });
+
+    // Try Again has the focus when the countdown runs out
+    press_times(&ui, &time, Key::Tab, 10);
+    ui.set_search_retry_in(1);
+    for _ in 0..4 {
+        settle(&time);
+    }
+    assert_eq!(retried.get(), 1);
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
 }
 
 #[test]
 fn esc_closes_a_filter_list_and_leaves_the_dialog() {
-    let (ui, time) = open("search-filters");
+    let (ui, time) = open("search-results");
     let searched = searches(&ui);
 
-    // From the search field: its ✕, Filters, Search, Country
-    press_times(&ui, &time, Key::Tab, 4);
+    // From the search field: its ✕, Search, Country
+    press_times(&ui, &time, Key::Tab, 3);
     press(&ui, Key::Return);
     settle(&time);
     type_text(&ui, &time, "fr");
@@ -276,7 +414,7 @@ fn esc_closes_a_filter_list_and_leaves_the_dialog() {
 
 #[test]
 fn a_filter_list_reaches_the_40th_country_by_keyboard() {
-    let (ui, time) = open("search-filters");
+    let (ui, time) = open("search-results");
     ui.on_load_filter_entries({
         let ui = ui.as_weak();
         move |kind| {
@@ -296,7 +434,7 @@ fn a_filter_list_reaches_the_40th_country_by_keyboard() {
     });
     let searched = searches(&ui);
 
-    press_times(&ui, &time, Key::Tab, 4);
+    press_times(&ui, &time, Key::Tab, 3);
     press(&ui, Key::Return);
     settle(&time);
     // The text box has the focus: Down goes to "Any country", then 40
@@ -352,10 +490,10 @@ fn undo_is_offered_in_search_and_taken_with_ctrl_z() {
     assert_eq!(undone.get(), 1);
 
     // Offered again, its Undo button is a Tab stop after the list: the
-    // field's ✕, Filters, Search, the list, Undo
+    // field's ✕, Search, Country, Genre, the order, the list, Undo
     ui.set_favorite_undo(2);
     settle(&time);
-    press_times(&ui, &time, Key::Tab, 5);
+    press_times(&ui, &time, Key::Tab, 7);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(undone.get(), 2);
@@ -418,4 +556,80 @@ fn favorites_are_one_tab_stop_on_the_highlighted_row() {
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(played.borrow().len(), 3);
+}
+
+/// The pill row's pixels in the smallest window (the band between the
+/// search field and the results)
+fn pill_row(window: &MinimalSoftwareWindow, pixels: &mut SharedPixelBuffer<Rgb8Pixel>) -> Vec<u8> {
+    paint(window, pixels);
+    let width = pixels.width() as usize;
+    pixels.as_slice()[width * 145..width * 185]
+        .iter()
+        .flat_map(|pixel| [pixel.r, pixel.g, pixel.b])
+        .collect()
+}
+
+#[test]
+fn the_pill_row_scrolls_sideways_with_the_wheel_and_with_tab() {
+    let platform = HeadlessPlatform::default();
+    let made = platform.window.clone();
+    let time = platform.time.clone();
+    slint::platform::set_platform(Box::new(platform)).expect("no other Slint platform yet");
+    let options = Options {
+        theme: Theme::Dark,
+        ..Options::default()
+    };
+    // The longest pills in the smallest window: the order is cut off
+    let shot = SHOTS
+        .iter()
+        .find(|candidate| candidate.name == "search-long-filters-min")
+        .expect("the shot exists");
+    let Staged {
+        ui,
+        window,
+        mut pixels,
+    } = stage(&made, shot, "dark", &options).expect("the screen opens");
+    settle(&time);
+    // The pointer rests on the row throughout (what is under it lights up)
+    let position = slint::LogicalPosition::new(300.0, 165.0);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    settle(&time);
+    let at_start = pill_row(&window, &mut pixels);
+
+    let wheel = |delta_y: f32| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y,
+        });
+        settle(&time);
+    };
+    wheel(-60.0);
+    let scrolled = pill_row(&window, &mut pixels);
+    assert!(scrolled != at_start, "the wheel moved the row");
+    // It stops at the row's end, and comes back to its start
+    wheel(-2000.0);
+    let at_end = pill_row(&window, &mut pixels);
+    wheel(-60.0);
+    assert!(pill_row(&window, &mut pixels) == at_end);
+    wheel(4000.0);
+    assert!(pill_row(&window, &mut pixels) == at_start);
+
+    // Tab to the order (cut off at the start) brings it into view: the
+    // row is at its end again, with the focus ring on the pill
+    press_times(&ui, &time, Key::Tab, SORT_PILL_TABS);
+    let on_order = pill_row(&window, &mut pixels);
+    assert!(on_order != at_start && on_order != at_end);
+    // Without the ring it is the row at its end: Shift+Tab to Reset, which
+    // is in view, leaves the row where it is
+    wheel(4000.0);
+    press(&ui, Key::Tab);
+    settle(&time);
+    press_times(&ui, &time, Key::Backtab, 1);
+    let back_on_order = pill_row(&window, &mut pixels);
+    assert!(
+        back_on_order == on_order,
+        "Tab back to the order shows it again"
+    );
 }

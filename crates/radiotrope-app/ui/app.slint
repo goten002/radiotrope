@@ -212,8 +212,12 @@ export component App inherits PlatformWindow {
     callback volume-changed(float);
     callback mute-clicked();
     // Station search: name query, country code, genre slug (each may be
-    // empty)
-    callback search-stations(string, string, string);
+    // empty) and the order
+    callback search-stations(string, string, string, string);
+    // The order of Search Stations' results ("popular", "name" or
+    // "most-played"), kept in the settings, and a new one picked
+    in-out property <string> search-order <=> browser-dialog.sort-order;
+    callback search-order-changed(string);
     callback load-more-stations();
     callback play-station(BrowseStation);
     callback toggle-favorite();
@@ -876,9 +880,10 @@ export component App inherits PlatformWindow {
                 play-error: root.is-error;
                 play-status: root.status-text;
                 recording: root.is-recording;
-                search-stations(query, country, genre) => {
-                    root.search-stations(query, country, genre);
+                search-stations(query, country, genre, order) => {
+                    root.search-stations(query, country, genre, order);
                 }
+                sort-order-changed(order) => { root.search-order-changed(order); }
                 load-filter-entries(kind) => { root.load-filter-entries(kind); }
                 filter-filter-entries(text) => { root.filter-filter-entries(text); }
                 load-more() => { root.load-more-stations(); }

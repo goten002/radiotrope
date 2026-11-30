@@ -115,7 +115,9 @@ component FilterRow inherits Rectangle {
 }
 
 // The field: "Any country" or the one chosen, with a ✕ to clear it. Enter,
-// Space, an arrow or a click opens the list under it. In the list, typing
+// Space, an arrow or a click opens the list under it. `compact` makes it a
+// pill as wide as its text, for a row of filters: tinted while a filter is
+// set. `touch` makes the field, its ✕ and the list's rows finger-sized. In the list, typing
 // narrows it and Enter picks the first match; Down goes into the rows (the
 // arrows, Page Up / Page Down, Home / End, then Enter or Space); Esc or a
 // click elsewhere closes the list and changes nothing.
@@ -149,6 +151,13 @@ export component FilterDropdown inherits Rectangle {
     // Open the list (the snapshot tool)
     in property <bool> show-popup;
     out property <bool> open: popup.is-open;
+    // A pill as wide as its text, for a row of filters
+    in property <bool> compact: false;
+    // Finger-sized: the field, its ✕ and the list's rows are 44px targets
+    in property <bool> touch: false;
+    // The field or its ✕ has the keyboard focus
+    out property <bool> has-focus: keys.has-focus || root.clear-focused;
+    property <bool> clear-focused;
 
     // The list is about to open: fill it
     callback opening();
@@ -162,7 +171,12 @@ export component FilterDropdown inherits Rectangle {
     callback cleared();
 
     property <bool> active: root.value != "";
-    property <length> row-height: Theme.control-button;
+    // The ✕ and the arrow: on a tinted pill they are as strong as its text
+    // (secondary text falls under 3:1 on the tint of a light accent)
+    property <color> mark-color: root.compact && root.active ? Theme.text-primary : Theme.text-secondary;
+    property <length> row-height: root.touch ? Theme.control-touch : Theme.control-button;
+    // The list's text box
+    property <length> box-height: root.touch ? Theme.control-touch : Theme.control-field;
     // "Any" leads the list while nothing is typed
     property <bool> any-row: root.filter-text == "";
     property <int> row-count: root.entries.length + (root.any-row ? 1 : 0);
@@ -209,12 +223,17 @@ export component FilterDropdown inherits Rectangle {
         }
     }
 
-    height: Theme.control-field;
-    min-width: 0;
-    preferred-width: 0;
-    horizontal-stretch: 1;
-    border-radius: Theme.radius-sm;
+    height: root.touch ? Theme.control-touch : root.compact ? Theme.control-pill : Theme.control-field;
+    // A pill is as wide as its text and never cut short (its row scrolls
+    // sideways instead); a field shares its row's width
+    min-width: root.compact ? field-row.preferred-width : 0;
+    preferred-width: root.compact ? field-row.preferred-width : 0;
+    max-width: root.compact ? field-row.preferred-width : 100000px;
+    horizontal-stretch: root.compact ? 0 : 1;
+    border-radius: root.compact ? self.height / 2 : Theme.radius-sm;
     background: touch.pressed ? Theme.pressed-bg
+        : root.compact && root.active
+            ? (touch.has-hover || root.open ? Theme.accent-tint-strong : Theme.accent-tint)
         : touch.has-hover || root.open ? Theme.hover-bg : Theme.elevated;
     border-width: 1px;
     border-color: root.active ? Theme.accent-graphic : Theme.field-border;
@@ -250,9 +269,10 @@ export component FilterDropdown inherits Rectangle {
         radius: root.border-radius;
     }
 
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: root.active ? Theme.space-6 : 10px;
+    field-row := HorizontalLayout {
+        padding-left: root.compact ? Theme.space-12 : 10px;
+        padding-right: !root.active ? (root.compact ? Theme.space-12 : 10px)
+            : root.compact ? Theme.space-8 : Theme.space-6;
         spacing: Theme.space-6;
 
         if root.active && root.flag.width > 0: VerticalLayout {
@@ -278,19 +298,41 @@ export component FilterDropdown inherits Rectangle {
             accessible-role: none;
         }
 
-        // Clear the filter
+        // Clear the filter. The circle is what shows; with `touch` the
+        // target around it is as tall as the field.
         if root.active: Rectangle {
-            width: 24px;
-            height: 24px;
-            y: (parent.height - self.height) / 2;
-            border-radius: self.height / 2;
-            background: clear-touch.pressed ? Theme.pressed-bg
-                : clear-touch.has-hover ? Theme.hover-bg : transparent;
+            width: root.touch ? 36px : 24px;
             accessible-role: button;
             accessible-label: "Clear \{root.value}";
             accessible-action-default => { root.cleared(); }
 
+            Rectangle {
+                width: root.touch ? 32px : 24px;
+                height: self.width;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: self.height / 2;
+                background: clear-touch.pressed ? Theme.pressed-bg
+                    : clear-touch.has-hover ? Theme.hover-bg : transparent;
+
+                if clear-keys.has-focus: FocusRing {
+                    radius: parent.border-radius;
+                    offset: 0px;
+                }
+
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: Theme.icon-sm;
+                    height: Theme.icon-sm;
+                    source: @image-url("icons/xmark.svg");
+                    colorize: clear-touch.has-hover ? Theme.text-primary : root.mark-color;
+                }
+            }
+
             clear-touch := TouchArea {
+                y: root.touch ? 0 : (parent.height - self.height) / 2;
+                height: root.touch ? parent.height : 24px;
                 mouse-cursor: pointer;
                 clicked => { root.cleared(); }
             }
@@ -298,24 +340,12 @@ export component FilterDropdown inherits Rectangle {
             // It goes away once the filter is cleared: the focus moves to
             // the filter itself first, so it stays in the dialog
             clear-keys := ButtonKeys {
+                changed has-focus => { root.clear-focused = self.has-focus; }
                 activated => {
+                    root.clear-focused = false;
                     keys.focus();
                     root.cleared();
                 }
-            }
-
-            if clear-keys.has-focus: FocusRing {
-                radius: parent.border-radius;
-                offset: 0px;
-            }
-
-            Icon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: Theme.icon-sm;
-                height: Theme.icon-sm;
-                source: @image-url("icons/xmark.svg");
-                colorize: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
             }
         }
 
@@ -327,7 +357,7 @@ export component FilterDropdown inherits Rectangle {
                 width: Theme.icon-sm;
                 height: Theme.icon-sm;
                 source: @image-url("icons/chevron-down.svg");
-                colorize: Theme.text-secondary;
+                colorize: root.mark-color;
                 rotation: root.open ? 180deg : 0deg;
                 animate rotation { duration: Theme.fast; }
             }
@@ -340,7 +370,7 @@ export component FilterDropdown inherits Rectangle {
     property <length> limit-bottom: root.window-limits ? root.popup-bounds.window-bottom : root.popup-bounds.bottom;
     property <length> below: root.limit-bottom - root.absolute-position.y - root.height - Theme.space-2;
     // The text box and the space around it and the list
-    property <length> chrome: Theme.control-field + 3 * Theme.space-6;
+    property <length> chrome: root.box-height + 3 * Theme.space-6;
     property <int> max-rows: clamp(floor((root.below - root.chrome - 2 * Theme.space-4) / root.row-height), 3, 8);
     // More rows than show: the list scrolls, and leaves room for its bar
     property <bool> scrolls: root.row-count > root.max-rows;
@@ -391,6 +421,7 @@ export component FilterDropdown inherits Rectangle {
                     spacing: Theme.space-6;
 
                     filter-input := StyledLineEdit {
+                        height: root.box-height;
                         label: "Filter \{root.plural}";
                         placeholder-text: "Type to filter";
                         clearable: true;
@@ -473,6 +504,7 @@ export component FilterDropdown inherits Rectangle {
                                     padding-right: root.scrolls ? Theme.space-12 : Theme.space-4;
 
                                     if root.any-row: FilterRow {
+                                        height: root.row-height;
                                         name: root.any-label;
                                         show-flag: root.show-flags;
                                         selected: root.selected-code == "";
@@ -483,6 +515,7 @@ export component FilterDropdown inherits Rectangle {
                                     }
 
                                     for entry[index] in root.entries: FilterRow {
+                                        height: root.row-height;
                                         property <int> list-row: index + (root.any-row ? 1 : 0);
                                         name: entry.name;
                                         station-count: entry.station-count;

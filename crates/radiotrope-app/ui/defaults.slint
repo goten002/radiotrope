@@ -224,6 +224,7 @@ export global Theme {
     out property <length> icon-lg: 20px;
     out property <length> control-button: 34px;
     out property <length> control-field: 36px;
+    out property <length> control-pill: 30px;
     out property <length> control-touch: 44px;
     out property <length> row-menu: 28px;
     out property <length> row-dense: 48px;
@@ -471,8 +472,14 @@ export global Defaults {
     out property <int> sleep-step-minutes: 5;
     out property <int> sleep-big-step-minutes: 15;
     out property <int> sleep-max-minutes: 1440;
+    // Search Stations grows with the window: 700px wide and at least
+    // 640px high (less in a smaller window), up to 820 x 960px in a window
+    // 1100px wide or more
     out property <length> station-browser-width: 700px;
     out property <length> station-browser-height: 640px;
+    out property <length> station-browser-wide-from: 1100px;
+    out property <length> station-browser-wide-width: 820px;
+    out property <length> station-browser-max-height: 960px;
     out property <length> dialog-width-wide: 540px;
     out property <length> statistics-width: dialog-width-wide;
     out property <length> keyboard-shortcuts-width: dialog-width-wide;

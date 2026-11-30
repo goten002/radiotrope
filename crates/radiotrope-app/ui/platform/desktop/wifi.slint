@@ -20,6 +20,10 @@ export global Platform {
     out property <bool> has-clipboard: true;
     // Power Off and Restart in the Open menu (the Pi); the desktop has Quit
     out property <bool> has-power-off: false;
+    // Finger-sized controls (44px targets) in the dialogs that have them:
+    // the kiosk build only. A dialog reads this one switch and passes it
+    // on to its parts; the snapshot tool sets it to draw the kiosk's sizes.
+    in property <bool> touch: false;
     // macOS, set by Rust when the player starts. There the system draws
     // the title bar (traffic lights, its own corners), so the View menu
     // offers no choice of frame; minimizing goes to the Dock, not the
