@@ -18,8 +18,15 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// Create a new client with default Radiotrope settings
+    ///
+    /// It asks for gzip, which the directory answers with: a page of 100
+    /// stations is 13 KB instead of 88 KB. The body is unpacked before
+    /// anything here sees it, so the cache holds plain JSON as before.
+    /// The clients that fetch streams, logos and updates ask for none
+    /// (`.gzip(false)`): what they fetch is compressed already.
     pub fn new() -> Result<Self> {
         let inner = reqwest::blocking::Client::builder()
+            .gzip(true)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(READ_TIMEOUT_SECS))
@@ -220,6 +227,57 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         ApiCache::with_dir(dir).unwrap()
+    }
+
+    /// Serve one request with `body` gzipped, if the request asks for it;
+    /// returns the URL and whether it did
+    fn serve_gzip_once(body: &'static str) -> (String, std::sync::mpsc::Receiver<bool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/json", listener.local_addr().unwrap());
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let wants = request
+                    .lines()
+                    .any(|l| l.starts_with("accept-encoding:") && l.contains("gzip"));
+                let _ = asked_tx.send(wants);
+                let (encoding, bytes) = if wants {
+                    let mut packed =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    packed.write_all(body.as_bytes()).unwrap();
+                    ("Content-Encoding: gzip\r\n", packed.finish().unwrap())
+                } else {
+                    ("", body.as_bytes().to_vec())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn the_directory_is_asked_for_gzip_and_the_cache_holds_plain_json() {
+        let cache = temp_cache("gzip");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, asked) = serve_gzip_once("[1,2,3]");
+        let ttl = Duration::from_secs(60);
+        let first: Vec<u32> = client.get_json_cached(&url, ttl).unwrap();
+        assert_eq!(first, vec![1, 2, 3]);
+        assert!(asked.recv().unwrap(), "the request asks for gzip");
+        // What is stored is the unpacked body: it reads back with no server
+        assert_eq!(cache.get_any(&format!("GET {url}")).unwrap(), b"[1,2,3]");
+        let second: Vec<u32> = client.get_json_cached(&url, ttl).unwrap();
+        assert_eq!(second, first);
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     #[test]

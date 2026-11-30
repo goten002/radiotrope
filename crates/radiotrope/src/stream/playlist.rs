@@ -385,6 +385,8 @@ struct Playlist {
 fn fetch_playlist(url: &str, cancel: &StreamCancel, deadline: Deadline) -> Result<Playlist> {
     let wait = deadline.cap(Duration::from_secs(CONNECT_TIMEOUT_SECS));
     let client = reqwest::blocking::Client::builder()
+        // Only the directory asks for gzip (see `HttpClient::new`)
+        .gzip(false)
         .user_agent(user_agent())
         .timeout(wait)
         .build()?;

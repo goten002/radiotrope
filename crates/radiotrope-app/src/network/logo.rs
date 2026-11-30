@@ -131,15 +131,19 @@ impl Drop for Claim<'_> {
 }
 
 impl LogoService {
-    /// Create a new logo service with default settings. A cache folder
-    /// that can't be created doesn't stop it (see [`ImageCache::open`]).
+    /// Create a new logo service with default settings: the favorites'
+    /// logos are kept in the settings folder (see
+    /// [`ImageCache::open_kept`]). A folder that can't be created doesn't
+    /// stop it (see [`ImageCache::open`]).
     pub fn new() -> Result<Self> {
-        Self::with_cache(ImageCache::open("logos"))
+        Self::with_cache(ImageCache::open_kept())
     }
 
     /// Create a logo service with a custom cache directory (for testing)
     pub fn with_cache(cache: ImageCache) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(REQUEST_TIMEOUT)

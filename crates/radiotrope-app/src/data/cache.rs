@@ -41,6 +41,10 @@ const SOURCE_EXTENSION: &str = "src";
 /// the phone app, which shows the player's cached logos.
 pub const LOGO_MAX_SIZE: u32 = 256;
 
+/// The folder of the favorites' logos, in the settings folder (and in the
+/// cache folder, where earlier builds kept them)
+const KEPT_LOGOS: &str = "logos";
+
 /// What the cache holds for an id
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheState {
@@ -115,7 +119,52 @@ impl ImageCache {
     /// Failing that too, the cache keeps nothing (lookups find nothing,
     /// saves fail) and the app runs without it.
     pub fn open(name: &str) -> Self {
-        let preferred = cache_dir().map(|dir| dir.join(name));
+        Self::open_in(cache_dir().map(|dir| dir.join(name)), name)
+    }
+
+    /// The favorites' logos: the `logos` folder under the app's settings
+    /// folder, next to the favorites they belong to. They are not in the
+    /// cache folder, which the system and clean-up tools may empty: with
+    /// no network a favorite's logo can't be had again. Logos an older
+    /// build kept in the cache folder are moved here first (see
+    /// [`move_logos`]). When the folder can't be created, see
+    /// [`open`](Self::open).
+    pub fn open_kept() -> Self {
+        Self::open_kept_in(crate::data::ensure_config_dir(), cache_dir())
+    }
+
+    /// [`open_kept`](Self::open_kept) with the settings folder and the
+    /// cache folder given
+    fn open_kept_in(config: Result<PathBuf>, old_cache: Result<PathBuf>) -> Self {
+        let kept = config.map(|dir| dir.join(KEPT_LOGOS));
+        let wanted = kept.as_ref().ok().cloned();
+        let cache = Self::open_in(kept, KEPT_LOGOS);
+        // Only into the folder meant for them: one in the temp folder is
+        // gone at the next restart, and would take the logos with it
+        if let (Some(kept), Ok(old)) = (wanted, old_cache) {
+            if cache.dir() == kept {
+                let old = old.join(KEPT_LOGOS);
+                let moved = move_logos(&old, &kept);
+                if moved.moved > 0 || moved.left > 0 {
+                    eprintln!(
+                        "Logos: moved {} file(s) from {} to {}{}",
+                        moved.moved,
+                        old.display(),
+                        kept.display(),
+                        match moved.left {
+                            0 => String::new(),
+                            left => format!("; {left} couldn't be moved and stay there"),
+                        }
+                    );
+                }
+            }
+        }
+        cache
+    }
+
+    /// The cache in `preferred`, or in the `name` folder of the temp
+    /// folder when that can't be created (see [`open`](Self::open))
+    fn open_in(preferred: Result<PathBuf>, name: &str) -> Self {
         let problem = match &preferred {
             Ok(dir) => match fs::create_dir_all(dir) {
                 Ok(()) => return Self::at(dir.clone()),
@@ -707,6 +756,75 @@ fn state_of(path: &Path) -> CacheState {
     }
 }
 
+/// What [`move_logos`] did
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LogosMoved {
+    /// Files now in the new folder that weren't
+    pub moved: usize,
+    /// Files that couldn't be moved and are still in the old folder
+    pub left: usize,
+}
+
+/// Move every file in the folder `from` into the folder `to` (which
+/// exists), keeping each file's name and the time it was written, and
+/// remove `from` once it is empty. Nothing is ever lost:
+///
+/// - a file is renamed, or, across disks, copied in full under a temp name,
+///   renamed into place, and only then removed from `from`;
+/// - a file `to` already has is kept as it is there (it is the newer one:
+///   this build wrote it), and the one in `from` is removed;
+/// - a file that can't be moved stays in `from`, for the next start.
+///
+/// With no `from` folder (the usual case after the first start) it does
+/// nothing.
+pub fn move_logos(from: &Path, to: &Path) -> LogosMoved {
+    let mut done = LogosMoved::default();
+    let Ok(entries) = fs::read_dir(from) else {
+        return done;
+    };
+    for entry in entries.flatten() {
+        let source = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if target.exists() {
+            let _ = fs::remove_file(&source);
+        } else if fs::rename(&source, &target).is_ok() || copy_across(&source, &target) {
+            done.moved += 1;
+        } else {
+            done.left += 1;
+        }
+    }
+    // Fails, as it should, while anything is left in it
+    let _ = fs::remove_dir(from);
+    done
+}
+
+/// Copy `source` to `target` on another disk, then remove `source`. False,
+/// with `source` untouched and nothing at `target`, when the copy fails.
+fn copy_across(source: &Path, target: &Path) -> bool {
+    let mut temp = target.as_os_str().to_owned();
+    temp.push(format!(".{}.tmp", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let copied = fs::copy(source, &temp).is_ok() && {
+        // The logo's age says when it is due again
+        if let (Ok(modified), Ok(file)) = (
+            fs::metadata(source).and_then(|m| m.modified()),
+            fs::File::options().write(true).open(&temp),
+        ) {
+            let _ = file.set_modified(modified);
+        }
+        fs::rename(&temp, target).is_ok()
+    };
+    if copied {
+        let _ = fs::remove_file(source);
+    } else {
+        let _ = fs::remove_file(&temp);
+    }
+    copied
+}
+
 /// Delete the files in `dir` written or touched longest ago until those
 /// left take no more than `max_bytes`. Returns how many were removed.
 /// Folders inside it are left alone.
@@ -902,6 +1020,148 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    fn age_of(path: &Path) -> Duration {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap()
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    #[test]
+    fn logos_move_to_the_new_folder_with_their_notes_and_ages() {
+        let root = temp_cache_dir();
+        let (old, new) = (root.join("cache").join("logos"), root.join("config"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("aaaa.png"), png(8)).unwrap();
+        fs::write(old.join("aaaa.src"), "http://a/logo.png").unwrap();
+        fs::write(old.join("bbbb.jpg"), b"an older build's").unwrap();
+        fs::write(old.join("ids-migrated"), "").unwrap();
+        set_age(&old.join("aaaa.png"), 20 * DAY);
+        set_age(&old.join("aaaa.src"), 20 * DAY);
+        // This build already fetched one of them again
+        fs::write(old.join("cccc.png"), b"old").unwrap();
+        fs::write(new.join("cccc.png"), b"new").unwrap();
+
+        let done = move_logos(&old, &new);
+        assert_eq!(done, LogosMoved { moved: 4, left: 0 });
+        assert!(!old.exists(), "the empty old folder is removed");
+        assert_eq!(fs::read(new.join("aaaa.png")).unwrap(), png(8));
+        assert_eq!(
+            fs::read_to_string(new.join("aaaa.src")).unwrap(),
+            "http://a/logo.png"
+        );
+        assert_eq!(fs::read(new.join("bbbb.jpg")).unwrap(), b"an older build's");
+        assert!(new.join("ids-migrated").exists());
+        assert_eq!(fs::read(new.join("cccc.png")).unwrap(), b"new");
+        // Still 20 days old: due again in 10, not in 30
+        assert!(age_of(&new.join("aaaa.png")) >= 20 * DAY);
+        assert!(age_of(&new.join("aaaa.src")) >= 20 * DAY);
+
+        // Every later start: nothing to do
+        assert_eq!(move_logos(&old, &new), LogosMoved::default());
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn a_logo_that_cant_be_moved_stays_where_it_is_for_the_next_start() {
+        let root = temp_cache_dir();
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("aaaa.png"), png(8)).unwrap();
+        // The new folder isn't there: neither a rename nor a copy works
+        let done = move_logos(&old, &new);
+        assert_eq!(done, LogosMoved { moved: 0, left: 1 });
+        assert_eq!(fs::read(old.join("aaaa.png")).unwrap(), png(8));
+        assert!(
+            !new.exists() || fs::read_dir(&new).unwrap().next().is_none(),
+            "no half-made file is left"
+        );
+
+        // The next start, with the folder there
+        fs::create_dir_all(&new).unwrap();
+        assert_eq!(move_logos(&old, &new), LogosMoved { moved: 1, left: 0 });
+        assert_eq!(fs::read(new.join("aaaa.png")).unwrap(), png(8));
+        assert!(!old.exists());
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn a_copy_to_another_disk_keeps_the_age_and_leaves_no_temp_file() {
+        let root = temp_cache_dir();
+        fs::create_dir_all(&root).unwrap();
+        let (source, target) = (root.join("from.png"), root.join("to.png"));
+        fs::write(&source, png(8)).unwrap();
+        set_age(&source, 20 * DAY);
+        assert!(copy_across(&source, &target));
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), png(8));
+        assert!(age_of(&target) >= 20 * DAY);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        // A copy that fails takes nothing away
+        fs::write(&source, png(8)).unwrap();
+        assert!(!copy_across(&source, &root.join("missing").join("to.png")));
+        assert!(source.exists());
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn the_favorites_logos_open_in_the_settings_folder_with_the_old_ones_moved_in() {
+        let root = temp_cache_dir();
+        let (config, old_cache) = (root.join("config"), root.join("cache"));
+        fs::create_dir_all(&config).unwrap();
+        // What an earlier build left: logos in the cache folder, next to
+        // the caches that stay there
+        let old = ImageCache::with_dir(old_cache.join("logos")).unwrap();
+        old.put_thumbnail("aaaa", &png(64)).unwrap();
+        old.set_source("aaaa", "http://a/logo.png");
+        fs::create_dir_all(old_cache.join("browse-logos")).unwrap();
+        fs::write(old_cache.join("browse-logos").join("x.png"), png(8)).unwrap();
+
+        let kept = ImageCache::open_kept_in(Ok(config.clone()), Ok(old_cache.clone()));
+        assert_eq!(kept.dir(), config.join("logos"));
+        assert!(kept.get("aaaa").is_some());
+        assert_eq!(kept.source("aaaa").unwrap().0, "http://a/logo.png");
+        assert!(!old_cache.join("logos").exists());
+        assert!(old_cache.join("browse-logos").join("x.png").exists());
+
+        // The next start finds them there, with no old folder to look at
+        let again = ImageCache::open_kept_in(Ok(config.clone()), Ok(old_cache));
+        assert!(again.get("aaaa").is_some());
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn logos_stay_in_the_old_folder_when_the_new_one_cant_be_made() {
+        let root = temp_cache_dir();
+        let old_cache = root.join("cache");
+        let old = ImageCache::with_dir(old_cache.join("logos")).unwrap();
+        old.put_thumbnail("aaaa", &png(64)).unwrap();
+        // A file where the settings folder should be
+        let config = root.join("config");
+        fs::write(&config, "in the way").unwrap();
+
+        let kept = ImageCache::open_kept_in(Ok(config.clone()), Ok(old_cache.clone()));
+        assert_ne!(kept.dir(), config.join("logos"));
+        // Not moved to a folder that a restart empties
+        assert!(old.get("aaaa").is_some());
+        cleanup_dir(&root);
     }
 
     #[test]
