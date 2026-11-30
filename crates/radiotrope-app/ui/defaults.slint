@@ -473,12 +473,16 @@ export global Defaults {
     out property <int> sleep-big-step-minutes: 15;
     out property <int> sleep-max-minutes: 1440;
     // Search Stations grows with the window: 700px wide and at least
-    // 640px high (less in a smaller window), up to 820 x 960px in a window
-    // 1100px wide or more
+    // 640px high (less in a smaller window), up to 960px high. A window
+    // 1100px wide or more has the side panel (248px) beside the results,
+    // in a card up to 1080px wide; with finger sizes there is no panel,
+    // and the card is 820px wide instead
     out property <length> station-browser-width: 700px;
     out property <length> station-browser-height: 640px;
     out property <length> station-browser-wide-from: 1100px;
     out property <length> station-browser-wide-width: 820px;
+    out property <length> station-browser-panel-width: 248px;
+    out property <length> station-browser-panel-card-width: 1080px;
     out property <length> station-browser-max-height: 960px;
     out property <length> dialog-width-wide: 540px;
     out property <length> statistics-width: dialog-width-wide;

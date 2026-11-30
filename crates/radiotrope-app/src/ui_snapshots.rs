@@ -129,6 +129,7 @@ impl Shot {
             self.state,
             "presets" | "bitrate" | "agent" | "interface" | "auth" | "station" | "date" | "volume"
         ) || self.state.starts_with("filter-")
+            || (self.screen == "search" && self.state.starts_with("more-"))
             || (self.screen == "search" && self.state == "sort")
             // A search result's list of streams
             || self.name == "search-streams";
@@ -574,6 +575,12 @@ const SHOTS: &[Shot] = &[
         "Connected and recently seen AI agents.",
     ),
     Shot::new(
+        "agents-bubble-one-address",
+        "bubble",
+        "agents-one-address",
+        "Two network agents on one computer, each with its own entry.",
+    ),
+    Shot::new(
         "phones-chip",
         "bubble",
         "phones-one",
@@ -607,7 +614,91 @@ const SHOTS: &[Shot] = &[
         "search-results-wide",
         "search",
         "results",
-        "Station results in a 1920 x 1080 window: the dialog grows to 820 x 960.",
+        "Station results in a 1920 x 1080 window: the dialog grows to 1080 x 960, with the side panel (Country, Genre, Sort by) beside the results. No filter set.",
+    ),
+    Shot::new(
+        "search-popular-wide",
+        "search",
+        "popular",
+        "The side panel with no name typed: Sort by offers two orders.",
+    ),
+    Shot::new(
+        "search-filtered-wide",
+        "search",
+        "filtered",
+        "The side panel with a country and a genre set from its picks: both ticked, Reset Filters beside the first heading.",
+    ),
+    Shot::new(
+        "search-filtered-other-wide",
+        "search",
+        "filtered-other",
+        "A country and a genre that are not among the five picks: each follows its picks, ticked.",
+    ),
+    Shot::new(
+        "search-sorted-wide",
+        "search",
+        "sorted",
+        "The side panel with the order changed to Name, A to Z.",
+    ),
+    Shot::new(
+        "search-side-keys-wide",
+        "search",
+        "side-keys",
+        "The side panel with the keyboard: Tab to the countries, Down to the second.",
+    ),
+    Shot::new(
+        "search-side-loading-wide",
+        "search",
+        "side-loading",
+        "The side panel while its picks load: one quiet line in each section, All countries and All genres ready.",
+    ),
+    Shot::new(
+        "search-side-error-wide",
+        "search",
+        "side-error",
+        "The side panel when its picks could not be loaded: the reason and Try Again in each section; the results are not touched.",
+    ),
+    Shot::new(
+        "search-more-country-wide",
+        "search",
+        "more-country",
+        "All countries opened from the side panel: the whole list, narrowed by typing.",
+    ),
+    Shot::new(
+        "search-results-w1100",
+        "search",
+        "results",
+        "The side panel in the narrowest window that has it, 1100 x 720.",
+    ),
+    Shot::new(
+        "search-filtered-w1100",
+        "search",
+        "filtered",
+        "1100 x 720 with a country and a genre set.",
+    ),
+    Shot::new(
+        "search-filtered-other-w1100",
+        "search",
+        "filtered-other",
+        "1100 x 720 with a country and a genre from the whole lists: two more rows, so the panel scrolls.",
+    ),
+    Shot::new(
+        "search-sorted-w1100",
+        "search",
+        "sorted",
+        "1100 x 720 with the order changed to Name, A to Z.",
+    ),
+    Shot::new(
+        "search-side-error-w1100",
+        "search",
+        "side-error",
+        "1100 x 720 when the picks could not be loaded.",
+    ),
+    Shot::new(
+        "search-more-genre-w1100",
+        "search",
+        "more-genre",
+        "1100 x 720 with All genres open, low in the panel.",
     ),
     Shot::new(
         "search-streams",
@@ -1394,6 +1485,8 @@ fn stage<W: Canvas>(
         Size::Default if shot.name.ends_with("-min") => Size::Min,
         Size::Default if shot.name.ends_with("-tall") => Size::Exact(800.0, 900.0),
         Size::Default if shot.name.ends_with("-wide") => Size::Exact(1920.0, 1080.0),
+        // The narrowest window with Search Stations' side panel
+        Size::Default if shot.name.ends_with("-w1100") => Size::Exact(1100.0, 720.0),
         // The kiosk's screen
         Size::Default if shot.name.ends_with("-touch") => Size::Exact(800.0, 480.0),
         size => size,
@@ -1473,6 +1566,13 @@ fn after_open(ui: &App, shot: &Shot) {
                 slint::platform::update_timers_and_animations();
             }
         }
+        // From the search field: its ✕, Search, then the panel's countries
+        ("search", "side-keys") => {
+            for key in [Key::Tab, Key::Tab, Key::Tab, Key::DownArrow, Key::DownArrow] {
+                press(ui, key);
+                slint::platform::update_timers_and_animations();
+            }
+        }
         // Tab to the hex field, type and press Enter
         ("accent", "hex" | "hex-invalid") => {
             for _ in 0..HEX_FIELD_TABS {
@@ -1506,7 +1606,13 @@ fn after_open(ui: &App, shot: &Shot) {
         ui.set_snapshot_favorite_menu(shot.state.into());
     }
     if shot.screen == "bubble" {
-        ui.set_snapshot_bubble(shot.state.into());
+        // Every "agents…" state opens the agents chip's bubble
+        let bubble = if shot.state.starts_with("agents") {
+            "agents"
+        } else {
+            shot.state
+        };
+        ui.set_snapshot_bubble(bubble.into());
     }
     if shot.screen == "accent" && shot.state == "white" {
         ui.set_accent_color(Color::from_rgb_u8(0xff, 0xff, 0xff));
@@ -1519,6 +1625,9 @@ fn after_open(ui: &App, shot: &Shot) {
     ui.set_snapshot_overlay(shot.state.into());
     if shot.screen == "search" && shot.state.starts_with("filter-") {
         use_filter_list(ui, shot.state);
+    }
+    if shot.screen == "search" && shot.state == "more-country" {
+        use_filter_list(ui, "filter-country");
     }
 }
 
@@ -2061,6 +2170,9 @@ fn configure(ui: &App, shot: &Shot) {
             ) {
                 ui.set_snapshot_country_flag(flag_image(Some("GB"), None));
             }
+            if shot.state == "filtered-other" {
+                ui.set_snapshot_country_flag(flag_image(Some("PT"), None));
+            }
             if shot.state.starts_with("long-filters") {
                 ui.set_snapshot_country_flag(flag_image(Some("AE"), None));
             }
@@ -2076,19 +2188,43 @@ fn configure(ui: &App, shot: &Shot) {
                     | "osk"
                     | "streams"
                     | "sort"
+                    | "sorted"
+                    | "filtered-other"
             ) || shot.state.starts_with("filter-")
+                || shot.state.starts_with("side-")
+                || shot.state.starts_with("more-")
                 || shot.state.starts_with("long-filters")
             {
                 set_results(ui);
             }
             // A name alone finds more than one page
-            if matches!(shot.state, "results" | "popular" | "sort") {
+            if matches!(shot.state, "results" | "popular" | "sort" | "sorted")
+                || shot.state.starts_with("side-")
+                || shot.state.starts_with("more-")
+            {
                 ui.set_has_more(true);
             }
             if shot.state == "no-logos" {
                 ui.set_browse_logos(ModelRc::default());
             }
             install_filter_lists(ui);
+            // The side panel's picks on their way, or not to be had
+            if shot.state == "side-loading" {
+                let ui_weak = ui.as_weak();
+                ui.on_load_top_filters(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_top_filters_loading(true);
+                    }
+                });
+            }
+            if shot.state == "side-error" {
+                let ui_weak = ui.as_weak();
+                ui.on_load_top_filters(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_top_filters_error("The station directory did not respond.".into());
+                    }
+                });
+            }
             if shot.name == "search-undo" {
                 ui.set_favorite_undo(1);
             }
@@ -2205,6 +2341,16 @@ fn configure(ui: &App, shot: &Shot) {
                         connected: false,
                     },
                 ]));
+            } else if shot.state == "agents-one-address" {
+                // As the server counts them: two 2026-07-28 clients, which
+                // have no sessions, calling from one address
+                let presence = crate::mcp::presence::Presence::default();
+                let ip = LAN_IP.parse().expect("an address");
+                presence.client_seen(ip, "claude-code");
+                presence.client_seen(ip, "codex-mcp-client");
+                let rows = crate::agents_ui::agent_rows(&presence);
+                ui.set_agent_count(rows.len() as i32);
+                ui.set_agent_list(model(rows));
             } else if shot.state == "phones-one" {
                 ui.set_remote_phones(model([ConnectedPhone {
                     name: "Maya's phone".into(),
@@ -2527,6 +2673,15 @@ fn install_filter_lists(ui: &App) {
         let Some(ui) = ui_weak.upgrade() else { return };
         crate::browse_ui::keep_filter_entries(&kind, filter_list(&kind));
         crate::browse_ui::show_filter_entries(&ui);
+    });
+    // The side panel's picks come from both lists
+    let ui_weak = ui.as_weak();
+    ui.on_load_top_filters(move || {
+        let Some(ui) = ui_weak.upgrade() else { return };
+        for kind in ["country", "genre"] {
+            crate::browse_ui::keep_filter_entries(kind, filter_list(kind));
+        }
+        crate::browse_ui::show_top_filters(&ui);
     });
 }
 

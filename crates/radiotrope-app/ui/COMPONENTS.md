@@ -87,7 +87,8 @@ dialogs.
 | `InfoTip` | Short help text shown via keyboard, hover, or tap and confined to the dialog body. |
 | `PopupBounds` | Window-space limits for an anchored popup or help bubble: the dialog body, plus the window's top and bottom for dropdown lists. |
 | `Dropdown` | A single selection with a checked choice, an anchored scrollable popup, and keyboard navigation. The list opens downward, may cover the dialog footer, shows whole rows, and opens upward only when fewer than four rows fit below. `compact` makes the field a pill as wide as its text; `touch` makes the field and the rows 44px. |
-| `FilterDropdown` (filter-dropdown.slint) | A choice from a long list that typing narrows (a country, a genre), with a ✕ to clear it. `compact` makes it a pill for a row of filters, tinted while set; `touch` makes the field, its ✕ and the rows 44px targets. |
+| `FilterDropdown` (filter-dropdown.slint) | A choice from a long list that typing narrows (a country, a genre), with a ✕ to clear it. `compact` makes it a pill for a row of filters, tinted while set; `touch` makes the field, its ✕ and the rows 44px targets; `as-row` makes it a plain row that opens the whole list, under a `FilterPicks`. |
+| `FilterPicks`, `FilterRow` (filter-dropdown.slint) | A short list of countries, genres or orders that is always in view, to pick one from: the dropdown's rows with the one in force ticked, and `extra` for a choice that is not among them. One Tab stop; the arrows move, Enter or Space picks. Search Stations' side panel in a wide window. |
 | `ChoiceRow` | A menu item or stacked choice with an optional icon, trailing text, and check slot. |
 | `MenuSeparator` | The line between related groups of menu rows. |
 | `Chip`, `ChipVariant` | Compact neutral, accent, danger, success, or warning status. Set `clickable` (adds a thin edge) or `closable` for interactive status. |

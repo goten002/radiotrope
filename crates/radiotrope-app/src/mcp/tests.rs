@@ -1466,3 +1466,389 @@ async fn the_sleep_timer_tool_sets_and_clears_it() {
     let bad = s.call("set_sleep_timer", json!({"minutes": 5000})).await;
     assert_eq!(bad["isError"], true);
 }
+
+// ---------------------------------------------------------------------------
+// MCP 2026-07-28 ("MCP 2") on the wire
+//
+// rmcp gives these answers; the tests hold it to them, so an rmcp update that
+// changes one is caught here. The same checks over HTTP are in network.rs.
+// ---------------------------------------------------------------------------
+
+/// Every protocol version the server speaks: four with the handshake, and
+/// the stateless one
+const VERSIONS: [&str; 5] = [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    MODERN,
+];
+
+impl Session {
+    /// The next message, or `None` if the server says nothing for `within`
+    async fn read_within(&mut self, within: Duration) -> Option<Value> {
+        match tokio::time::timeout(within, self.lines.next_line()).await {
+            Ok(line) => Some(serde_json::from_str(&line.unwrap().expect("server closed")).unwrap()),
+            Err(_) => None,
+        }
+    }
+
+    /// A request the way a 2026-07-28 client sends it: no handshake before
+    /// it, its version and name inside it
+    async fn modern(&mut self, method: &str, mut params: Value) -> Value {
+        params["_meta"] = modern_meta();
+        self.request(method, params).await
+    }
+}
+
+fn tool_names(list: &Value) -> Vec<&str> {
+    list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_modern_client_gets_the_versions_the_tools_in_order_and_cache_hints() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let discover = s.modern("server/discover", json!({})).await;
+    let result = &discover["result"];
+    assert_eq!(result["supportedVersions"], json!(VERSIONS));
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "radiotrope"
+    );
+    assert!(result["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("never change or read the player's settings"));
+    // Both hints are required on discover and on lists
+    // Neither changes while the player runs: good for five minutes
+    assert_eq!(result["ttlMs"], 300_000, "{result}");
+    assert!(result["cacheScope"].is_string(), "{result}");
+
+    let list = s.modern("tools/list", json!({})).await;
+    let names = tool_names(&list);
+    assert_eq!(names.len(), 24);
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "tools are listed in a fixed order");
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert_eq!(list["result"]["ttlMs"], 300_000, "{list}");
+    // The list holds nothing personal: any client may keep it
+    assert_eq!(list["result"]["cacheScope"], "public");
+
+    let status = s
+        .modern("tools/call", json!({"name": "get_status", "arguments": {}}))
+        .await;
+    assert_eq!(status["result"]["resultType"], "complete");
+    assert_eq!(status["result"]["structuredContent"]["playback"], "stopped");
+}
+
+#[tokio::test]
+async fn a_modern_connection_outlives_notifications_and_methods_it_does_not_have() {
+    let mut s = Session::start(Duration::ZERO).await;
+    s.modern("server/discover", json!({})).await;
+    s.modern("tools/list", json!({})).await;
+    // A notification gets no reply and ends nothing. (It needs a request
+    // other than discover before it: until one has come, rmcp 3.12 hasn't
+    // settled which kind of client this is and closes the connection on a
+    // notification, rust-sdk issue #1505. No notification of 2026-07-28
+    // has a reason to come that early.)
+    s.send(
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                  "params": {"requestId": 99, "_meta": modern_meta()}}),
+    )
+    .await;
+    let stop = s
+        .modern("tools/call", json!({"name": "stop", "arguments": {}}))
+        .await;
+    assert_eq!(stop["result"]["isError"], false, "{stop}");
+
+    // Gone from the protocol (ping, logging), or never ours (prompts,
+    // subscriptions): not found, and the connection carries on
+    for (method, params) in [
+        ("ping", json!({})),
+        ("logging/setLevel", json!({"level": "debug"})),
+        ("prompts/list", json!({})),
+        (
+            "subscriptions/listen",
+            json!({"notifications": {"toolsListChanged": true}}),
+        ),
+    ] {
+        let reply = s.modern(method, params).await;
+        assert_eq!(reply["error"]["code"], -32601, "{method}: {reply}");
+    }
+    let again = s.modern("server/discover", json!({})).await;
+    assert!(again["result"]["supportedVersions"].is_array(), "{again}");
+}
+
+#[tokio::test]
+async fn a_version_we_do_not_speak_is_refused_with_the_ones_we_do() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let mut meta = modern_meta();
+    meta["io.modelcontextprotocol/protocolVersion"] = json!("1900-01-01");
+    let refused = s.request("tools/list", json!({"_meta": meta})).await;
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(refused["error"]["data"]["requested"], "1900-01-01");
+    assert_eq!(refused["error"]["data"]["supported"], json!(VERSIONS));
+    // The client picks one from the list and goes on
+    let list = s.modern("tools/list", json!({})).await;
+    assert_eq!(tool_names(&list).len(), 24);
+}
+
+#[tokio::test]
+async fn a_request_with_neither_a_handshake_nor_its_version_is_refused() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let refused = s.request("tools/list", json!({})).await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("protocolVersion"),
+        "{refused}"
+    );
+}
+
+/// What a client that speaks both does with an old server: it tries
+/// `server/discover`, then opens with the handshake. Ours must allow that
+/// order too.
+#[tokio::test]
+async fn a_client_that_discovered_can_still_open_with_the_handshake() {
+    let mut s = Session::start(Duration::ZERO).await;
+    s.modern("server/discover", json!({})).await;
+    let init = s.legacy_handshake("2025-11-25").await;
+    assert_eq!(init["protocolVersion"], "2025-11-25");
+    let list = s.request("tools/list", json!({})).await;
+    assert_eq!(tool_names(&list).len(), 24);
+
+    // The handshake can't pick the stateless version: it gets the newest
+    // one that has a handshake
+    let mut s = Session::start(Duration::ZERO).await;
+    let init = s.legacy_handshake(MODERN).await;
+    assert_eq!(init["protocolVersion"], "2025-11-25");
+}
+
+/// VS Code and Gemini CLI still open with the handshake: every older
+/// version keeps working, in the shape it always had
+#[tokio::test]
+async fn every_older_version_keeps_its_handshake_and_its_plain_answers() {
+    for version in &VERSIONS[..4] {
+        let mut s = Session::start(Duration::ZERO).await;
+        let init = s.legacy_handshake(version).await;
+        assert_eq!(init["protocolVersion"], *version);
+        assert_allowed_capabilities(&init["capabilities"]);
+
+        let list = s.request("tools/list", json!({})).await;
+        assert_eq!(tool_names(&list).len(), 24, "{version}");
+        // Nothing of 2026-07-28 goes to a client that doesn't know it
+        for field in ["resultType", "ttlMs", "cacheScope"] {
+            assert!(list["result"].get(field).is_none(), "{version}: {field}");
+        }
+        let status = s.call("get_status", json!({})).await;
+        assert!(status.get("resultType").is_none(), "{version}: {status}");
+        assert_eq!(status["structuredContent"]["playback"], "stopped");
+        let pong = s.request("ping", json!({})).await;
+        assert_eq!(pong["result"], json!({}), "{version}");
+    }
+}
+
+/// The one extension the settings rule allows: an MCP Apps widget
+const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
+
+/// The capabilities the settings rule allows (see `get_info` in server.rs):
+/// tools; and, for an MCP Apps widget only, resources and the UI extension
+pub(super) fn assert_allowed_capabilities(capabilities: &Value) {
+    let capabilities = capabilities.as_object().expect("capabilities");
+    assert!(capabilities.contains_key("tools"), "{capabilities:?}");
+    for (name, value) in capabilities {
+        match name.as_str() {
+            "tools" => {}
+            // Read-only: nothing to subscribe to, so no setting can be
+            // watched either
+            "resources" => assert_ne!(value["subscribe"], true, "{value}"),
+            "extensions" => {
+                for extension in value.as_object().expect("extensions").keys() {
+                    assert_eq!(extension, UI_EXTENSION, "only the widget's extension");
+                }
+            }
+            other => panic!("the server must not offer {other:?}: see the rule in server.rs"),
+        }
+    }
+}
+
+/// Words that would name a setting or the consent in a tool's or a
+/// resource's name
+const SETTINGS_WORDS: [&str; 7] = [
+    "setting",
+    "config",
+    "preference",
+    "equalizer",
+    "filter",
+    "consent",
+    "play_count",
+];
+
+/// The settings rule, on the wire (see `get_info` in server.rs): the server
+/// offers tools and, at most, an MCP Apps widget. No elicitation, no
+/// sampling, no prompts or subscriptions, and no tool or resource that reads
+/// or changes a setting or touches the Report Play Count consent.
+///
+/// If this fails after a change, don't loosen it before reading the rule:
+/// the player's settings and that consent are the user's, given in the
+/// window, never through an agent.
+#[tokio::test]
+async fn the_server_offers_tools_and_at_most_a_widget() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let discover = s.modern("server/discover", json!({})).await;
+    assert_allowed_capabilities(&discover["result"]["capabilities"]);
+
+    let list = s.modern("tools/list", json!({})).await;
+    // No tool argument travels in an HTTP header, where the network sees it
+    assert!(!list.to_string().contains("x-mcp-header"));
+    for name in tool_names(&list) {
+        for word in SETTINGS_WORDS {
+            // search_stations filters stations; its name has no such word
+            assert!(!name.contains(word), "{name} names {word:?}");
+        }
+    }
+
+    // Resources, if there are any, are the widget's pages and nothing else:
+    // `ui://` addresses holding HTML. No templates, since a template's
+    // address is made up by the caller.
+    let resources = s.modern("resources/list", json!({})).await;
+    if resources["error"]["code"] != -32601 {
+        for resource in resources["result"]["resources"]
+            .as_array()
+            .expect("resources")
+        {
+            let uri = resource["uri"].as_str().unwrap_or_default();
+            assert!(uri.starts_with("ui://"), "{uri} is not a widget page");
+            let mime = resource["mimeType"].as_str().unwrap_or_default();
+            assert!(mime.starts_with("text/html"), "{uri} is {mime:?}, not HTML");
+            let described = resource.to_string().to_lowercase();
+            for word in SETTINGS_WORDS {
+                assert!(!described.contains(word), "{uri} names {word:?}");
+            }
+        }
+    }
+    let templates = s.modern("resources/templates/list", json!({})).await;
+    if templates["error"]["code"] != -32601 {
+        assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+    }
+    // Nothing answers for an address that isn't a widget page
+    for uri in [
+        "radiotrope://settings",
+        "radiotrope://config",
+        "file:///config.json",
+    ] {
+        let read = s.modern("resources/read", json!({"uri": uri})).await;
+        assert!(read["error"].is_object(), "{uri} can be read: {read}");
+    }
+    let prompts = s.modern("prompts/list", json!({})).await;
+    assert_eq!(prompts["error"]["code"], -32601, "{prompts}");
+
+    // An answer is an answer: no tool asks the user anything through the
+    // agent (`input_required`). The play tools are where one would be
+    // tempted ("turn on Report Play Count?").
+    for (tool, arguments) in [
+        (
+            "play_url",
+            json!({"url": "http://jazz.test/stream", "wait_seconds": 0}),
+        ),
+        ("play_station", json!({"id": "jazz-id", "wait_seconds": 0})),
+        ("start_recording", json!({})),
+    ] {
+        let reply = s
+            .modern("tools/call", json!({"name": tool, "arguments": arguments}))
+            .await;
+        assert_eq!(reply["result"]["resultType"], "complete", "{tool}: {reply}");
+    }
+
+    let mut s = Session::start(Duration::ZERO).await;
+    let init = s.legacy_handshake("2025-11-25").await;
+    assert_allowed_capabilities(&init["capabilities"]);
+    let prompts = s.request("prompts/list", json!({})).await;
+    assert_eq!(prompts["error"]["code"], -32601, "{prompts}");
+    s.call(
+        "play_url",
+        json!({"url": "http://jazz.test/stream", "wait_seconds": 0}),
+    )
+    .await;
+    // The server asks the client for nothing: after all of the above, not
+    // one request (elicitation, sampling, roots) has come the other way
+    assert!(s.read_within(Duration::from_millis(200)).await.is_none());
+}
+
+/// Today there is no widget yet, so the server offers tools alone. The
+/// worker who adds the widget changes this one; the rule above stays.
+#[tokio::test]
+async fn until_there_is_a_widget_the_capabilities_are_tools_alone() {
+    let mut s = Session::start(Duration::ZERO).await;
+    let discover = s.modern("server/discover", json!({})).await;
+    assert_eq!(discover["result"]["capabilities"], json!({"tools": {}}));
+}
+
+/// A play tool waits for the station, up to 30 s. A client that cancels the
+/// call ends the wait at once; the station it started carries on.
+#[tokio::test]
+async fn a_cancelled_play_stops_waiting_at_once() {
+    for modern in [false, true] {
+        let mut s = Session::start(Duration::ZERO).await;
+        if !modern {
+            s.legacy_handshake("2025-11-25").await;
+        }
+        let with_meta = |mut params: Value| {
+            if modern {
+                params["_meta"] = modern_meta();
+            }
+            params
+        };
+        s.send(json!({"jsonrpc": "2.0", "id": 70, "method": "tools/call",
+            "params": with_meta(json!({"name": "play_url",
+                "arguments": {"url": "http://slow.test/stream", "wait_seconds": 30}}))}))
+            .await;
+        // The player gets the station and is slow with it. The call holds
+        // the other end of `taken` for as long as it waits.
+        let asked = std::time::Instant::now();
+        let taken = loop {
+            match s.commands.try_recv() {
+                Ok(AppCommand::Play { taken, .. }) => break taken.unwrap(),
+                Ok(_) => panic!("not a play"),
+                Err(_) => {
+                    assert!(asked.elapsed() < Duration::from_secs(5), "no play");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        assert!(s.read_within(Duration::from_millis(300)).await.is_none());
+        assert!(!taken.is_closed(), "the call must be waiting");
+
+        s.send(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": with_meta(json!({"requestId": 70, "reason": "the user moved on"}))}),
+        )
+        .await;
+        let cancelled = std::time::Instant::now();
+        while !taken.is_closed() {
+            assert!(
+                cancelled.elapsed() < Duration::from_secs(2),
+                "still waiting after the cancel (modern: {modern})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A cancelled call gets no answer (`request` checks the next reply
+        // is its own), and the connection carries on
+        let status = s
+            .request(
+                "tools/call",
+                with_meta(json!({"name": "get_status", "arguments": {}})),
+            )
+            .await;
+        assert_eq!(status["result"]["isError"], false, "{status}");
+    }
+}
