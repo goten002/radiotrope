@@ -588,6 +588,13 @@ fn measure_soak() {
         search.close();
         search.frames_for(Duration::from_millis(200));
         search.reopen();
+        // The test directory's own log is not the app's memory
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         rounds += 1;
         let minute = start.elapsed().as_secs() / 60;
         if minute > noted {
