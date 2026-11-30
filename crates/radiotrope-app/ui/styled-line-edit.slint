@@ -14,9 +14,15 @@ export component StyledLineEdit inherits Rectangle {
     in property <bool> clearable: false;
     // The text field has keyboard focus
     out property <bool> has-focus: input.has-focus;
+    // For an on-screen keyboard (the kiosk), which types at the end: a tap
+    // on the text puts the caret at its end and raises `tapped`, rather
+    // than placing the caret or selecting. Focus by Tab or from code
+    // raises nothing.
+    in property <bool> tap-to-type: false;
     callback accepted(string);
     callback edited(string);
     callback cleared();
+    callback tapped();
 
     // Where the text starts: as in the dropdowns and the read-only boxes
     // (Address, Command), so text in a column of controls lines up
@@ -110,6 +116,16 @@ export component StyledLineEdit inherits Rectangle {
             }
             accepted => { root.accepted(root.text); }
             edited => { root.edited(root.text); }
+        }
+    }
+
+    if root.tap-to-type && root.enabled: TouchArea {
+        // Not over the ✕, which still clears
+        width: root.show-clear ? root.width - root.clear-size - root.clear-inset : root.width;
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            root.focus-input();
+            root.tapped();
         }
     }
 
