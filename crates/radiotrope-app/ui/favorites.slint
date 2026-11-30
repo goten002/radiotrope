@@ -1038,13 +1038,13 @@ export component Favorites inherits Rectangle {
     if favorites.length == 0: empty-scroll := Flickable {
         y: 0;
         height: root.height - (root.can-undo ? root.undo-room : 0px);
-        viewport-width: self.width;
-        viewport-height: max(self.height, empty-state.min-height);
-        interactive: self.viewport-height > self.height;
+        content-width: self.width;
+        content-height: max(self.height, empty-state.min-height);
+        interactive: self.content-height > self.height;
 
         empty-state := VerticalLayout {
-            width: empty-scroll.viewport-width;
-            height: empty-scroll.viewport-height;
+            width: empty-scroll.content-width;
+            height: empty-scroll.content-height;
             padding: Theme.space-16;
             spacing: Theme.space-8;
             alignment: center;

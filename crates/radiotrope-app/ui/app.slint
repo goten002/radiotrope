@@ -38,9 +38,10 @@ export { AboutInfo, Updates, StatsData, StreamHealth, Defaults, ViewOptions, Tex
 // Hands the window's corner shape to Theme.round-surfaces: a global
 // property can't take a binding from the window, but one linked to it
 // here can (a `changed` handler would miss what Rust sets before the
-// event loop runs)
+// event loop runs). `in-out`, as the property it is linked to: the two are
+// one property, so a plain `in` here would say less than what it is.
 component SurfaceCorners {
-    in property <bool> round <=> Theme.round-surfaces;
+    in-out property <bool> round <=> Theme.round-surfaces;
 }
 
 // A PlatformWindow is a Window; on macOS it has the system's menu bar
