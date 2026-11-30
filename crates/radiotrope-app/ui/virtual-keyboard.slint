@@ -72,7 +72,13 @@ component KeyButton inherits Rectangle {
 // rows of keys, the gaps between them and the padding (VirtualKeyboard's
 // layout below)
 export global KeyboardSize {
-    out property <length> height: 4 * Theme.control-touch + 3 * 5px + 2 * 6px;
+    // A screen 480 px high or less (the window sets it): the rows of keys
+    // stand closer and the padding is thinner, so what is typed into has
+    // more room. The keys keep their 44 px.
+    in-out property <bool> compact: false;
+    out property <length> row-gap: self.compact ? 2px : 5px;
+    out property <length> padding: self.compact ? 3px : 6px;
+    out property <length> height: 4 * Theme.control-touch + 3 * self.row-gap + 2 * self.padding;
 }
 
 export component VirtualKeyboard inherits Rectangle {
@@ -86,6 +92,13 @@ export component VirtualKeyboard inherits Rectangle {
     callback submitted(string);
     callback backspace();
     callback hide-requested();
+    // A swipe down over the keys puts it away too, where it can hide
+
+    // Set when the text changes rather than bound to it, so Done is not
+    // drawn again on every key
+    property <bool> long-enough: self.min-length <= 0;
+    changed text => { self.long-enough = self.text.character-count >= self.min-length; }
+    init => { self.long-enough = self.text.character-count >= self.min-length; }
 
     property <bool> shift: false;
     property <bool> symbols: false;
@@ -113,93 +126,105 @@ export component VirtualKeyboard inherits Rectangle {
     height: layout.preferred-height;
     background: Theme.panel;
 
-    layout := VerticalLayout {
-        padding: 6px;
-        spacing: 5px;
-
-        HorizontalLayout {
-            spacing: 5px;
-            for key in root.row1: KeyButton {
-                key: key;
-                pressed => { root.type(self.key); }
+    swipe := SwipeGestureHandler {
+        handle-swipe-down: root.can-hide;
+        swiped => {
+            if self.current-position.y - self.pressed-position.y > 24px {
+                root.hide-requested();
             }
         }
 
-        HorizontalLayout {
-            spacing: 5px;
-            // The home row sits in by half a key, as on a real keyboard
-            if !root.symbols: Rectangle { width: 36px; }
-            for key in root.row2: KeyButton {
-                key: key;
-                pressed => { root.type(self.key); }
-            }
-            if !root.symbols: Rectangle { width: 36px; }
-        }
+        layout := VerticalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            padding-top: KeyboardSize.padding;
+            padding-bottom: KeyboardSize.padding;
+            spacing: KeyboardSize.row-gap;
 
-        HorizontalLayout {
-            spacing: 5px;
-            KeyButton {
-                key: "⇧";
-                spoken: "Shift";
-                text-size: 20px;
-                text-color: Theme.text-secondary;
-                latched: root.shift;
-                horizontal-stretch: 0;
-                width: 80px;
-                pressed => { root.shift = !root.shift; }
-            }
-            for key in root.row3: KeyButton {
-                key: key;
-                pressed => { root.type(self.key); }
-            }
-            KeyButton {
-                key: "⌫";
-                spoken: "Backspace";
-                text-size: 20px;
-                text-color: Theme.text-secondary;
-                horizontal-stretch: 0;
-                width: 80px;
-                pressed => { root.backspace(); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 5px;
-            if root.can-hide: KeyButton {
-                icon: @image-url("icons/keyboard-hide.svg");
-                spoken: "Hide keyboard";
-                text-color: Theme.text-secondary;
-                horizontal-stretch: 0;
-                width: 64px;
-                pressed => { root.hide-requested(); }
-            }
-            KeyButton {
-                key: root.symbols ? "ABC" : "?123";
-                spoken: root.symbols ? "Letters" : "Symbols";
-                text-size: Theme.font-lg;
-                text-color: Theme.text-secondary;
-                horizontal-stretch: 0;
-                width: 96px;
-                pressed => {
-                    root.symbols = !root.symbols;
-                    root.shift = false;
+            HorizontalLayout {
+                spacing: 5px;
+                for key in root.row1: KeyButton {
+                    key: key;
+                    pressed => { root.type(self.key); }
                 }
             }
-            KeyButton {
-                key: "space";
-                spoken: "Space";
-                text-size: Theme.font-base;
-                text-color: Theme.text-secondary;
-                pressed => { root.type(" "); }
+
+            HorizontalLayout {
+                spacing: 5px;
+                // The home row sits in by half a key, as on a real keyboard
+                if !root.symbols: Rectangle { width: 36px; }
+                for key in root.row2: KeyButton {
+                    key: key;
+                    pressed => { root.type(self.key); }
+                }
+                if !root.symbols: Rectangle { width: 36px; }
             }
-            KeyButton {
-                key: root.done-label;
-                accent: true;
-                text-size: Theme.font-xl;
-                horizontal-stretch: 0;
-                width: 140px;
-                enabled: root.text.character-count >= root.min-length;
-                pressed => { root.submitted(root.text); }
+
+            HorizontalLayout {
+                spacing: 5px;
+                KeyButton {
+                    key: "⇧";
+                    spoken: "Shift";
+                    text-size: 20px;
+                    text-color: Theme.text-secondary;
+                    latched: root.shift;
+                    horizontal-stretch: 0;
+                    width: 80px;
+                    pressed => { root.shift = !root.shift; }
+                }
+                for key in root.row3: KeyButton {
+                    key: key;
+                    pressed => { root.type(self.key); }
+                }
+                KeyButton {
+                    key: "⌫";
+                    spoken: "Backspace";
+                    text-size: 20px;
+                    text-color: Theme.text-secondary;
+                    horizontal-stretch: 0;
+                    width: 80px;
+                    pressed => { root.backspace(); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 5px;
+                if root.can-hide: KeyButton {
+                    icon: @image-url("icons/keyboard-hide.svg");
+                    spoken: "Hide keyboard";
+                    text-color: Theme.text-secondary;
+                    horizontal-stretch: 0;
+                    width: 64px;
+                    pressed => { root.hide-requested(); }
+                }
+                KeyButton {
+                    key: root.symbols ? "ABC" : "?123";
+                    spoken: root.symbols ? "Letters" : "Symbols";
+                    text-size: Theme.font-lg;
+                    text-color: Theme.text-secondary;
+                    horizontal-stretch: 0;
+                    width: 96px;
+                    pressed => {
+                        root.symbols = !root.symbols;
+                        root.shift = false;
+                    }
+                }
+                KeyButton {
+                    key: "space";
+                    spoken: "Space";
+                    text-size: Theme.font-base;
+                    text-color: Theme.text-secondary;
+                    pressed => { root.type(" "); }
+                }
+                KeyButton {
+                    key: root.done-label;
+                    accent: true;
+                    text-size: Theme.font-xl;
+                    horizontal-stretch: 0;
+                    width: 140px;
+                    enabled: root.long-enough;
+                    pressed => { root.submitted(root.text); }
+                }
             }
         }
     }

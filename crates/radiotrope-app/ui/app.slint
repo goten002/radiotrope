@@ -29,6 +29,7 @@ import { Updates } from "updates.slint";
 import { QuitDialog } from "dialogs/quit.slint";
 import { ReportPlaysDialog } from "dialogs/report-plays.slint";
 import { TextUtil, AgentsBubble, AgentRow, Motion } from "components.slint";
+import { KeyboardSize } from "virtual-keyboard.slint";
 import { VizData, VizStyle, VizHint } from "visualization.slint";
 export { FavoritesFind, StreamEdit }
 export { HexColor } from "dialogs/accent-color.slint";
@@ -468,6 +469,27 @@ export component App inherits PlatformWindow {
     out property <int> browse-visible-count: browser-dialog.visible-count;
     callback browse-rows-changed();
     callback browse-closed();
+    callback browse-opened();
+    // What is typed in the search field and the filters in force (codes)
+    in-out property <string> browse-query <=> browser-dialog.search-query;
+    in-out property <string> browse-country <=> browser-dialog.country-code;
+    in-out property <string> browse-genre <=> browser-dialog.genre-code;
+
+    // Search Stations opens as it was left in this session: the text, the
+    // filters, the list and its place. The first time, on the most played
+    // stations.
+    // A screen as low as the kiosk's small ones: the on-screen keyboard
+    // stands closer
+    property <bool> low-window: root.height <= 480px;
+    changed low-window => { KeyboardSize.compact = self.low-window; }
+    init => { KeyboardSize.compact = self.low-window; }
+
+    public function open-search() {
+        if browser-dialog.search-results.length == 0 && !browser-dialog.search-loading {
+            browser-dialog.run-search();
+        }
+        browser-dialog.show-dialog = true;
+    }
     // Try the station browser's failed request again
     callback retry-browse();
     // Star on a search result: add it to favorites or remove it
@@ -702,14 +724,7 @@ export component App inherits PlatformWindow {
                         open-network-stream => {
                             stream-dialog.show-dialog = true;
                         }
-                        open-station-search => {
-                            // Keep the last search and filters when reopening;
-                            // load the most played stations on first open
-                            if browser-dialog.search-results.length == 0 && !browser-dialog.search-loading {
-                                browser-dialog.run-search();
-                            }
-                            browser-dialog.show-dialog = true;
-                        }
+                        open-station-search => { root.open-search(); }
                         has-favorites: root.favorites-list.length > 0;
                         find-favorites => { favorites.open-find(); }
                         export-favorites => { root.export-favorites(); }
@@ -914,6 +929,7 @@ export component App inherits PlatformWindow {
                 stream-picked(row, stream) => { root.pick-browse-stream(row, stream); }
                 visible-rows-changed() => { root.browse-rows-changed(); }
                 closed() => { root.browse-closed(); }
+                opened() => { root.browse-opened(); }
             }
 
             edit-dialog := EditFavoriteDialog {

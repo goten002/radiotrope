@@ -409,7 +409,11 @@ export component StationBrowserDialog inherits Rectangle {
     callback sort-order-changed(string);
     // Without a name the most played come first either way, so the list
     // offers "Most played" only while one is typed
-    property <bool> named: root.search-query != "";
+    // Set when the text changes rather than bound to it: a binding would
+    // have everything that reads it (the order's pill, the panel's list,
+    // the Search button) drawn again on every key typed
+    property <bool> named;
+    changed search-query => { self.named = self.search-query != ""; }
     property <[string]> sort-labels: root.named
         ? ["Best match", "Name, A to Z", "Most played"] : ["Best match", "Name, A to Z"];
     // The row of that list the pill shows: follows the order and the name
@@ -633,6 +637,9 @@ export component StationBrowserDialog inherits Rectangle {
     property <bool> keyboard-open: false;
     property <bool> keyboard-shown: root.touch && root.keyboard-open;
     changed show-dialog => {
+        if self.show-dialog {
+            root.opened();
+        }
         if !self.show-dialog {
             root.keyboard-open = false;
             root.streams-row = -1;
@@ -658,6 +665,8 @@ export component StationBrowserDialog inherits Rectangle {
     callback visible-rows-changed();
     // The dialog closed: its logos can be let go
     callback closed();
+    // It opened, on the list it had (a list kept long is asked for again)
+    callback opened();
 
     function show-rows(first: int, count: int) {
         root.visible-first = first;
@@ -785,6 +794,7 @@ export component StationBrowserDialog inherits Rectangle {
         if detail == "sorted" {
             root.sort-order = "name";
         }
+        root.named = root.search-query != "";
         root.sort-shown = root.sort-row();
         root.show-dialog = true;
         root.keyboard-open = detail == "osk";
@@ -830,8 +840,12 @@ export component StationBrowserDialog inherits Rectangle {
         // Ends a little above the on-screen keyboard while it is up (from
         // the top: a shorter shell would otherwise be centred)
         y: 0;
-        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.space-6 : root.height;
+        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.viewport-inset - 2px : root.height;
         title: "Search Stations";
+        // With the keyboard up the title and the pills fold away and the
+        // search field stands at the top, so the results have the room
+        title-folded: root.keyboard-shown;
+        content-padding: root.keyboard-shown ? Theme.space-8 : Theme.dialog-padding;
         // The card grows with the window, so a big one shows more stations
         card-width: root.wide ? Defaults.station-browser-panel-card-width
             : root.width >= Defaults.station-browser-wide-from
@@ -916,7 +930,7 @@ export component StationBrowserDialog inherits Rectangle {
             AccentButton {
                 label: "Search";
                 height: root.field-height;
-                enabled: root.search-query != "";
+                enabled: root.named;
                 clicked => {
                     if root.search-query != "" {
                         root.run-search();
@@ -932,9 +946,8 @@ export component StationBrowserDialog inherits Rectangle {
         // (a drag, the wheel, or Tab to a pill); the count stays put.
         // A wide window has the side panel instead. Not while the
         // on-screen keyboard is up either: the results keep the room
-        if !root.wide: HorizontalLayout {
-            height: root.keyboard-shown ? 0px : root.pill-height;
-            visible: !root.keyboard-shown;
+        if !root.wide && !root.keyboard-shown: HorizontalLayout {
+            height: root.pill-height;
 
             TouchArea {
                 horizontal-stretch: 1;

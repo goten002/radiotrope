@@ -257,9 +257,23 @@ struct Search {
     time: Rc<Cell<Duration>>,
     jobs: Jobs,
     directory: Directory,
+    /// What the last frame drew again: the box around it, in pixels.
+    /// `None` when nothing was drawn.
+    drawn: Option<Drawn>,
     /// The logo caches' folder, removed at the end
     folder: std::path::PathBuf,
     _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+/// The part of the window a frame drew again
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drawn {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    /// Pixels drawn (the parts of the box that changed)
+    pixels: u32,
 }
 
 /// What one frame cost the window's thread
@@ -285,6 +299,16 @@ impl Search {
     /// The window showing `shot` (one of the snapshot tool's), then wired
     /// to the directory. `keep_buffer`: draw only what changed.
     fn open(shot: &str, options: Options, keep_buffer: bool) -> Self {
+        Self::open_with(shot, options, keep_buffer, &Default::default())
+    }
+
+    /// The same, with the settings the app was started with
+    fn open_with(
+        shot: &str,
+        options: Options,
+        keep_buffer: bool,
+        settings: &radiotrope_app::data::settings::Settings,
+    ) -> Self {
         let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let platform = HeadlessPlatform {
             keep_buffer,
@@ -323,7 +347,7 @@ impl Search {
             &ui,
             &ctx,
             Arc::new(BrowseLogos::with_cache(cache("browse"))),
-            &Default::default(),
+            settings,
         );
         // The directory's own lists, not the snapshot tool's
         crate::browse_ui::forget_filter_entries();
@@ -340,6 +364,7 @@ impl Search {
             time,
             jobs,
             directory,
+            drawn: None,
             folder,
             _one_at_a_time: one_at_a_time,
         };
@@ -364,9 +389,22 @@ impl Search {
         let after_update = Instant::now();
         let stride = self.pixels.width() as usize;
         let pixels = &mut self.pixels;
+        let mut drawn = None;
         self.window.draw_if_needed(|renderer| {
-            renderer.render(pixels.make_mut_slice(), stride);
+            let region = renderer.render(pixels.make_mut_slice(), stride);
+            let (at, size) = (region.bounding_box_origin(), region.bounding_box_size());
+            drawn = Some(Drawn {
+                x: at.x,
+                y: at.y,
+                width: size.width,
+                height: size.height,
+                pixels: region
+                    .iter()
+                    .map(|(_, part)| part.width * part.height)
+                    .sum(),
+            });
         });
+        self.drawn = drawn;
         Frame {
             jobs,
             update: after_update - after_jobs,
@@ -454,9 +492,9 @@ impl Search {
         assert!(!self.ui.get_dialog_open(), "Esc closed the dialog");
     }
 
+    /// Open it again, as the menu and the shortcut do
     fn reopen(&mut self) {
-        self.ui
-            .invoke_snapshot_open("search".into(), "popular".into());
+        self.ui.invoke_open_search();
         self.frame();
     }
 
@@ -573,7 +611,7 @@ fn closing_lets_go_of_the_logos_and_of_a_long_list() {
     search.reopen();
     search.logos_shown();
 
-    // A long one goes back to its first page, with the rest to ask for
+    // Of a long one the first three pages stay, with the rest to ask for
     for _ in 0..3 {
         search.next_page();
     }
@@ -586,21 +624,21 @@ fn closing_lets_go_of_the_logos_and_of_a_long_list() {
     search.ui.invoke_load_more_stations();
     search.close();
     assert_eq!(search.logos_held(), 0);
-    assert_eq!(search.rows(), 100);
-    assert_eq!(search.ui.get_browse_logos().row_count(), 100);
+    assert_eq!(search.rows(), 300);
+    assert_eq!(search.ui.get_browse_logos().row_count(), 300);
     assert!(search.ui.get_has_more());
     assert!(!search.ui.get_search_loading_more());
     assert_eq!(search.ui.get_browse_scroll(), 0.0);
     search.frames_for(Duration::from_millis(600));
-    assert_eq!(search.rows(), 100, "the late page is not added to it");
+    assert_eq!(search.rows(), 300, "the late page is not added to it");
     assert_eq!(search.logos_held(), 0, "and no logo is loaded for it");
 
     search.reopen();
     assert_eq!(search.first_name(), "Station 1");
     search.next_page();
-    assert_eq!(search.rows(), 200);
-    let last = search.ui.get_search_results().row_data(199);
-    assert_eq!(last.map(|station| station.name), Some("Station 200".into()));
+    assert_eq!(search.rows(), 400);
+    let last = search.ui.get_search_results().row_data(399);
+    assert_eq!(last.map(|station| station.name), Some("Station 400".into()));
 }
 
 #[test]
@@ -657,6 +695,7 @@ fn esc_closes_the_dialog_while_the_directory_is_slow() {
 fn a_directory_that_fails_says_so_and_a_retry_recovers() {
     let mut search = Search::open_default();
     search.directory.failing.store(true, Ordering::Relaxed);
+    search.ui.set_browse_query("jazz".into());
     search.search("jazz");
     assert_eq!(search.rows(), 0);
     assert_ne!(search.ui.get_search_error(), "");
@@ -666,7 +705,10 @@ fn a_directory_that_fails_says_so_and_a_retry_recovers() {
     );
     // Esc still closes it
     search.close();
+    // Opened again with nothing listed, it asks again, and fails again
     search.reopen();
+    search.frames_until("the next failure", |ui| !ui.get_search_loading());
+    assert_ne!(search.ui.get_search_error(), "");
 
     search.directory.failing.store(false, Ordering::Relaxed);
     search.ui.invoke_retry_browse();
@@ -849,6 +891,256 @@ fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
     );
     // Esc worked all along
     search.close();
+}
+
+/// A key typed in the search field draws the field again and nothing
+/// else. (Drawing only what changed, as the kiosk's software renderer
+/// does.) The box each key drew.
+fn keys_draw(shot: &str) -> Vec<Drawn> {
+    let mut search = Search::open(shot, Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    for _ in 0..80 {
+        search.frame();
+    }
+    let mut drawn = Vec::new();
+    for c in "smooth jazz".chars() {
+        type_text(&search.ui, &c.to_string());
+        search.frame();
+        drawn.push(search.drawn.expect("a key draws something"));
+        // The frames between two keys
+        for _ in 0..3 {
+            search.frame();
+        }
+    }
+    let window = search.ui.window().size();
+    eprintln!("{shot}: of {window:?}, the keys drew {drawn:?}");
+    // The first key also lights the Search button and the ✕ of the field,
+    // in the field's row; the others change the text alone
+    assert!(
+        drawn.iter().all(|key| key.height <= 64),
+        "{shot}: more than the field's row: {drawn:?}"
+    );
+    assert!(
+        drawn[1..].iter().all(|key| key.y == drawn[1].y),
+        "{shot}: {drawn:?}"
+    );
+    drawn
+}
+
+/// The same with the kiosk's on-screen keyboard: a key tapped draws the
+/// key and the search field, not the results between them
+#[test]
+fn a_key_of_the_on_screen_keyboard_draws_the_key_and_the_field() {
+    let mut search = Search::open("search-osk-touch", Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    for _ in 0..80 {
+        search.frame();
+    }
+    let size = search.ui.window().size();
+    // The keyboard's "e", the third key of its top row
+    let position = slint::LogicalPosition::new(180.0, size.height as f32 - 160.0);
+    let button = slint::platform::PointerEventButton::Left;
+    let mut most = 0;
+    for _ in 0..5 {
+        let window = search.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        search.frame();
+        most = most.max(search.drawn.map_or(0, |drawn| drawn.pixels));
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        // The key typed, and the key's colour fading back
+        for _ in 0..12 {
+            search.frame();
+            most = most.max(search.drawn.map_or(0, |drawn| drawn.pixels));
+        }
+    }
+    assert!(search.ui.get_browse_query().ends_with("eeeee"));
+    eprintln!("search-osk-touch: of {size:?}, a key drew at most {most} pixels");
+    // The field's row (about 650 x 50) and a key (about 75 x 44)
+    assert!(most <= 40_000, "a key drew {most} pixels");
+}
+
+#[test]
+fn a_key_in_the_search_field_draws_the_field_only_on_the_kiosk() {
+    keys_draw("search-filtered-touch");
+}
+
+#[test]
+fn a_key_in_the_search_field_draws_the_field_only_on_the_desktop() {
+    keys_draw("search-results");
+}
+
+/// A search for jazz in the United Kingdom, two pages, scrolled down
+fn jazz_in_gb_scrolled(search: &mut Search) -> f32 {
+    search.ui.set_browse_query("jazz".into());
+    search.ui.set_browse_country("GB".into());
+    search.ui.set_browse_genre("jazz".into());
+    search
+        .ui
+        .invoke_search_stations("jazz".into(), "GB".into(), "jazz".into(), "popular".into());
+    search.frames_until("the list", |ui| !ui.get_search_loading());
+    search.next_page();
+    for _ in 0..6 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < -1000.0, "scrolled down: {scroll}");
+    scroll
+}
+
+#[test]
+fn closed_and_opened_again_it_is_as_it_was_left() {
+    let mut search = Search::open_default();
+    let scroll = jazz_in_gb_scrolled(&mut search);
+    let first_in_view = search.ui.get_browse_visible_first();
+    search.logos_shown();
+    let asked = search.directory.asked("/v1/stations");
+
+    search.close();
+    assert_eq!(search.logos_held(), 0, "the logos are let go");
+    search.reopen();
+    assert!(search.ui.get_dialog_open());
+    assert_eq!(search.ui.get_browse_query(), "jazz");
+    assert_eq!(search.ui.get_browse_country(), "GB");
+    assert_eq!(search.ui.get_browse_genre(), "jazz");
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.first_name(), "jazz 1");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_visible_first(), first_in_view);
+    assert_eq!(search.ui.get_browse_count(), "200 of 2,500 stations");
+    assert!(!search.ui.get_search_loading());
+    // From the disk cache: the directory's stations are not asked for
+    search.logos_shown();
+    assert!(search.logos_held() > 0, "the logos are back");
+    assert_eq!(search.directory.asked("/v1/stations"), asked);
+
+    // A list paged far down, left at a place beyond what is kept: the
+    // first three pages, from the top
+    for _ in 0..3 {
+        search.next_page();
+    }
+    assert_eq!(search.rows(), 500);
+    search.ui.set_browse_scroll(-56.0 * 450.0);
+    search.frame();
+    assert!(search.ui.get_browse_visible_first() > 300);
+    search.close();
+    search.reopen();
+    assert_eq!(search.rows(), 300);
+    assert_eq!(search.ui.get_browse_scroll(), 0.0);
+    assert_eq!(search.ui.get_browse_query(), "jazz");
+    search.close();
+}
+
+#[test]
+fn a_list_kept_for_a_day_shows_at_once_and_is_asked_for_again() {
+    let mut search = Search::open_default();
+    for _ in 0..3 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < 0.0);
+    search.close();
+
+    // Opened again the same day: nothing is asked
+    crate::browse_ui::age_list(Duration::from_secs(23 * 60 * 60));
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.directory.asked("/v1/stations"), asked);
+    assert!(!search.ui.get_search_loading());
+    search.close();
+
+    // The day after: the list as it was, and its stations asked for again
+    crate::browse_ui::age_list(Duration::from_secs(2 * 60 * 60));
+    search
+        .directory
+        .delay("/v1/stations", Duration::from_millis(300));
+    search.directory.stations.store(2600, Ordering::Relaxed);
+    search.reopen();
+    assert_eq!(search.rows(), 100, "the old list shows at once");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    assert!(search.ui.get_search_loading());
+    search.frames_until("the list again", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.ui.get_browse_count(), "100 of 2,600 stations");
+    assert_eq!(search.ui.get_browse_scroll(), scroll, "at the place it was");
+
+    // It is new now
+    search.close();
+    search.reopen();
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+}
+
+#[test]
+fn a_new_session_starts_fresh_but_for_the_order() {
+    // A session leaves a search behind
+    std::thread::spawn(|| {
+        let mut search = Search::open_default();
+        jazz_in_gb_scrolled(&mut search);
+        search.close();
+    })
+    .join()
+    .expect("the first session");
+
+    // The next one (the app started again) knows the order and no more
+    std::thread::spawn(|| {
+        let settings = radiotrope_app::data::settings::Settings {
+            search_order: "name".into(),
+            ..Default::default()
+        };
+        let mut search = Search::open_with("main-stopped", Options::default(), false, &settings);
+        assert_eq!(search.ui.get_browse_query(), "");
+        assert_eq!(search.ui.get_browse_country(), "");
+        assert_eq!(search.ui.get_browse_genre(), "");
+        assert_eq!(search.rows(), 0);
+        assert_eq!(search.ui.get_search_order(), "name");
+
+        search.reopen();
+        search.frames_until("the first list", |ui| !ui.get_search_loading());
+        assert_eq!(search.first_name(), "Station 1");
+        assert_eq!(search.ui.get_browse_scroll(), 0.0);
+        let requests = search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stations: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.contains("/v1/stations"))
+            .collect();
+        assert_eq!(stations.len(), 1);
+        assert!(
+            !stations[0].contains("jazz") && !stations[0].contains("GB"),
+            "{}",
+            stations[0]
+        );
+    })
+    .join()
+    .expect("the second session");
+
+    // Nothing of a search is in the settings file but the order
+    let saved = serde_json::to_value(radiotrope_app::data::settings::Settings::default())
+        .expect("the settings as JSON");
+    let kept: Vec<&String> = saved
+        .as_object()
+        .expect("an object")
+        .keys()
+        .filter(|key| {
+            ["search", "browse", "query", "filter_country", "genre"]
+                .iter()
+                .any(|word| key.contains(word))
+        })
+        .collect();
+    assert_eq!(kept, ["search_order"]);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
