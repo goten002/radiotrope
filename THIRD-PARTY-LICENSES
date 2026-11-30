@@ -41,8 +41,12 @@ The MPL-2.0 is a file-level copyleft license. Symphonia's source files remain
 under MPL-2.0. If you modify any Symphonia source files and distribute the
 result, you must make those modifications available under the MPL-2.0.
 
-Using Symphonia as an unmodified dependency (as this project does) does not
-impose copyleft requirements on the rest of the codebase.
+Using Symphonia as a dependency does not impose copyleft requirements on the
+rest of the codebase. This project uses its crates unmodified, except one:
+vendor/symphonia-common is symphonia-common 0.6.1 with one source file
+changed (src/mpeg/formats/mod.rs; see vendor/README.md). That file and the
+rest of the crate remain under the MPL-2.0, and the modified source is in
+this repository.
 
 Full license text: https://www.mozilla.org/en-US/MPL/2.0/
 

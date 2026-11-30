@@ -6,6 +6,17 @@ Patched copies of dependencies, used through `[patch.crates-io]` in the root `Ca
 |---|---|---|---|
 | `i-slint-renderer-femtovg` | [i-slint-renderer-femtovg 1.19.0](https://crates.io/crates/i-slint-renderer-femtovg/1.19.0), as published on crates.io without `Cargo.lock` and `Cargo.toml.orig` (GPL-3.0-only OR Slint Royalty-free 2.0 OR Slint Software 3.0, see its `LICENSES/`) | Two changes, below | Both are in the Slint that is used: delete the directory and the `[patch.crates-io]` entry, then run `cargo update -p i-slint-renderer-femtovg` |
 | `muda` | [muda 0.21.2](https://crates.io/crates/muda/0.21.2), as published on crates.io without `Cargo.lock` and `Cargo.toml.orig` (Apache-2.0 OR MIT, see its `LICENSE-*`) | One change, below | muda calls every handler itself, or only one of tray-icon and Slint uses muda: delete the directory and the `[patch.crates-io]` entry, then run `cargo update -p muda` |
+| `symphonia-common` | [symphonia-common 0.6.1](https://crates.io/crates/symphonia-common/0.6.1), as published on crates.io without `Cargo.lock` and `Cargo.toml.orig` (MPL-2.0, see its `LICENSE`; every file keeps its MPL-2.0 header) | One change, below | Symphonia reads an `esds` without an SLConfigDescriptor itself: delete the directory and the `[patch.crates-io]` entry, then run `cargo update -p symphonia-common` |
+
+## Change to `symphonia-common`
+
+**An MP4 audio track without an SLConfigDescriptor is read** (`src/mpeg/formats/mod.rs`, `ESDescriptor::read`; the lines marked `Radiotrope:`). An MP4 AAC track describes itself in an `esds` box: an ES_Descriptor that holds a DecoderConfigDescriptor (with the AudioSpecificConfig the decoder needs) and, by ISO/IEC 14496-1, an SLConfigDescriptor (tag 0x06, in MP4 always the one byte "predefined = 2"). Upstream refuses the whole file when the second is missing: `malformed stream: common (mp4): missing sl config descriptor`.
+
+Encoders do leave it out. The CMAF packager of RadioMv's HLS streams (fMP4 segments, `#EXT-X-MAP`) writes `03 16 0001 00 | 04 11 40 15 … | 05 02 1190` and stops there, so none of its 14 stations played, in the player or in `radiotrope-probe`. Nothing reads the descriptor: Symphonia parses it only to check the `predefined` byte, and no decoder gets it. FFmpeg, GStreamer, browsers and Apple's players play these streams.
+
+With the change a missing SLConfigDescriptor is logged at debug level and the track is read as if it were there. A descriptor that is present is checked as before, and a missing DecoderConfigDescriptor is still an error. `cargo test -p radiotrope fmp4` fails without the change (`an_aac_track_without_the_sl_config_is_read` and the AAC and AAC+ tests in `crates/radiotrope/src/audio/decoder.rs`).
+
+Not fixed upstream as of Symphonia 0.6.1 and `main` on 2026-11-30, and no issue or pull request about it was found. The text of an upstream report is in the pull request that added this copy.
 
 ## Change to `muda`
 

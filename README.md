@@ -659,7 +659,7 @@ amplifier, including WiFi settings and an on-screen keyboard. See
 
 | | Supported |
 |-|-----------|
-| **Protocols** | Icecast/SHOUTcast (ICY), HLS (MPEG-TS, packed audio), plain HTTP/HTTPS, PLS and M3U playlists |
+| **Protocols** | Icecast/SHOUTcast (ICY), HLS (MPEG-TS, packed audio and fMP4/CMAF segments), plain HTTP/HTTPS, PLS and M3U playlists |
 | **Codecs** | MP3, AAC-LC, HE-AAC (shown as AAC+), Vorbis, Opus, FLAC, WAV/PCM |
 | **Song titles** | ICY metadata; ID3v1/ID3v2 tags in MP3, AAC and HLS streams when ICY gives none; legacy text encodings |
 

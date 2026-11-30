@@ -16,7 +16,9 @@ use super::hls::{
     demux_ts_segment_with_metadata, detect_segment_format, is_valid_segment_uri,
     parse_hls_playlist, split_segment,
 };
-use super::hls_metadata::{extinf_titles, fmp4_emsg_id3, looks_like_fmp4, parse_extinf_title};
+use super::hls_metadata::{
+    extinf_titles, fmp4_emsg_id3, fmp4_media_bytes, looks_like_fmp4, parse_extinf_title,
+};
 use super::id3::test_util::{frame, id3v1_song, id3v2_song, id3v2_tag};
 use super::id3::{id3v2_tag_len, parse_id3v1, parse_id3v2, parse_id3v2_payload, Id3Scanner};
 use super::metadata::{decode_html_references, extract_icy_title_as, StationText, StreamMetadata};
@@ -299,6 +301,8 @@ proptest! {
             parse_id3v2_payload(payload);
         }
         looks_like_fmp4(&data);
+        // Never more audio than there are bytes
+        prop_assert!(fmp4_media_bytes(&data).unwrap_or(0) <= data.len());
         split_segment(&data, true);
     }
 }
