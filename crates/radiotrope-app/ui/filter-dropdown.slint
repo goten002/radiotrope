@@ -1,6 +1,7 @@
 // A searchable dropdown: a field that shows the country or genre the
 // station search is narrowed to, and under it a list to choose from, with
-// a text box that narrows the list as you type.
+// a text box that narrows the list as you type. Beside the results of a
+// wide window, the same choice as a short list that is always in view.
 
 import { Theme } from "defaults.slint";
 import { Icon, FocusRing, ButtonKeys, PopupCard, PopupBounds, StatusPanel, ChipVariant } from "components.slint";
@@ -23,7 +24,7 @@ export struct FilterEntry {
 // a fixed slot on the right for the entry in force. Countries keep a flag
 // slot so the names line up. Not a Tab stop: the list has one, which
 // stands for the active row.
-component FilterRow inherits Rectangle {
+export component FilterRow inherits Rectangle {
     in property <string> name;
     in property <int> station-count;
     in property <image> flag;
@@ -35,6 +36,10 @@ component FilterRow inherits Rectangle {
     in property <bool> key-active;
     in property <int> row-index;
     in property <int> row-count;
+    // A row of FilterPicks, on the panel's `surface`: there secondary text
+    // on a ticked row is under 4.5:1 for some accents, so its count is in
+    // primary text
+    in property <bool> pick;
     callback clicked();
 
     height: Theme.control-button;
@@ -93,7 +98,8 @@ component FilterRow inherits Rectangle {
         Text {
             text: root.station-count > 0 ? "\{root.station-count}" : "";
             // Tertiary text drops under 4.5:1 on a hovered or selected row
-            color: touch.has-hover || touch.pressed || root.key-active || root.selected
+            color: root.pick && root.selected ? Theme.text-primary
+                : touch.has-hover || touch.pressed || root.key-active || root.selected
                 ? Theme.text-secondary : Theme.text-tertiary;
             font-size: Theme.font-sm;
             vertical-alignment: center;
@@ -117,7 +123,9 @@ component FilterRow inherits Rectangle {
 // The field: "Any country" or the one chosen, with a ✕ to clear it. Enter,
 // Space, an arrow or a click opens the list under it. `compact` makes it a
 // pill as wide as its text, for a row of filters: tinted while a filter is
-// set. `touch` makes the field, its ✕ and the list's rows finger-sized. In the list, typing
+// set. `touch` makes the field, its ✕ and the list's rows finger-sized.
+// `as-row` makes it the last row of a short list of picks (FilterPicks): it
+// says `row-label` ("All countries") and opens the whole list. In the list, typing
 // narrows it and Enter picks the first match; Down goes into the rows (the
 // arrows, Page Up / Page Down, Home / End, then Enter or Space); Esc or a
 // click elsewhere closes the list and changes nothing.
@@ -155,6 +163,10 @@ export component FilterDropdown inherits Rectangle {
     in property <bool> compact: false;
     // Finger-sized: the field, its ✕ and the list's rows are 44px targets
     in property <bool> touch: false;
+    // A plain row that opens the whole list, under a short list of picks:
+    // it shows `row-label`, and the picks above it show the choice
+    in property <bool> as-row: false;
+    in property <string> row-label;
     // The field or its ✕ has the keyboard focus
     out property <bool> has-focus: keys.has-focus || root.clear-focused;
     property <bool> clear-focused;
@@ -223,7 +235,8 @@ export component FilterDropdown inherits Rectangle {
         }
     }
 
-    height: root.touch ? Theme.control-touch : root.compact ? Theme.control-pill : Theme.control-field;
+    height: root.touch ? Theme.control-touch : root.as-row ? Theme.row-menu
+        : root.compact ? Theme.control-pill : Theme.control-field;
     // A pill is as wide as its text and never cut short (its row scrolls
     // sideways instead); a field shares its row's width
     min-width: root.compact ? field-row.preferred-width : 0;
@@ -234,8 +247,9 @@ export component FilterDropdown inherits Rectangle {
     background: touch.pressed ? Theme.pressed-bg
         : root.compact && root.active
             ? (touch.has-hover || root.open ? Theme.accent-tint-strong : Theme.accent-tint)
-        : touch.has-hover || root.open ? Theme.hover-bg : Theme.elevated;
-    border-width: 1px;
+        : touch.has-hover || root.open ? Theme.hover-bg
+        : root.as-row ? transparent : Theme.elevated;
+    border-width: root.as-row ? 0px : 1px;
     border-color: root.active ? Theme.accent-graphic : Theme.field-border;
     animate background, border-color { duration: Theme.fast; }
     forward-focus: keys;
@@ -270,12 +284,13 @@ export component FilterDropdown inherits Rectangle {
     }
 
     field-row := HorizontalLayout {
-        padding-left: root.compact ? Theme.space-12 : 10px;
-        padding-right: !root.active ? (root.compact ? Theme.space-12 : 10px)
+        padding-left: root.as-row ? Theme.space-8 : root.compact ? Theme.space-12 : 10px;
+        padding-right: root.as-row ? Theme.space-8
+            : !root.active ? (root.compact ? Theme.space-12 : 10px)
             : root.compact ? Theme.space-8 : Theme.space-6;
         spacing: Theme.space-6;
 
-        if root.active && root.flag.width > 0: VerticalLayout {
+        if root.active && !root.as-row && root.flag.width > 0: VerticalLayout {
             alignment: center;
 
             Image {
@@ -289,8 +304,8 @@ export component FilterDropdown inherits Rectangle {
         }
 
         Text {
-            text: root.active ? root.value : root.any-label;
-            color: root.active ? Theme.text-primary : Theme.text-secondary;
+            text: root.as-row ? root.row-label : root.active ? root.value : root.any-label;
+            color: root.active && !root.as-row ? Theme.text-primary : Theme.text-secondary;
             font-size: Theme.font-base;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -300,7 +315,7 @@ export component FilterDropdown inherits Rectangle {
 
         // Clear the filter. The circle is what shows; with `touch` the
         // target around it is as tall as the field.
-        if root.active: Rectangle {
+        if root.active && !root.as-row: Rectangle {
             width: root.touch ? 36px : 24px;
             accessible-role: button;
             accessible-label: "Clear \{root.value}";
@@ -575,5 +590,102 @@ export component FilterDropdown inherits Rectangle {
                 }
             }
         }
+    }
+}
+
+// A short list of countries or genres to pick one from, always in view (the
+// side panel of Search Stations in a wide window): the same rows as the
+// dropdown's list, with the one in force ticked. `extra` is the entry in
+// force when it is not among `entries`: it follows them, so the choice
+// always shows. One Tab stop: the arrows, Home and End move the active row,
+// Enter or Space picks it. What a pick means (set it, or clear the one in
+// force) is up to whoever listens to `picked`.
+export component FilterPicks inherits Rectangle {
+    // The list's name for screen readers: "Country"
+    in property <string> label;
+    in property <[FilterEntry]> entries;
+    in property <FilterEntry> extra;
+    in property <bool> has-extra;
+    // The code of the entry in force (empty: none)
+    in property <string> selected-code;
+    // Rows have a flag slot
+    in property <bool> show-flags;
+    in property <length> row-height: Theme.row-menu;
+    out property <bool> has-focus: cursor.has-focus;
+    callback picked(FilterEntry);
+    // The keyboard's row moved: its top and height in this list, for a
+    // panel that scrolls
+    callback moved(length, length);
+    // The last row went away while the list had the focus
+    callback emptied();
+
+    property <int> count: root.entries.length + (root.has-extra ? 1 : 0);
+    // The keyboard's row (-1: none yet)
+    property <int> active-row: -1;
+    changed count => {
+        if root.active-row >= root.count {
+            root.active-row = -1;
+        }
+        if root.count == 0 && cursor.has-focus {
+            root.emptied();
+        }
+    }
+
+    height: root.count * root.row-height;
+    accessible-role: AccessibleRole.list;
+    accessible-label: root.label;
+
+    VerticalLayout {
+        alignment: start;
+
+        for entry[index] in root.entries: FilterRow {
+            height: root.row-height;
+            name: entry.name;
+            station-count: entry.station-count;
+            flag: entry.flag;
+            show-flag: root.show-flags;
+            pick: true;
+            selected: entry.code == root.selected-code;
+            key-active: cursor.has-focus && root.active-row == index;
+            row-index: index;
+            row-count: root.count;
+            clicked => { root.picked(entry); }
+        }
+
+        if root.has-extra: FilterRow {
+            height: root.row-height;
+            name: root.extra.name;
+            station-count: root.extra.station-count;
+            flag: root.extra.flag;
+            show-flag: root.show-flags;
+            pick: true;
+            selected: true;
+            key-active: cursor.has-focus && root.active-row == root.entries.length;
+            row-index: root.entries.length;
+            row-count: root.count;
+            clicked => { root.picked(root.extra); }
+        }
+    }
+
+    // The list's one Tab stop, over the active row
+    cursor := KeyListCursor {
+        property <FilterEntry> entry: root.active-row < root.entries.length
+            ? root.entries[root.active-row] : root.extra;
+        x: 0;
+        y: max(0, root.active-row) * root.row-height;
+        width: parent.width;
+        height: root.row-height;
+        count: root.count;
+        active: root.active-row;
+        page: root.count;
+        item-label: self.entry.name;
+        item-description: self.entry.station-count == 1 ? "1 station"
+            : self.entry.station-count > 0 ? "\{self.entry.station-count} stations" : "";
+        item-selected: self.entry.code == root.selected-code;
+        move-to(row) => {
+            root.active-row = row;
+            root.moved(row * root.row-height, root.row-height);
+        }
+        activated(row) => { root.picked(self.entry); }
     }
 }

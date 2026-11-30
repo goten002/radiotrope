@@ -1,9 +1,9 @@
 import { DesktopShortcuts, ShortcutAction } from "../shortcuts.slint";
 import { Theme, Defaults } from "../defaults.slint";
-import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow } from "../components.slint";
+import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, SectionHeader } from "../components.slint";
 import { StationState, StationRowSurface, StationLogo, StationStateMark } from "../station-row.slint";
 import { KeyListCursor } from "../key-list.slint";
-import { FilterDropdown, FilterEntry } from "../filter-dropdown.slint";
+import { FilterDropdown, FilterEntry, FilterPicks } from "../filter-dropdown.slint";
 import { RecordingGuard, StationStream } from "../favorites.slint";
 import { StyledLineEdit } from "../styled-line-edit.slint";
 import { AccentButton, SecondaryButton } from "../buttons.slint";
@@ -332,6 +332,47 @@ component TextButton inherits Rectangle {
     }
 }
 
+// A section of the side panel while its picks are loading, or after they
+// could not be loaded: one quiet line, and Try Again after a failure. As
+// tall as the picks it stands for, so the panel keeps its shape.
+component PicksStatus inherits Rectangle {
+    // "countries": "Loading countries…"
+    in property <string> plural;
+    in property <bool> failed;
+    callback retry();
+
+    height: 5 * Theme.row-menu;
+
+    VerticalLayout {
+        alignment: start;
+
+        HorizontalLayout {
+            height: Theme.row-menu;
+            padding-left: Theme.space-8;
+            padding-right: Theme.space-8;
+
+            Text {
+                text: root.failed ? "Can't load \{root.plural}" : "Loading \{root.plural}…";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                overflow: elide;
+                // Said when it appears
+                accessible-live-region: polite;
+            }
+        }
+
+        if root.failed: HorizontalLayout {
+            alignment: start;
+
+            TextButton {
+                label: "Try Again";
+                clicked => { root.retry(); }
+            }
+        }
+    }
+}
+
 export component StationBrowserDialog inherits Rectangle {
     // Opens a filter's list (the snapshot tool)
     in property <string> snapshot-overlay;
@@ -379,9 +420,85 @@ export component StationBrowserDialog inherits Rectangle {
         return root.sort-order == "name" ? 1 : root.sort-order == "most-played" && root.named ? 2 : 0;
     }
 
+    function pick-order(order: string) {
+        root.sort-order = order;
+        root.sort-order-changed(order);
+        root.run-search();
+    }
+
     // Finger sizes, in the kiosk build: 44px fields, pills, buttons and
     // menu rows. The results keep their 56px rows, which a finger hits.
     property <bool> touch: Platform.touch;
+    // A wide window has the filters and the order in a panel beside the
+    // results, each a short list in view; a narrower one has them in the
+    // row of pills. Both show the same properties, so a window resized
+    // across that width keeps its filters and its order. Never with
+    // finger sizes: the kiosk keeps the pills on any screen.
+    property <bool> wide: root.width >= Defaults.station-browser-wide-from && !root.touch;
+    // How far the panel pushes the search field and the results aside
+    property <length> side-inset: root.wide ? Defaults.station-browser-panel-width + Theme.space-16 : 0px;
+    changed wide => {
+        // The pills or the panel went away, maybe with the focus: the
+        // search field takes it, so Esc still closes the dialog. The
+        // results keep it.
+        if root.show-dialog && !root.list-focused {
+            root.streams-row = -1;
+            root.focus-search-request += 1;
+        }
+    }
+    // The panel's picks: the countries and the genres with the most
+    // stations (five of each), loading or failed. One request brings both.
+    in-out property <[FilterEntry]> top-countries: [];
+    in-out property <[FilterEntry]> top-genres: [];
+    in-out property <bool> top-loading: false;
+    in-out property <string> top-error: "";
+    // The panel shows, or Try Again in it: fill the picks
+    callback load-top-filters();
+    // The orders as the panel's picks, and the one in force
+    property <[FilterEntry]> sort-entries: root.named
+        ? [
+            { name: "Best match", code: "popular" },
+            { name: "Name, A to Z", code: "name" },
+            { name: "Most played", code: "most-played" },
+        ]
+        : [{ name: "Best match", code: "popular" }, { name: "Name, A to Z", code: "name" }];
+    property <string> sort-shown-code: root.sort-order == "name" ? "name"
+        : root.sort-order == "most-played" && root.named ? "most-played" : "popular";
+    // How many stations are listed; "+" while the directory has more
+    property <string> count-label: root.search-results.length == 0 ? ""
+        : root.search-results.length == 1 && !root.has-more ? "1 station"
+        : "\{root.search-results.length}\{root.has-more ? "+" : ""} stations";
+
+    // One of the panel's five picks has this code
+    pure function in-top(entries: [FilterEntry], code: string) -> bool {
+        return entries[0].code == code || entries[1].code == code || entries[2].code == code
+            || entries[3].code == code || entries[4].code == code;
+    }
+
+    // A pick in the panel sets the filter; picking the one in force
+    // clears it
+    function toggle-country(entry: FilterEntry) {
+        if entry.code == root.country-code {
+            root.country-name = "";
+            root.country-code = "";
+        } else {
+            root.country-name = entry.name;
+            root.country-code = entry.code;
+            root.country-flag = entry.flag;
+        }
+        root.run-search();
+    }
+
+    function toggle-genre(entry: FilterEntry) {
+        if entry.code == root.genre-code {
+            root.genre-name = "";
+            root.genre-code = "";
+        } else {
+            root.genre-name = entry.name;
+            root.genre-code = entry.code;
+        }
+        root.run-search();
+    }
     property <length> field-height: root.touch ? Theme.control-touch : Theme.control-field;
     property <length> pill-height: root.touch ? Theme.control-touch : Theme.control-pill;
     property <length> link-height: root.touch ? Theme.control-touch : Theme.row-menu;
@@ -591,6 +708,16 @@ export component StationBrowserDialog inherits Rectangle {
             root.genre-name = "Drum and Bass";
             root.sort-order = "name";
         }
+        // A country and a genre that are not among the panel's five picks
+        if detail == "filtered-other" {
+            root.country-code = "PT";
+            root.country-name = "Portugal";
+            root.genre-code = "ambient";
+            root.genre-name = "Ambient";
+        }
+        if detail == "sorted" {
+            root.sort-order = "name";
+        }
         root.sort-shown = root.sort-row();
         root.show-dialog = true;
         if detail == "streams" {
@@ -634,7 +761,8 @@ export component StationBrowserDialog inherits Rectangle {
     if show-dialog: shell := DialogShell {
         title: "Search Stations";
         // The card grows with the window, so a big one shows more stations
-        card-width: root.width >= Defaults.station-browser-wide-from
+        card-width: root.wide ? Defaults.station-browser-panel-card-width
+            : root.width >= Defaults.station-browser-wide-from
             ? Defaults.station-browser-wide-width : Defaults.station-browser-width;
         card-height: max(Defaults.station-browser-height,
             min(root.height * 0.92, Defaults.station-browser-max-height));
@@ -664,6 +792,7 @@ export component StationBrowserDialog inherits Rectangle {
 
         // Search input: the field and Search share one height
         HorizontalLayout {
+            padding-left: root.side-inset;
             spacing: Theme.space-8;
             height: root.field-height;
 
@@ -721,7 +850,8 @@ export component StationBrowserDialog inherits Rectangle {
         // and at the right end the order and how many stations are listed.
         // In a window too narrow for long names the pills scroll sideways
         // (a drag, the wheel, or Tab to a pill); the count stays put.
-        HorizontalLayout {
+        // A wide window has the side panel instead.
+        if !root.wide: HorizontalLayout {
             height: root.pill-height;
 
             TouchArea {
@@ -890,9 +1020,7 @@ export component StationBrowserDialog inherits Rectangle {
                                 }
                             }
                             changed(index) => {
-                                root.sort-order = index == 1 ? "name" : index == 2 ? "most-played" : "popular";
-                                root.sort-order-changed(root.sort-order);
-                                root.run-search();
+                                root.pick-order(index == 1 ? "name" : index == 2 ? "most-played" : "popular");
                             }
                         }
                     }
@@ -917,9 +1045,7 @@ export component StationBrowserDialog inherits Rectangle {
                 padding-left: count-text.text != "" ? Theme.space-12 : 0px;
 
                 count-text := Text {
-                    text: root.search-results.length == 0 ? ""
-                        : root.search-results.length == 1 && !root.has-more ? "1 station"
-                        : "\{root.search-results.length}\{root.has-more ? "+" : ""} stations";
+                    text: root.count-label;
                     color: Theme.text-secondary;
                     font-size: Theme.font-sm;
                     vertical-alignment: center;
@@ -930,394 +1056,641 @@ export component StationBrowserDialog inherits Rectangle {
             }
         }
 
-        // Results area: the list, or one status panel for loading, a
-        // failed first page and no results
+        // The side panel of a wide window, and the results beside it. The
+        // panel starts level with the search field, which stands over the
+        // results only. It comes after the field in the Tab order: Reset
+        // Filters, the countries, All countries, the genres, All genres,
+        // the orders, then the results.
         Rectangle {
             vertical-stretch: 1;
-            clip: true;
-            border-radius: Theme.radius-sm;
-            background: Theme.surface;
 
-            if root.search-loading && root.search-results.length == 0: StatusPanel {
-                width: parent.width;
-                height: parent.height;
-                busy: true;
-                title: "Loading stations…";
-            }
+            // Country and Genre: the five with the most stations to pick
+            // from with one click (again clears it), and a row that opens
+            // the whole list. Sort by: the orders. In a window too short
+            // for them all, they scroll; the count stays at the foot.
+            if root.wide: Rectangle {
+                property <length> rise: root.field-height + Theme.dialog-gap;
+                x: 0;
+                y: -self.rise;
+                width: Defaults.station-browser-panel-width;
+                height: parent.height + self.rise;
+                border-radius: Theme.radius-sm;
+                background: Theme.surface;
+                clip: true;
+                init => { root.load-top-filters(); }
 
-            // Counts down to the next try while a request has failed.
-            // It lives with the dialog, so nothing is retried while closed.
-            Timer {
-                interval: 1s;
-                running: root.search-error != "" && root.retry-in > 0;
-                triggered => {
-                    root.retry-in -= 1;
-                    if root.retry-in == 0 {
-                        root.retry();
-                        // Try Again goes away while it loads: if it had
-                        // the focus, keep it in the dialog so Esc still works
-                        if root.retry-focused {
-                            root.retry-focused = false;
-                            search-input.focus-input();
+                VerticalLayout {
+                    padding: Theme.space-8;
+                    padding-top: Theme.space-4;
+                    spacing: Theme.space-4;
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        side-flick := Flickable {
+                            content-width: self.width;
+                            content-height: side-list.preferred-height;
+
+                            // Scroll just far enough to show a row
+                            function reveal(y: length, height: length) {
+                                let shown = -self.content-y;
+                                let target = y < shown ? y
+                                    : y + height > shown + self.height ? y + height - self.height
+                                    : shown;
+                                self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                            }
+
+                            side-list := VerticalLayout {
+                                width: side-flick.width;
+                                height: self.preferred-height;
+                                alignment: start;
+                                spacing: Theme.space-2;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        horizontal-stretch: 1;
+                                        title: "COUNTRY";
+                                    }
+
+                                    // Only while a filter is set. The
+                                    // order is not one: it stays as it is.
+                                    if root.filtered: TextButton {
+                                        label: "Reset Filters";
+                                        height: 26px;
+                                        clicked => {
+                                            // It goes away with the filters:
+                                            // the search field takes the
+                                            // focus first, so Esc still
+                                            // closes the dialog
+                                            search-input.focus-input();
+                                            root.reset-filters();
+                                        }
+                                    }
+                                }
+
+                                FilterPicks {
+                                    label: "Country";
+                                    entries: root.top-countries;
+                                    has-extra: root.country-code != ""
+                                        && !root.in-top(root.top-countries, root.country-code);
+                                    extra: {
+                                        name: root.country-name,
+                                        code: root.country-code,
+                                        flag: root.country-flag,
+                                    };
+                                    selected-code: root.country-code;
+                                    show-flags: true;
+                                    picked(entry) => { root.toggle-country(entry); }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                    emptied => { search-input.focus-input(); }
+                                }
+
+                                if root.top-countries.length == 0
+                                    && (root.top-loading || root.top-error != ""): PicksStatus {
+                                    plural: "countries";
+                                    failed: !root.top-loading;
+                                    retry => {
+                                        // Try Again goes away while it
+                                        // loads: keep the focus in the dialog
+                                        search-input.focus-input();
+                                        root.load-top-filters();
+                                    }
+                                }
+
+                                FilterDropdown {
+                                    as-row: true;
+                                    row-label: "All countries";
+                                    name: "Country";
+                                    any-label: "Any country";
+                                    plural: "countries";
+                                    list-label: "Countries";
+                                    value: root.country-name;
+                                    selected-code: root.country-code;
+                                    show-flags: true;
+                                    entries: root.filter-entries;
+                                    loading: root.filter-loading;
+                                    error: root.filter-error;
+                                    filter-text <=> root.filter-text;
+                                    popup-bounds: shell.popup-bounds;
+                                    show-popup: root.snapshot-overlay == "more-country";
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            side-flick.reveal(self.y, self.height);
+                                        }
+                                    }
+                                    opening => { root.open-filter("country"); }
+                                    filter-entries(text) => { root.filter-filter-entries(text); }
+                                    retry => { root.load-filter-entries("country"); }
+                                    picked(entry) => {
+                                        root.country-name = entry.name;
+                                        root.country-code = entry.code;
+                                        root.country-flag = entry.flag;
+                                        root.run-search();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        title: "GENRE";
+                                    }
+                                }
+
+                                FilterPicks {
+                                    label: "Genre";
+                                    entries: root.top-genres;
+                                    has-extra: root.genre-code != ""
+                                        && !root.in-top(root.top-genres, root.genre-code);
+                                    extra: { name: root.genre-name, code: root.genre-code };
+                                    selected-code: root.genre-code;
+                                    picked(entry) => { root.toggle-genre(entry); }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                    emptied => { search-input.focus-input(); }
+                                }
+
+                                if root.top-genres.length == 0
+                                    && (root.top-loading || root.top-error != ""): PicksStatus {
+                                    plural: "genres";
+                                    failed: !root.top-loading;
+                                    retry => {
+                                        search-input.focus-input();
+                                        root.load-top-filters();
+                                    }
+                                }
+
+                                FilterDropdown {
+                                    as-row: true;
+                                    row-label: "All genres";
+                                    name: "Genre";
+                                    any-label: "Any genre";
+                                    plural: "genres";
+                                    list-label: "Genres";
+                                    value: root.genre-name;
+                                    selected-code: root.genre-code;
+                                    entries: root.filter-entries;
+                                    loading: root.filter-loading;
+                                    error: root.filter-error;
+                                    filter-text <=> root.filter-text;
+                                    popup-bounds: shell.popup-bounds;
+                                    show-popup: root.snapshot-overlay == "more-genre";
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            side-flick.reveal(self.y, self.height);
+                                        }
+                                    }
+                                    opening => { root.open-filter("genre"); }
+                                    filter-entries(text) => { root.filter-filter-entries(text); }
+                                    retry => { root.load-filter-entries("genre"); }
+                                    picked(entry) => {
+                                        root.genre-name = entry.name;
+                                        root.genre-code = entry.code;
+                                        root.run-search();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        title: "SORT BY";
+                                    }
+                                }
+
+                                // "Most played" only while a name is typed,
+                                // as in the pill's list
+                                FilterPicks {
+                                    label: "Sort by";
+                                    entries: root.sort-entries;
+                                    selected-code: root.sort-shown-code;
+                                    picked(entry) => {
+                                        if entry.code != root.sort-shown-code {
+                                            root.pick-order(entry.code);
+                                        }
+                                    }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                }
+                            }
+                        }
+
+                        ScrollBar {
+                            x: parent.width - self.width;
+                            viewport-height: side-flick.height;
+                            content-height: side-flick.content-height;
+                            content-y <=> side-flick.content-y;
+                        }
+                    }
+
+                    // How many are listed, as at the end of the pill row
+                    HorizontalLayout {
+                        height: 20px;
+                        padding-left: Theme.space-8;
+
+                        Text {
+                            text: root.count-label;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-sm;
+                            vertical-alignment: center;
+                            // Said when a search returns
+                            accessible-live-region: polite;
                         }
                     }
                 }
             }
 
-            // Error state: the first page failed. The panel's own button
-            // can't report its focus, so Try Again sits under it, in the
-            // same SecondaryButton style.
-            if root.search-error != "" && !root.search-loading
-                && root.search-results.length == 0: VerticalLayout {
-                width: parent.width;
-                height: parent.height;
-                alignment: center;
-                padding-bottom: Theme.space-16;
+            // Results area: the list, or one status panel for loading, a
+            // failed first page and no results
+            Rectangle {
+                x: root.side-inset;
+                width: parent.width - self.x;
+                clip: true;
+                border-radius: Theme.radius-sm;
+                background: Theme.surface;
 
-                StatusPanel {
-                    padding-bottom: 0;
-                    variant: ChipVariant.danger;
-                    title: root.search-error;
-                    message: root.retry-in > 0 ? "Trying again in \{root.retry-in} s" : "";
+                if root.search-loading && root.search-results.length == 0: StatusPanel {
+                    width: parent.width;
+                    height: parent.height;
+                    busy: true;
+                    title: "Loading stations…";
                 }
 
-                HorizontalLayout {
-                    alignment: center;
-                    padding-top: Theme.space-8;
-
-                    SecondaryButton {
-                        label: "Try Again";
-                        changed has-focus => { root.retry-focused = self.has-focus; }
-                        clicked => {
-                            root.retry-in = 0;
+                // Counts down to the next try while a request has failed.
+                // It lives with the dialog, so nothing is retried while closed.
+                Timer {
+                    interval: 1s;
+                    running: root.search-error != "" && root.retry-in > 0;
+                    triggered => {
+                        root.retry-in -= 1;
+                        if root.retry-in == 0 {
                             root.retry();
-                            // The button goes away while it loads: keep the
-                            // focus in the dialog so Esc still closes it
-                            if self.has-focus {
+                            // Try Again goes away while it loads: if it had
+                            // the focus, keep it in the dialog so Esc still works
+                            if root.retry-focused {
+                                root.retry-focused = false;
                                 search-input.focus-input();
                             }
                         }
                     }
                 }
-            }
 
-            // Empty state
-            if root.search-results.length == 0
-                && !root.search-loading && root.search-error == "": StatusPanel {
-                width: parent.width;
-                height: parent.height;
-                icon: @image-url("../icons/magnifying-glass.svg");
-                title: "No stations found";
-                message: root.filtered ? "Try removing a filter."
-                    : root.shown-query != "" ? "Check the spelling or try another name." : "";
-                // The way out, where the eyes are
-                action-label: root.filtered ? "Reset Filters" : "";
-                action => {
-                    // The button goes away while it loads: keep the focus
-                    // in the dialog so Esc still closes it
-                    search-input.focus-input();
-                    root.reset-filters();
-                }
-            }
+                // Error state: the first page failed. The panel's own button
+                // can't report its focus, so Try Again sits under it, in the
+                // same SecondaryButton style.
+                if root.search-error != "" && !root.search-loading
+                    && root.search-results.length == 0: VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    alignment: center;
+                    padding-bottom: Theme.space-16;
 
-            // Results list: one Tab stop. The arrows, Page Up / Page Down
-            // and Home / End move the active row, Enter or Space plays it
-            // and the favorite key stars it; Up on the first row goes back
-            // to the search field.
-            if root.search-results.length > 0: Rectangle {
-                accessible-role: AccessibleRole.list;
-                accessible-label: "Stations";
-
-                property <int> focus-request: root.focus-list-request;
-                changed focus-request => { cursor.focus(); }
-
-                results-flick := Flickable {
-                    content-height: rows.height;
-                    content-y <=> root.list-scroll;
-
-                    // Infinite scroll: fetch the next page when the view
-                    // comes within about five rows of the end
-                    changed content-y => {
-                        if self.height - self.content-y > self.content-height - 300px {
-                            root.fetch-more();
-                        }
+                    StatusPanel {
+                        padding-bottom: 0;
+                        variant: ChipVariant.danger;
+                        title: root.search-error;
+                        message: root.retry-in > 0 ? "Trying again in \{root.retry-in} s" : "";
                     }
 
-                    // Scroll just far enough to show the row
-                    function reveal(index: int) {
-                        let top = index * rows.row-height;
-                        let shown = -self.content-y;
-                        let target = top < shown ? top
-                            : top + rows.row-height + 2 * Theme.space-4 > shown + self.height
-                                ? top + rows.row-height + 2 * Theme.space-4 - self.height
-                            : shown;
-                        self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
-                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: Theme.space-8;
 
-                    // Only the rows on screen (and a couple either side)
-                    // exist, however long the list; Rust loads the logos
-                    // of the rows shown
-                    rows := Rectangle {
-                        property <length> row-height: Theme.row-media;
-                        property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
-                        property <int> pool: ceil(results-flick.height / self.row-height) + 4;
-                        property <int> count: max(0, min(root.search-results.length - self.first, self.pool));
-                        height: root.search-results.length * self.row-height + 2 * Theme.space-4
-                            + (root.has-more ? 40px : 0px);
-                        init => { root.show-rows(self.first, self.count); }
-                        changed first => { root.show-rows(self.first, self.count); }
-                        changed count => { root.show-rows(self.first, self.count); }
-
-                        for k in rows.count: StationRow {
-                            // Each row keeps its station while it stays on
-                            // screen, so hover and highlight don't hop
-                            // between rows as the list scrolls
-                            property <int> idx: rows.first + mod(k - mod(rows.first, rows.count) + rows.count, rows.count);
-                            property <BrowseStation> station: root.search-results[self.idx];
-                            x: Theme.space-4;
-                            y: Theme.space-4 + self.idx * rows.row-height;
-                            width: rows.width - 2 * Theme.space-4;
-                            touch: root.touch;
-                            name: station.name;
-                            detail: root.dot(station.country, station.genres);
-                            codec: station.codec;
-                            bitrate: station.bitrate;
-                            logo-image: self.idx < root.browse-logos.length ? root.browse-logos[self.idx] : @image-url("");
-                            has-logo: self.idx < root.browse-logos.length
-                                ? root.browse-logos[self.idx].width > 0
-                                : false;
-                            state: root.state-of(station);
-                            status: root.play-status;
-                            is-favorite: station.is-favorite;
-                            armed: root.armed != "" && root.armed == root.key-of(station);
-                            key-active: cursor.has-focus && root.active-row == self.idx;
-                            description: root.describe(station, self.state);
-                            row-index: self.idx;
-                            row-count: root.search-results.length;
-                            has-streams: station.streams.length > 1 && !root.recording;
-                            streams-open: root.streams-row == self.idx;
-                            favorite-clicked => { root.favorite-toggled(station); }
-                            streams-clicked => { root.open-streams(self.idx); }
+                        SecondaryButton {
+                            label: "Try Again";
+                            changed has-focus => { root.retry-focused = self.has-focus; }
                             clicked => {
-                                root.active-row = self.idx;
-                                root.pick(station);
+                                root.retry-in = 0;
+                                root.retry();
+                                // The button goes away while it loads: keep the
+                                // focus in the dialog so Esc still closes it
+                                if self.has-focus {
+                                    search-input.focus-input();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Empty state
+                if root.search-results.length == 0
+                    && !root.search-loading && root.search-error == "": StatusPanel {
+                    width: parent.width;
+                    height: parent.height;
+                    icon: @image-url("../icons/magnifying-glass.svg");
+                    title: "No stations found";
+                    message: root.filtered ? "Try removing a filter."
+                        : root.shown-query != "" ? "Check the spelling or try another name." : "";
+                    // The way out, where the eyes are
+                    action-label: root.filtered ? "Reset Filters" : "";
+                    action => {
+                        // The button goes away while it loads: keep the focus
+                        // in the dialog so Esc still closes it
+                        search-input.focus-input();
+                        root.reset-filters();
+                    }
+                }
+
+                // Results list: one Tab stop. The arrows, Page Up / Page Down
+                // and Home / End move the active row, Enter or Space plays it
+                // and the favorite key stars it; Up on the first row goes back
+                // to the search field.
+                if root.search-results.length > 0: Rectangle {
+                    accessible-role: AccessibleRole.list;
+                    accessible-label: "Stations";
+
+                    property <int> focus-request: root.focus-list-request;
+                    changed focus-request => { cursor.focus(); }
+
+                    results-flick := Flickable {
+                        content-height: rows.height;
+                        content-y <=> root.list-scroll;
+
+                        // Infinite scroll: fetch the next page when the view
+                        // comes within about five rows of the end
+                        changed content-y => {
+                            if self.height - self.content-y > self.content-height - 300px {
+                                root.fetch-more();
                             }
                         }
 
-                        // Footer while the next page loads
-                        if root.has-more && root.search-loading-more: HorizontalLayout {
-                            x: 0;
-                            y: Theme.space-4 + root.search-results.length * rows.row-height;
-                            width: rows.width;
-                            height: 40px;
-                            alignment: center;
-                            spacing: Theme.space-8;
+                        // Scroll just far enough to show the row
+                        function reveal(index: int) {
+                            let top = index * rows.row-height;
+                            let shown = -self.content-y;
+                            let target = top < shown ? top
+                                : top + rows.row-height + 2 * Theme.space-4 > shown + self.height
+                                    ? top + rows.row-height + 2 * Theme.space-4 - self.height
+                                : shown;
+                            self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                        }
 
-                            VerticalLayout {
+                        // Only the rows on screen (and a couple either side)
+                        // exist, however long the list; Rust loads the logos
+                        // of the rows shown
+                        rows := Rectangle {
+                            property <length> row-height: Theme.row-media;
+                            property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
+                            property <int> pool: ceil(results-flick.height / self.row-height) + 4;
+                            property <int> count: max(0, min(root.search-results.length - self.first, self.pool));
+                            height: root.search-results.length * self.row-height + 2 * Theme.space-4
+                                + (root.has-more ? 40px : 0px);
+                            init => { root.show-rows(self.first, self.count); }
+                            changed first => { root.show-rows(self.first, self.count); }
+                            changed count => { root.show-rows(self.first, self.count); }
+
+                            for k in rows.count: StationRow {
+                                // Each row keeps its station while it stays on
+                                // screen, so hover and highlight don't hop
+                                // between rows as the list scrolls
+                                property <int> idx: rows.first + mod(k - mod(rows.first, rows.count) + rows.count, rows.count);
+                                property <BrowseStation> station: root.search-results[self.idx];
+                                x: Theme.space-4;
+                                y: Theme.space-4 + self.idx * rows.row-height;
+                                width: rows.width - 2 * Theme.space-4;
+                                touch: root.touch;
+                                name: station.name;
+                                detail: root.dot(station.country, station.genres);
+                                codec: station.codec;
+                                bitrate: station.bitrate;
+                                logo-image: self.idx < root.browse-logos.length ? root.browse-logos[self.idx] : @image-url("");
+                                has-logo: self.idx < root.browse-logos.length
+                                    ? root.browse-logos[self.idx].width > 0
+                                    : false;
+                                state: root.state-of(station);
+                                status: root.play-status;
+                                is-favorite: station.is-favorite;
+                                armed: root.armed != "" && root.armed == root.key-of(station);
+                                key-active: cursor.has-focus && root.active-row == self.idx;
+                                description: root.describe(station, self.state);
+                                row-index: self.idx;
+                                row-count: root.search-results.length;
+                                has-streams: station.streams.length > 1 && !root.recording;
+                                streams-open: root.streams-row == self.idx;
+                                favorite-clicked => { root.favorite-toggled(station); }
+                                streams-clicked => { root.open-streams(self.idx); }
+                                clicked => {
+                                    root.active-row = self.idx;
+                                    root.pick(station);
+                                }
+                            }
+
+                            // Footer while the next page loads
+                            if root.has-more && root.search-loading-more: HorizontalLayout {
+                                x: 0;
+                                y: Theme.space-4 + root.search-results.length * rows.row-height;
+                                width: rows.width;
+                                height: 40px;
                                 alignment: center;
-                                Icon {
-                                    source: @image-url("../icons/spinner.svg");
-                                    width: Theme.icon-sm;
-                                    height: Theme.icon-sm;
-                                    colorize: Theme.accent-graphic;
-                                    rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
+                                spacing: Theme.space-8;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        source: @image-url("../icons/spinner.svg");
+                                        width: Theme.icon-sm;
+                                        height: Theme.icon-sm;
+                                        colorize: Theme.accent-graphic;
+                                        rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
+                                    }
+                                }
+                                Text {
+                                    text: "Loading more stations…";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-md;
+                                    vertical-alignment: center;
                                 }
                             }
-                            Text {
-                                text: "Loading more stations…";
-                                color: Theme.text-secondary;
-                                font-size: Theme.font-md;
-                                vertical-alignment: center;
+
+                            // The list's one Tab stop, over the active row
+                            cursor := KeyListCursor {
+                                property <BrowseStation> station: root.search-results[root.active-row];
+                                x: Theme.space-4;
+                                y: Theme.space-4 + max(0, root.active-row) * rows.row-height;
+                                width: rows.width - 2 * Theme.space-4;
+                                height: rows.row-height;
+                                count: root.search-results.length;
+                                active: root.active-row;
+                                // Come in on the first row in view
+                                start: ceil(-root.list-scroll / rows.row-height);
+                                page: max(1, floor(results-flick.height / rows.row-height) - 1);
+                                item-label: self.station.name;
+                                item-description: root.describe(self.station, root.state-of(self.station));
+                                item-selected: root.state-of(self.station) != StationState.none;
+                                ring-radius: Theme.radius-md;
+                                changed has-focus => { root.list-focused = self.has-focus; }
+                                move-to(index) => {
+                                    root.active-row = index;
+                                    results-flick.reveal(index);
+                                    // The last rows fetch the next page, also
+                                    // when the list is too short to scroll
+                                    if index >= root.search-results.length - 5 {
+                                        root.fetch-more();
+                                    }
+                                }
+                                activated => { root.pick(self.station); }
+                                left-at-top => { search-input.focus-input(); }
+                                key(event) => {
+                                    // The window's favorite key stars the active row
+                                    if self.active >= 0 && !event.modifiers.control && !event.modifiers.alt
+                                        && !event.modifiers.meta && (event.text == "f" || event.text == "F"
+                                            || (DesktopShortcuts.enabled
+                                                && DesktopShortcuts.match-key(event) == ShortcutAction.toggle-favorite)) {
+                                        if !event.repeat {
+                                            root.favorite-toggled(self.station);
+                                        }
+                                        return accept;
+                                    }
+                                    // The Menu key lists the active row's streams
+                                    if self.active >= 0 && self.station.streams.length > 1 && !root.recording
+                                        && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                                        root.open-streams(self.active);
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
                             }
                         }
+                    }
 
-                        // The list's one Tab stop, over the active row
-                        cursor := KeyListCursor {
-                            property <BrowseStation> station: root.search-results[root.active-row];
-                            x: Theme.space-4;
-                            y: Theme.space-4 + max(0, root.active-row) * rows.row-height;
-                            width: rows.width - 2 * Theme.space-4;
-                            height: rows.row-height;
-                            count: root.search-results.length;
-                            active: root.active-row;
-                            // Come in on the first row in view
-                            start: ceil(-root.list-scroll / rows.row-height);
-                            page: max(1, floor(results-flick.height / rows.row-height) - 1);
-                            item-label: self.station.name;
-                            item-description: root.describe(self.station, root.state-of(self.station));
-                            item-selected: root.state-of(self.station) != StationState.none;
-                            ring-radius: Theme.radius-md;
-                            changed has-focus => { root.list-focused = self.has-focus; }
-                            move-to(index) => {
-                                root.active-row = index;
-                                results-flick.reveal(index);
-                                // The last rows fetch the next page, also
-                                // when the list is too short to scroll
-                                if index >= root.search-results.length - 5 {
-                                    root.fetch-more();
+                    ScrollBar {
+                        x: parent.width - self.width - Theme.space-2;
+                        y: Theme.space-4;
+                        height: parent.height - 2 * Theme.space-4;
+                        viewport-height: results-flick.height;
+                        content-height: results-flick.content-height;
+                        content-y <=> results-flick.content-y;
+                    }
+                }
+
+                // The streams of a result, to play another than the one its
+                // row shows. Over the list, under the row's codec and bitrate
+                // (above them when there is no room below). It takes the keys
+                // while open: the arrows, Home and End move, Enter or Space
+                // plays, Esc or a click elsewhere closes.
+                if root.streams-row >= 0 && root.streams-row < root.search-results.length: Rectangle {
+                    TouchArea {
+                        clicked => { root.close-streams(); }
+                        scroll-event(event) => { return accept; }
+                    }
+
+                    PopupCard {
+                        property <BrowseStation> station: root.search-results[root.streams-row];
+                        property <int> count: self.station.streams.length;
+                        // The row's top and bottom edge in the list's view
+                        property <length> row-top: Theme.space-4 + root.streams-row * Theme.row-media + root.list-scroll;
+                        property <length> below: self.row-top + Theme.row-media - Theme.space-8;
+                        x: max(Theme.space-4, parent.width - self.width - 58px);
+                        y: clamp(self.below + self.height <= parent.height - Theme.space-4
+                                ? self.below : self.row-top + Theme.space-8 - self.height,
+                            Theme.space-4, max(Theme.space-4, parent.height - self.height - Theme.space-4));
+                        width: min(300px, parent.width - 2 * Theme.space-4);
+                        height: min(self.count * root.link-height + 2 * Theme.space-4, parent.height - 2 * Theme.space-4);
+                        clip: true;
+                        accessible-role: none;
+
+                        FocusScope {
+                            focus-on-tab-navigation: false;
+                            focus-on-click: false;
+                            init => { self.focus(); }
+
+                            key-pressed(event) => {
+                                if event.text == Key.Escape {
+                                    root.close-streams();
+                                    return accept;
                                 }
-                            }
-                            activated => { root.pick(self.station); }
-                            left-at-top => { search-input.focus-input(); }
-                            key(event) => {
-                                // The window's favorite key stars the active row
-                                if self.active >= 0 && !event.modifiers.control && !event.modifiers.alt
-                                    && !event.modifiers.meta && (event.text == "f" || event.text == "F"
-                                        || (DesktopShortcuts.enabled
-                                            && DesktopShortcuts.match-key(event) == ShortcutAction.toggle-favorite)) {
-                                    if !event.repeat {
-                                        root.favorite-toggled(self.station);
+                                if event.text == Key.DownArrow {
+                                    root.streams-active = min(count - 1, root.streams-active + 1);
+                                    return accept;
+                                }
+                                if event.text == Key.UpArrow {
+                                    root.streams-active = max(0, root.streams-active - 1);
+                                    return accept;
+                                }
+                                if event.text == Key.Home || event.text == Key.End {
+                                    root.streams-active = event.text == Key.Home ? 0 : count - 1;
+                                    return accept;
+                                }
+                                if event.text == Key.Return || event.text == Key.Space {
+                                    if !event.repeat && root.streams-active >= 0 {
+                                        root.pick-stream(root.streams-active);
                                     }
                                     return accept;
                                 }
-                                // The Menu key lists the active row's streams
-                                if self.active >= 0 && self.station.streams.length > 1 && !root.recording
-                                    && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
-                                    root.open-streams(self.active);
-                                    return accept;
+                                // Nothing behind the menu takes a key meanwhile
+                                return accept;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-4;
+                                alignment: start;
+
+                                for stream[index] in station.streams: ChoiceRow {
+                                    height: root.link-height;
+                                    // "AAC · 128 kbps", and the server it comes from
+                                    label: stream.label != "" ? stream.label : stream.host;
+                                    trailing-text: stream.label != "" ? stream.host : "";
+                                    selected: stream.url == station.url;
+                                    highlighted: root.streams-active == index;
+                                    tab-stop: false;
+                                    clicked => { root.pick-stream(index); }
                                 }
-                                return reject;
                             }
                         }
                     }
                 }
 
-                ScrollBar {
-                    x: parent.width - self.width - Theme.space-2;
-                    y: Theme.space-4;
-                    height: parent.height - 2 * Theme.space-4;
-                    viewport-height: results-flick.height;
-                    content-height: results-flick.content-height;
-                    content-y <=> results-flick.content-y;
-                }
-            }
-
-            // The streams of a result, to play another than the one its
-            // row shows. Over the list, under the row's codec and bitrate
-            // (above them when there is no room below). It takes the keys
-            // while open: the arrows, Home and End move, Enter or Space
-            // plays, Esc or a click elsewhere closes.
-            if root.streams-row >= 0 && root.streams-row < root.search-results.length: Rectangle {
-                TouchArea {
-                    clicked => { root.close-streams(); }
-                    scroll-event(event) => { return accept; }
-                }
-
-                PopupCard {
-                    property <BrowseStation> station: root.search-results[root.streams-row];
-                    property <int> count: self.station.streams.length;
-                    // The row's top and bottom edge in the list's view
-                    property <length> row-top: Theme.space-4 + root.streams-row * Theme.row-media + root.list-scroll;
-                    property <length> below: self.row-top + Theme.row-media - Theme.space-8;
-                    x: max(Theme.space-4, parent.width - self.width - 58px);
-                    y: clamp(self.below + self.height <= parent.height - Theme.space-4
-                            ? self.below : self.row-top + Theme.space-8 - self.height,
-                        Theme.space-4, max(Theme.space-4, parent.height - self.height - Theme.space-4));
-                    width: min(300px, parent.width - 2 * Theme.space-4);
-                    height: min(self.count * root.link-height + 2 * Theme.space-4, parent.height - 2 * Theme.space-4);
-                    clip: true;
+                // A favorite was just removed (un-starred here, or in the main
+                // window a moment ago): the same offer as under the favorites
+                // list, over the bottom of the results, for as long as there
+                if root.can-undo: PopupCard {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - Theme.space-12;
+                    width: min(undo-row.preferred-width, parent.width - 2 * Theme.space-12);
+                    height: (root.touch ? Theme.control-touch : Theme.control-button) + 2 * Theme.space-4;
                     accessible-role: none;
 
-                    FocusScope {
-                        focus-on-tab-navigation: false;
-                        focus-on-click: false;
-                        init => { self.focus(); }
+                    undo-row := HorizontalLayout {
+                        padding-left: Theme.space-12;
+                        padding-right: Theme.space-4;
+                        spacing: Theme.space-4;
 
-                        key-pressed(event) => {
-                            if event.text == Key.Escape {
-                                root.close-streams();
-                                return accept;
-                            }
-                            if event.text == Key.DownArrow {
-                                root.streams-active = min(count - 1, root.streams-active + 1);
-                                return accept;
-                            }
-                            if event.text == Key.UpArrow {
-                                root.streams-active = max(0, root.streams-active - 1);
-                                return accept;
-                            }
-                            if event.text == Key.Home || event.text == Key.End {
-                                root.streams-active = event.text == Key.Home ? 0 : count - 1;
-                                return accept;
-                            }
-                            if event.text == Key.Return || event.text == Key.Space {
-                                if !event.repeat && root.streams-active >= 0 {
-                                    root.pick-stream(root.streams-active);
-                                }
-                                return accept;
-                            }
-                            // Nothing behind the menu takes a key meanwhile
-                            return accept;
+                        Text {
+                            text: "Removed from Favorites";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-md;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            // Said when it appears
+                            accessible-live-region: polite;
                         }
 
                         VerticalLayout {
-                            padding: Theme.space-4;
-                            alignment: start;
-
-                            for stream[index] in station.streams: ChoiceRow {
+                            alignment: center;
+                            undo-button := TextButton {
+                                label: "Undo";
                                 height: root.link-height;
-                                // "AAC · 128 kbps", and the server it comes from
-                                label: stream.label != "" ? stream.label : stream.host;
-                                trailing-text: stream.label != "" ? stream.host : "";
-                                selected: stream.url == station.url;
-                                highlighted: root.streams-active == index;
-                                tab-stop: false;
-                                clicked => { root.pick-stream(index); }
+                                changed has-focus => {
+                                    root.undo-focused = self.has-focus || undo-dismiss.has-focus;
+                                }
+                                clicked => { root.take-undo(); }
                             }
                         }
-                    }
-                }
-            }
 
-            // A favorite was just removed (un-starred here, or in the main
-            // window a moment ago): the same offer as under the favorites
-            // list, over the bottom of the results, for as long as there
-            if root.can-undo: PopupCard {
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - Theme.space-12;
-                width: min(undo-row.preferred-width, parent.width - 2 * Theme.space-12);
-                height: (root.touch ? Theme.control-touch : Theme.control-button) + 2 * Theme.space-4;
-                accessible-role: none;
-
-                undo-row := HorizontalLayout {
-                    padding-left: Theme.space-12;
-                    padding-right: Theme.space-4;
-                    spacing: Theme.space-4;
-
-                    Text {
-                        text: "Removed from Favorites";
-                        color: Theme.text-primary;
-                        font-size: Theme.font-md;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        // Said when it appears
-                        accessible-live-region: polite;
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        undo-button := TextButton {
-                            label: "Undo";
-                            height: root.link-height;
-                            changed has-focus => {
-                                root.undo-focused = self.has-focus || undo-dismiss.has-focus;
+                        VerticalLayout {
+                            alignment: center;
+                            undo-dismiss := IconButton {
+                                width: root.touch ? Theme.control-touch : 30px;
+                                height: self.width;
+                                icon: @image-url("../icons/xmark.svg");
+                                icon-size: Theme.icon-sm;
+                                label: "Dismiss";
+                                changed has-focus => {
+                                    root.undo-focused = self.has-focus || undo-button.has-focus;
+                                }
+                                clicked => { root.undo-dismissed(); }
                             }
-                            clicked => { root.take-undo(); }
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-                        undo-dismiss := IconButton {
-                            width: root.touch ? Theme.control-touch : 30px;
-                            height: self.width;
-                            icon: @image-url("../icons/xmark.svg");
-                            icon-size: Theme.icon-sm;
-                            label: "Dismiss";
-                            changed has-focus => {
-                                root.undo-focused = self.has-focus || undo-button.has-focus;
-                            }
-                            clicked => { root.undo-dismissed(); }
                         }
                     }
                 }
@@ -1327,6 +1700,7 @@ export component StationBrowserDialog inherits Rectangle {
         // A failed next page: the list stays, with the reason and Try Again
         // in a bar under it, only for as long as it has failed
         if root.search-error != "" && root.search-results.length > 0: HorizontalLayout {
+            padding-left: root.side-inset;
             height: root.link-height;
             alignment: center;
             spacing: Theme.space-6;

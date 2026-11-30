@@ -433,6 +433,58 @@ fn a_tinted_pill_can_be_read_for_every_accent() {
     report.finish();
 }
 
+/// The side panel of Search Stations (wide windows), which lies on the
+/// dialog's `surface`: its headings, Reset Filters and Try Again in accent
+/// text; a pick's name, and its station count in tertiary text at rest,
+/// secondary text once hovered or pressed and primary text once ticked
+/// (secondary is under 4.5:1 on the tint for some accents); the quiet lines
+/// (loading, failed, All countries, the count) in secondary text; and a
+/// ticked pick on the accent tint, with its tick.
+#[test]
+fn the_search_side_panel_can_be_read_for_every_accent() {
+    let mut report = Report::default();
+    for dark in [true, false] {
+        let theme = Palette::read(dark);
+        let surface = theme.get("surface");
+        for (text, layer) in [
+            ("text-primary", "surface"),
+            ("text-secondary", "surface"),
+            ("text-tertiary", "surface"),
+            ("text-primary", "hover-bg"),
+            ("text-secondary", "hover-bg"),
+            ("text-primary", "pressed-bg"),
+            ("text-secondary", "pressed-bg"),
+        ] {
+            report.check(
+                &format!("{} panel: {text} on {layer}", theme.name()),
+                theme.get(text),
+                theme.get(layer),
+                TEXT,
+            );
+        }
+        for (name, accent) in accents() {
+            let label = format!("{} {name} panel", theme.name());
+            report.check(
+                &format!("{label}: accent-text on surface"),
+                theme.accent_text(accent),
+                surface,
+                TEXT,
+            );
+            let graphic = theme.accent_graphic(accent);
+            let [resting, _] = theme.tint_alphas();
+            let ticked = over(graphic, resting, surface);
+            report.check(
+                &format!("{label}: text-primary on a ticked pick"),
+                theme.get("text-primary"),
+                ticked,
+                TEXT,
+            );
+            report.check(&format!("{label}: the tick"), graphic, ticked, GRAPHIC);
+        }
+    }
+    report.finish();
+}
+
 #[test]
 fn accent_fills_can_be_found_and_read_for_every_accent() {
     let mut report = Report::default();
