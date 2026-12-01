@@ -952,8 +952,14 @@ fn keys_draw(shot: &str) -> Vec<Drawn> {
         "{shot}: more than the field's row: {drawn:?}"
     );
     assert!(
-        drawn[1..].iter().all(|key| key.y == drawn[1].y),
-        "{shot}: {drawn:?}"
+        drawn[1..].iter().all(|key| *key == drawn[1]),
+        "{shot}: every key draws the same box: {drawn:?}"
+    );
+    // The field alone, not the Search button beside it (the two together
+    // are four fifths of the window's width)
+    assert!(
+        drawn[1].width * 10 < window.width * 7,
+        "{shot}: wider than the field: {drawn:?}"
     );
     drawn
 }
@@ -1214,7 +1220,11 @@ fn a_logo_on_its_way_when_the_dialog_closes_is_not_kept() {
     assert_eq!(search.logos_held(), 0);
     search.directory.let_go("/logo/");
     search.frames_for(Duration::from_millis(400));
-    assert_eq!(search.logos_held(), 0, "a late logo is not put on a closed list");
+    assert_eq!(
+        search.logos_held(),
+        0,
+        "a late logo is not put on a closed list"
+    );
 
     search.reopen();
     search.logos_shown();
