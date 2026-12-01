@@ -23,7 +23,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::mem;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -77,6 +77,61 @@ impl TapPoint {
         match self {
             TapPoint::BeforeEq => 1,
             TapPoint::AfterEq => 2,
+        }
+    }
+}
+
+/// Bits of a [`Running`] word below the generation: the tap's id
+const TAP_BITS: u32 = 8;
+
+/// A generation and the tap it takes its audio from, in one word, so a
+/// tap reads both at once: the generation above the tap's id.
+///
+/// Kept apart, a tap could read the tap point of a recording, and then,
+/// after that one stopped and the next started at the other tap point,
+/// the next one's generation: a batch from the wrong tap in the new file.
+///
+/// Generations count up from 1 and need 56 bits only after 2^56 starts:
+/// they can't run out.
+#[derive(Debug, Default)]
+struct Running(AtomicU64);
+
+impl Running {
+    fn pack(generation: u64, tap_id: u8) -> u64 {
+        generation << TAP_BITS | u64::from(tap_id)
+    }
+
+    fn load(&self) -> (u64, u8) {
+        let word = self.0.load(Ordering::SeqCst);
+        (word >> TAP_BITS, word as u8)
+    }
+
+    /// The generation if it takes audio from `tap`, else 0
+    fn generation_for(&self, tap: TapPoint, default_tap: TapPoint) -> u64 {
+        self.generation_for_with(tap, default_tap, || {})
+    }
+
+    /// [`generation_for`](Self::generation_for), with `between` run after
+    /// the read: the tests put a stop and a start there. Nothing is left
+    /// of it in `generation_for`.
+    #[inline(always)]
+    fn generation_for_with(
+        &self,
+        tap: TapPoint,
+        default_tap: TapPoint,
+        between: impl FnOnce(),
+    ) -> u64 {
+        let (generation, tap_id) = self.load();
+        between();
+        let at = if tap_id == 0 {
+            default_tap.id()
+        } else {
+            tap_id
+        };
+        if at == tap.id() {
+            generation
+        } else {
+            0
         }
     }
 }
@@ -223,10 +278,9 @@ impl ActiveRecording {
 #[derive(Default)]
 struct RecorderShared {
     active: Mutex<Option<ActiveRecording>>,
-    /// Generation of the running recording, 0 when idle
-    generation: AtomicU64,
-    /// `TapPoint::id()` of the running recording, 0 when idle
-    tap: AtomicU8,
+    /// Generation of the running recording and its `TapPoint::id()`, 0
+    /// when idle
+    running: Running,
     next_generation: AtomicU64,
 }
 
@@ -302,8 +356,10 @@ impl Recorder {
             handle: Some(handle),
             stats,
         });
-        self.shared.tap.store(options.tap.id(), Ordering::SeqCst);
-        self.shared.generation.store(generation, Ordering::SeqCst);
+        self.shared.running.0.store(
+            Running::pack(generation, options.tap.id()),
+            Ordering::SeqCst,
+        );
         Ok(())
     }
 
@@ -320,8 +376,7 @@ impl Recorder {
     fn stop_within(&self, timeout: Duration) -> Option<RecordingStatus> {
         let mut active = {
             let mut guard = self.lock_active();
-            self.shared.generation.store(0, Ordering::SeqCst);
-            self.shared.tap.store(0, Ordering::SeqCst);
+            self.shared.running.0.store(0, Ordering::SeqCst);
             guard.take()?
         };
         let finished = active.finish(Instant::now() + timeout);
@@ -334,7 +389,7 @@ impl Recorder {
 
     /// Whether a recording is running
     pub fn is_recording(&self) -> bool {
-        self.shared.generation.load(Ordering::SeqCst) != 0
+        self.shared.running.load().0 != 0
     }
 
     /// Progress of the running recording, `None` when idle.
@@ -347,11 +402,8 @@ impl Recorder {
 
     /// Generation of the running recording if it records from `tap`, else 0.
     fn generation_for(&self, tap: TapPoint) -> u64 {
-        if self.shared.tap.load(Ordering::SeqCst) == tap.id() {
-            self.shared.generation.load(Ordering::SeqCst)
-        } else {
-            0
-        }
+        // Idle is 0: no tap's, whatever the default
+        self.shared.running.generation_for(tap, tap)
     }
 
     /// Hand a batch to the writer if recording `generation` is still running.
@@ -982,6 +1034,54 @@ mod tests {
 
         let (_, channels, _) = decode_mp3(&path);
         assert_eq!(channels, 2);
+    }
+
+    #[test]
+    fn a_tap_never_feeds_the_next_recording_at_another_tap_point() {
+        // The tap before the EQ checks what to record: a recording there.
+        // Then that one stops and the next starts after the EQ. Read as
+        // two values, the tap point and then the generation, the tap found
+        // its point and the next recording's generation, and handed it a
+        // batch from before the EQ.
+        let (first, second) = (temp_path("tap-race-1"), temp_path("tap-race-2"));
+        let recorder = Recorder::new();
+        recorder.start(options(&first, TapPoint::BeforeEq)).unwrap();
+        let old = recorder.generation_for(TapPoint::BeforeEq);
+        assert_ne!(old, 0);
+        let seen = recorder.shared.running.generation_for_with(
+            TapPoint::BeforeEq,
+            TapPoint::BeforeEq,
+            || {
+                recorder.stop().unwrap();
+                recorder.start(options(&second, TapPoint::AfterEq)).unwrap();
+            },
+        );
+        let new = recorder.generation_for(TapPoint::AfterEq);
+        assert_ne!(new, 0);
+        assert_eq!(seen, old, "the stopped one, which takes nothing more");
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
+
+        // What the tap gathered for the stopped one goes nowhere
+        recorder.submit(seen, 44_100, 2, vec![0.5; 4096]);
+        let status = recorder.stop().unwrap();
+        assert_eq!(status.duration, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_recordings_tap_point_and_generation_change_together() {
+        let path = temp_path("tap-word");
+        let recorder = Recorder::new();
+        assert!(!recorder.is_recording());
+        assert_eq!(recorder.shared.running.load(), (0, 0));
+        recorder.start(options(&path, TapPoint::AfterEq)).unwrap();
+        let (generation, tap) = recorder.shared.running.load();
+        assert_eq!(tap, TapPoint::AfterEq.id());
+        assert_eq!(recorder.generation_for(TapPoint::AfterEq), generation);
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
+        recorder.stop().unwrap();
+        assert_eq!(recorder.shared.running.load(), (0, 0));
+        assert_eq!(recorder.generation_for(TapPoint::AfterEq), 0);
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
     }
 
     #[test]

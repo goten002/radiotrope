@@ -33,7 +33,7 @@
 //! dropped (its stream ends, and the phone can connect again).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 
 use super::opus::OpusPackets;
-use super::{TapPoint, QUEUE_BATCHES};
+use super::{Running, TapPoint, QUEUE_BATCHES, TAP_BITS};
 use crate::config::sound::FADE_OUT_MS;
 
 /// Channels of the stream
@@ -195,13 +195,12 @@ struct Encoder {
 struct ListenShared {
     listeners: Mutex<Vec<Listener>>,
     encoder: Mutex<Option<Encoder>>,
-    /// Generation of the running encoder, 0 when nobody listens
-    generation: AtomicU64,
-    next_generation: AtomicU64,
-    next_listener: AtomicU64,
+    /// Generation of the running encoder, 0 when nobody listens, and the
     /// `TapPoint::id()` listeners hear; 0 is the default (after the EQ, so
     /// phones hear what the speakers play, before volume)
-    tap: AtomicU8,
+    running: Running,
+    next_generation: AtomicU64,
+    next_listener: AtomicU64,
     /// Pieces the taps couldn't hand to a busy encoder
     dropped_batches: AtomicU64,
     /// Advertised bitrate of the playing station in kbps, 0 when unknown
@@ -273,7 +272,25 @@ impl Listen {
     /// Where in the playback chain listeners take the audio from (after
     /// the equalizer unless set)
     pub fn set_tap(&self, tap: TapPoint) {
-        self.shared.tap.store(tap.id(), Ordering::SeqCst);
+        self.update_running(|generation, _| (generation, tap.id()));
+    }
+
+    /// Change the generation, the tap or both in one step
+    fn update_running(&self, change: impl Fn(u64, u8) -> (u64, u8)) {
+        let running = &self.shared.running.0;
+        let mut word = running.load(Ordering::SeqCst);
+        loop {
+            let (generation, tap) = change(word >> TAP_BITS, word as u8);
+            match running.compare_exchange_weak(
+                word,
+                Running::pack(generation, tap),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(now) => word = now,
+            }
+        }
     }
 
     /// Tell the encoder the playing station's bitrate (`None` when it
@@ -298,13 +315,6 @@ impl Listen {
         self.shared.dropped_batches.load(Ordering::Relaxed)
     }
 
-    fn tap(&self) -> TapPoint {
-        match self.shared.tap.load(Ordering::SeqCst) {
-            1 => TapPoint::BeforeEq,
-            _ => TapPoint::AfterEq,
-        }
-    }
-
     /// A new station starts: the audio its taps hand over from now on is
     /// told apart from the last station's, which may still be fading out
     pub fn next_station(&self) -> u64 {
@@ -326,11 +336,7 @@ impl Listen {
 
     /// Generation of the running encoder if it listens at `tap`, else 0
     pub(super) fn generation_for(&self, tap: TapPoint) -> u64 {
-        if self.tap() == tap {
-            self.shared.generation.load(Ordering::SeqCst)
-        } else {
-            0
-        }
+        self.shared.running.generation_for(tap, TapPoint::AfterEq)
     }
 
     /// Hand audio to the encoder if `generation` is still running
@@ -376,7 +382,7 @@ impl Listen {
             tx,
             handle: Some(handle),
         });
-        self.shared.generation.store(generation, Ordering::SeqCst);
+        self.update_running(|_, tap| (generation, tap));
         Ok(())
     }
 
@@ -390,7 +396,7 @@ impl Listen {
 
     /// Stop the encoder; the listeners must be locked (or gone)
     fn stop_encoder(&self) {
-        self.shared.generation.store(0, Ordering::SeqCst);
+        self.update_running(|_, tap| (0, tap));
         let encoder = self.lock_encoder().take();
         if let Some(mut encoder) = encoder {
             let _ = encoder.tx.try_send(EncoderMsg::Finish);
@@ -885,6 +891,57 @@ mod tests {
         let got = read(&stream, 90, Duration::from_secs(5));
         assert!(got.len() >= 90, "only {} packets", got.len());
         assert_packets(&got);
+    }
+
+    #[test]
+    fn a_tap_never_feeds_listeners_at_another_tap_point() {
+        // The tap after the EQ checks what to send: listeners there. Then
+        // they are moved before the EQ, the last one leaves and a phone
+        // joins again. Read as two values, the tap found its point and the
+        // new encoder's generation, and sent it audio from after the EQ.
+        let listen = Listen::new();
+        let first = listen.subscribe("Pixel").unwrap();
+        let old = listen.generation_for(TapPoint::AfterEq);
+        assert_ne!(old, 0);
+        let mut second = None;
+        let seen =
+            listen
+                .shared
+                .running
+                .generation_for_with(TapPoint::AfterEq, TapPoint::AfterEq, || {
+                    listen.set_tap(TapPoint::BeforeEq);
+                    drop(first);
+                    second = Some(listen.subscribe("Pixel").unwrap());
+                });
+        let new = listen.generation_for(TapPoint::BeforeEq);
+        assert_ne!(new, 0);
+        assert_ne!(new, old);
+        assert_eq!(seen, old, "the stopped encoder, which takes nothing more");
+        assert_eq!(listen.generation_for(TapPoint::AfterEq), 0);
+        drop(second);
+    }
+
+    #[test]
+    fn the_tap_point_set_stays_while_nobody_listens() {
+        let listen = Listen::new();
+        // After the EQ unless set
+        let stream = listen.subscribe("Pixel").unwrap();
+        assert_ne!(listen.generation_for(TapPoint::AfterEq), 0);
+        assert_eq!(listen.generation_for(TapPoint::BeforeEq), 0);
+        drop(stream);
+        assert_eq!(listen.generation_for(TapPoint::AfterEq), 0);
+
+        listen.set_tap(TapPoint::BeforeEq);
+        assert_eq!(listen.generation_for(TapPoint::BeforeEq), 0);
+        let stream = listen.subscribe("Pixel").unwrap();
+        let generation = listen.generation_for(TapPoint::BeforeEq);
+        assert_ne!(generation, 0);
+        assert_eq!(listen.generation_for(TapPoint::AfterEq), 0);
+        // Moved while listening: the same encoder
+        listen.set_tap(TapPoint::AfterEq);
+        assert_eq!(listen.generation_for(TapPoint::AfterEq), generation);
+        assert_eq!(listen.generation_for(TapPoint::BeforeEq), 0);
+        drop(stream);
     }
 
     #[test]
