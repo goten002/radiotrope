@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::audio::owner::WriteOwner;
 use crate::config::sound::*;
 
 /// How loud matched stations play
@@ -321,66 +322,6 @@ pub enum LevelPhase {
     Settled,
 }
 
-/// Which station may write a readout, and whether it is writing now.
-///
-/// The word holds the station's number above its lowest bit, and that bit
-/// set while the station writes. A station writes only if it is still the
-/// one (a compare-and-swap that also sets the bit), and the engine, once it
-/// made another station the one or cleared the readout, waits for a write
-/// already under way to end. So the last values of a station that is
-/// stopped or fading out never land after the next station's, or after the
-/// readout was cleared. Checked first and stored after, as before, they
-/// could, in the few instructions between.
-///
-/// The audio thread never waits: it writes or gives up at once. Only the
-/// engine waits, and for no longer than a write of a few stores takes.
-/// The number goes up by one a station: it can't wrap in a lifetime.
-#[derive(Debug, Default)]
-struct ReadoutOwner(AtomicU64);
-
-/// The lowest bit of [`ReadoutOwner`]: the station is writing
-const WRITING: u64 = 1;
-
-impl ReadoutOwner {
-    /// A new station is the one; the last one can't write any more.
-    /// Returns once a write of the last one has ended.
-    fn claim(&self) -> u64 {
-        let before = self.0.fetch_add(2, Ordering::AcqRel);
-        self.wait_for_writes();
-        (before >> 1) + 1
-    }
-
-    /// `write` if `owner` is still the one, all of it before a new one is
-    /// made or the readout cleared. Never waits.
-    #[inline(always)]
-    fn write_if(&self, owner: u64, write: impl FnOnce()) {
-        let mine = owner << 1;
-        if self
-            .0
-            .compare_exchange(mine, mine | WRITING, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            write();
-            // The number may have moved on meanwhile: only the bit is ours
-            self.0.fetch_and(!WRITING, Ordering::Release);
-        }
-    }
-
-    fn wait_for_writes(&self) {
-        let mut spins = 0u32;
-        while self.0.load(Ordering::Acquire) & WRITING != 0 {
-            // The audio thread is a few stores from done, unless it was
-            // preempted there: then let it run
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    }
-}
-
 /// What station volume matching is doing now, written by the playing
 /// station's [`LevelSource`](super::level::LevelSource) and read by the
 /// app. Lock-free.
@@ -388,7 +329,7 @@ impl ReadoutOwner {
 pub struct LevelReadout {
     /// The station allowed to write: one that is fading out or stopped
     /// can't
-    owner: ReadoutOwner,
+    owner: WriteOwner,
     phase: AtomicU8,
     /// Gain applied now, in dB (f32 bits)
     gain_db: AtomicU32,
@@ -481,7 +422,7 @@ impl LevelReadout {
 #[derive(Debug, Default)]
 pub struct HumReadout {
     /// The station allowed to write (see [`LevelReadout`])
-    owner: ReadoutOwner,
+    owner: WriteOwner,
     /// The hum's frequency in Hz (the bits of an `f32`), 0 for none
     hz: AtomicU32,
 }
@@ -525,6 +466,7 @@ impl HumReadout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::owner::engine_during_write;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -620,27 +562,6 @@ mod tests {
     }
 
     // --- The readouts' owner ---
-
-    /// Runs `engine` on a thread of its own while the audio thread is
-    /// between its check and its stores (`write` puts its argument there).
-    /// Returns once `engine` made a new owner and has had time to run on:
-    /// it must still wait, the write not done.
-    fn engine_during_write<'s>(
-        s: &'s thread::Scope<'s, '_>,
-        owner: &'s ReadoutOwner,
-        was: u64,
-        engine: impl FnOnce() + Send + 's,
-    ) {
-        let engine = s.spawn(engine);
-        while owner.0.load(Ordering::SeqCst) >> 1 == was {
-            thread::yield_now();
-        }
-        thread::sleep(Duration::from_millis(20));
-        assert!(
-            !engine.is_finished(),
-            "the engine went on while a write was under way"
-        );
-    }
 
     #[test]
     fn a_stopped_stations_last_level_never_lands_after_the_clear() {
