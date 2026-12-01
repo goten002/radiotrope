@@ -129,6 +129,9 @@ export global Theme {
     // accent-graphic, so it shows for a white or a black accent too.
     out property <color> accent-tint: accent-graphic.with-alpha(dark-mode ? 0.16 : 0.12);
     out property <color> accent-tint-strong: accent-graphic.with-alpha(dark-mode ? 0.24 : 0.18);
+    // Drawn over accent-tint it gives accent-tint-strong: for a highlight
+    // that fades in over a tint that doesn't (1 - 0.76 / 0.84, 1 - 0.82 / 0.88)
+    out property <color> accent-tint-raise: accent-graphic.with-alpha(dark-mode ? 0.095 : 0.068);
     // Decoration: the glow on the header, the controls and dialogs
     out property <color> accent-glow: accent-base.with-alpha(dark-mode ? 0.18 : 0.14);
 
@@ -163,11 +166,14 @@ export global Theme {
     out property <color> disabled-text: dark-mode ? #7a7d83 : #a3a6ac;
 
     // ── Keyboard focus ──
-    // Ring around the control that has keyboard focus
-    out property <color> focus-ring: text-primary;
+    // Ring around the control that has keyboard focus: the accent as its
+    // marks have it, so it shows at 3:1 on every layer for any accent
+    out property <color> focus-ring: accent-graphic;
     out property <length> focus-ring-width: 2px;
-    // How far the ring sits outside the control's edge
-    out property <length> focus-ring-offset: 3px;
+    // How far the ring's outer edge sits outside the control's edge: the
+    // ring's width and a gap as wide, so it reads as a ring around the
+    // control and not as a thicker edge (a filled accent button too)
+    out property <length> focus-ring-offset: 4px;
 
     // ── Menus and hover states ──
     out property <color> popup-surface: card;

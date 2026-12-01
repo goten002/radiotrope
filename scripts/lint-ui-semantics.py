@@ -2,7 +2,7 @@
 """Semantics lint for the Slint UI: keeps new controls from shipping
 mouse-only or unnamed.
 
-Two rules, checked in every .slint file under crates/radiotrope-app/ui:
+Three rules, checked in every .slint file under crates/radiotrope-app/ui:
 
   touch  A component that has a TouchArea must set `accessible-role`
          somewhere in its body: something clickable is a control, and a
@@ -15,9 +15,16 @@ Two rules, checked in every .slint file under crates/radiotrope-app/ui:
          Slint gives every Image the `image` role, so an unnamed one is read
          as "image". Decoration gets `accessible-role: none`.
 
+  keys   A `PopupWindow` must call `FocusMode.key-pressed(event)` from its
+         key handler, or hold a component of the same file that does (the
+         menus' `MenuPane`). Focus rings show only while the keyboard is in
+         use, and a popup's keys don't pass through the window's or a
+         dialog's key scope: a popup that doesn't say so has no ring when
+         it is opened with the mouse and then used with the arrows.
+
 Exceptions are listed in scripts/ui-semantics-allow.txt, one per line:
 
-  <file under ui/> <Component> <touch|image>   # why
+  <file under ui/> <Component> <touch|image|keys>   # why
 
 An entry that no longer matches anything fails too, so the list stays short.
 
@@ -40,6 +47,8 @@ IMAGE = re.compile(r"\bImage\s*\{")
 # `none` hides an element; it doesn't make a control
 ROLE = re.compile(r"\baccessible-role\s*:(?!\s*none\b)")
 ROLE_OR_LABEL = re.compile(r"\baccessible-(?:role|label)\s*:")
+POPUP = re.compile(r"\bPopupWindow\s*\{")
+KEY_NOTED = re.compile(r"\bFocusMode\s*\.\s*key-pressed\s*\(")
 
 
 def string_end(text, start):
@@ -131,6 +140,12 @@ def check_file(path, rel):
     """Findings in one file, as (rel, line, component, kind, message)."""
     code = blank_comments_and_strings(path.read_text(encoding="utf-8"))
     findings = []
+    # The file's components that note a key themselves
+    noting = [
+        match.group(1)
+        for match in COMPONENT.finditer(code)
+        if KEY_NOTED.search(code[match.end() - 1 : block_end(code, match.end() - 1)])
+    ]
     pos = 0
     while True:
         match = COMPONENT.search(code, pos)
@@ -171,6 +186,22 @@ def check_file(path, rel):
                         "Image with no accessible-role or accessible-label",
                     )
                 )
+
+        for m in POPUP.finditer(body):
+            popup_open = m.end() - 1
+            popup = body[popup_open : block_end(body, popup_open)]
+            if not KEY_NOTED.search(popup) and not any(
+                re.search(rf"\b{re.escape(name)}\s*\{{", popup) for name in noting
+            ):
+                findings.append(
+                    (
+                        rel,
+                        line_of(code, start + m.start()),
+                        name,
+                        "keys",
+                        "PopupWindow that never calls FocusMode.key-pressed(event)",
+                    )
+                )
     return findings
 
 
@@ -184,8 +215,8 @@ def read_allow(path):
         if not line:
             continue
         parts = line.split()
-        if len(parts) != 3 or parts[2] not in ("touch", "image"):
-            raise ValueError(f"{path}:{number}: expected '<file> <Component> <touch|image>'")
+        if len(parts) != 3 or parts[2] not in ("touch", "image", "keys"):
+            raise ValueError(f"{path}:{number}: expected '<file> <Component> <touch|image|keys>'")
         allowed[tuple(parts)] = number
     return allowed
 
@@ -224,7 +255,8 @@ def main():
     if failures or stale:
         print(
             f"\n{len(failures)} finding(s), {len(stale)} stale allow-list line(s). "
-            "Give the control a role (or the image a role or label), "
+            "Give the control a role (or the image a role or label, or the popup's "
+            "key handler FocusMode.key-pressed(event)), "
             f"or list it in {args.allow.name} with the reason.",
             file=sys.stderr,
         )

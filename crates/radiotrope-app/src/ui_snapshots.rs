@@ -45,6 +45,12 @@ pub fn parse_scale(value: &str) -> Result<f32, String> {
         .ok_or_else(|| "scale must be a number between 0.25 and 8".into())
 }
 
+/// `--accent`: a hex color as the Accent Color dialog takes it
+pub fn parse_accent(value: &str) -> Result<(u8, u8, u8), String> {
+    radiotrope_app::hex_color::parse_hex_color(value)
+        .ok_or_else(|| "accent must be a hex color such as #ffd866".into())
+}
+
 /// The window size the screens are drawn at
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum Size {
@@ -85,6 +91,9 @@ pub struct Options {
     pub touch: bool,
     /// Only the shots whose names start with one of these (comma-separated)
     pub only: Option<String>,
+    /// The accent color (red, green, blue) in every shot that doesn't set
+    /// its own, instead of the default
+    pub accent: Option<(u8, u8, u8)>,
 }
 
 struct Shot {
@@ -1508,6 +1517,9 @@ fn stage<W: Canvas>(
     crate::setup_text_util(&ui);
     crate::window_settings::setup_hex_color(&ui);
     seed(&ui);
+    if let Some((red, green, blue)) = options.accent {
+        ui.set_accent_color(Color::from_rgb_u8(red, green, blue));
+    }
     configure(&ui, shot);
     let needs_layout = matches!(shot.screen, "menu" | "view-group" | "tools-group");
     if !needs_layout {
@@ -2773,6 +2785,18 @@ mod osk_tests;
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "labels_femtovg_test.rs"]
 mod labels_femtovg_tests;
+
+#[cfg(test)]
+#[path = "row_reuse_test.rs"]
+mod row_reuse_tests;
+
+#[cfg(test)]
+#[path = "focus_mode_test.rs"]
+mod focus_mode_tests;
+
+#[cfg(test)]
+#[path = "focus_ring_audit.rs"]
+mod focus_ring_audit;
 
 #[cfg(test)]
 #[path = "search_review_test.rs"]
