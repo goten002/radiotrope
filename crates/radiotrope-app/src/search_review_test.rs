@@ -35,6 +35,9 @@ struct Directory {
     requests: Arc<Mutex<Vec<String>>>,
     /// Requests whose path and query contain the key wait this long
     delays: Arc<Mutex<HashMap<String, Duration>>>,
+    /// Requests whose path and query contain one of these wait until it is
+    /// let go
+    held: Arc<Mutex<Vec<String>>>,
     /// Answer 503 to everything
     failing: Arc<AtomicBool>,
     /// How many stations every list has
@@ -59,12 +62,14 @@ impl Directory {
             base: format!("{origin}/v1"),
             requests: Default::default(),
             delays: Default::default(),
+            held: Default::default(),
             failing: Default::default(),
             stations: Arc::new(AtomicUsize::new(2500)),
         };
-        let (requests, delays, failing, stations) = (
+        let (requests, delays, held, failing, stations) = (
             directory.requests.clone(),
             directory.delays.clone(),
+            directory.held.clone(),
             directory.failing.clone(),
             directory.stations.clone(),
         );
@@ -72,9 +77,10 @@ impl Directory {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let (requests, delays, failing, stations, origin, logo) = (
+                let (requests, delays, held, failing, stations, origin, logo) = (
                     requests.clone(),
                     delays.clone(),
+                    held.clone(),
                     failing.clone(),
                     stations.clone(),
                     origin.clone(),
@@ -106,6 +112,16 @@ impl Directory {
                     if let Some(delay) = delay {
                         std::thread::sleep(delay);
                     }
+                    let waiting = Instant::now();
+                    while waiting.elapsed() < PATIENCE
+                        && held
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|key| target.contains(key.as_str()))
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     let (status, kind, body) = if failing.load(Ordering::Relaxed) {
                         (503, "application/json", b"{}".to_vec())
                     } else if target.starts_with("/logo/") {
@@ -133,6 +149,22 @@ impl Directory {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(part.to_string(), delay);
+    }
+
+    /// Requests with `part` in their path and query get no answer until
+    /// [`Self::let_go`]: a wait that no slow machine can outlast
+    fn hold(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(part.to_string());
+    }
+
+    fn let_go(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key| key != part);
     }
 
     /// How many requests had `part` in their path and query
@@ -743,9 +775,7 @@ fn nothing_found_and_a_short_list_end_the_list() {
 #[test]
 fn the_list_stays_with_its_focus_until_the_new_one_comes() {
     let mut search = Search::open_default();
-    search
-        .directory
-        .delay("q=slow", Duration::from_millis(3000));
+    search.directory.hold("q=slow");
     // Into the list with the keyboard, and down it
     for _ in 0..4 {
         press(&search.ui, Key::DownArrow);
@@ -778,6 +808,7 @@ fn the_list_stays_with_its_focus_until_the_new_one_comes() {
     assert!(search.ui.get_search_loading(), "still on its way");
     assert!(search.ui.get_browse_reload_hint());
 
+    search.directory.let_go("q=slow");
     search.frames_until("the new list", |ui| !ui.get_search_loading());
     search.frame();
     assert_eq!(search.first_name(), "slow 1");
@@ -862,9 +893,7 @@ fn the_count_says_how_many_the_directory_has() {
 #[test]
 fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
     let mut search = Search::open_default();
-    search
-        .directory
-        .delay("q=hang", Duration::from_millis(2000));
+    search.directory.hold("q=hang");
     // Five filters changed in a row while the first request hangs
     for name in ["hang-a", "hang-b", "hang-c", "hang-d", "hang-e"] {
         search
@@ -880,6 +909,7 @@ fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
     assert_eq!(search.first_name(), "Station 1", "the list stays meanwhile");
     assert!(search.ui.get_search_loading());
 
+    search.directory.let_go("q=hang");
     search.frames_until("the newest", |ui| !ui.get_search_loading());
     assert_eq!(search.first_name(), "hang-e 1");
     assert_eq!(search.directory.asked("q=hang-a"), 1);
