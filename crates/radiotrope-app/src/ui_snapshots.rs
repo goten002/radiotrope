@@ -602,7 +602,7 @@ const SHOTS: &[Shot] = &[
         "search-results",
         "search",
         "results",
-        "Station results for a name; \"24 of 1,280 stations\" while the directory has more.",
+        "Station results for a name; \"24 of 1280 stations\" while the directory has more.",
     ),
     Shot::new(
         "search-results-min",
@@ -2211,6 +2211,12 @@ fn configure(ui: &App, shot: &Shot) {
             {
                 ui.set_has_more(true);
                 ui.set_search_total(1280);
+            }
+            // The longest pills beside the longest count the row has to
+            // take: "24 of 12480 stations"
+            if shot.state.starts_with("long-filters") {
+                ui.set_has_more(true);
+                ui.set_search_total(12_480);
             }
             if shot.state == "no-logos" {
                 ui.set_browse_logos(ModelRc::default());

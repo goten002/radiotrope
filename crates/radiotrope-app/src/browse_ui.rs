@@ -91,6 +91,9 @@ pub(crate) fn setup(
             let Some(ui) = browse.ui.upgrade() else {
                 return;
             };
+            // The logos of the rows it opens on (a list that came while
+            // it was closed has none yet)
+            browse.row_logos.refresh(&ui);
             let old = list_age().is_some_and(|age| age >= LIST_FRESH);
             if old && ui.get_search_results().row_count() > 0 && !ui.get_search_loading() {
                 let query = lock(&browse.state).0.clone();
@@ -576,7 +579,11 @@ fn start_browse(browse: &Browse, worker: &SearchWorker, query: BrowseQuery) {
 /// Ask for the first page of `query`, for a new list or (`keep_place`) to
 /// bring the one on screen up to date
 fn ask_first_page(browse: &Browse, worker: &SearchWorker, query: BrowseQuery, keep_place: bool) {
-    *lock(&browse.state) = (query.clone(), 0);
+    // The list on screen is still the one paged so far while it is only
+    // brought up to date: its offset moves when the answer is shown
+    if !keep_place {
+        *lock(&browse.state) = (query.clone(), 0);
+    }
     let asked = browse.asked.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(ui) = browse.ui.upgrade() {
         ui.set_search_error(Default::default());
@@ -611,10 +618,22 @@ fn show_answer(
             Ok(results) => {
                 lock(&browse.state).1 = request.offset;
                 show_browse_results(&ui, results, true, browse);
+                // A page that came after the dialog closed: the closed
+                // list is no longer for it
+                if !ui.get_browse_open() {
+                    shorten_closed_list(&ui, browse);
+                }
             }
             // The offset stayed, so the retry asks for this page again
             Err(e) => show_browse_error(&ui, &e),
         }
+        return;
+    }
+    // The list on screen was only to be brought up to date and the
+    // directory can't be reached: it stays as it is, and is asked for
+    // again the next time the dialog opens
+    if request.keep_place && results.is_err() {
+        ui.set_search_loading(false);
         return;
     }
     // The list on screen until now goes, with the logos on their way to it
@@ -627,6 +646,7 @@ fn show_answer(
     }
     match results {
         Ok(results) => {
+            lock(&browse.state).1 = 0;
             LIST_LOADED.set(Some(std::time::Instant::now()));
             #[cfg(test)]
             LIST_AGED.set(std::time::Duration::ZERO);
@@ -664,12 +684,16 @@ fn show_browse_results(ui: &App, results: SearchResults, append: bool, browse: &
         ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(no_logos))));
     }
     ui.set_has_more(results.has_more);
-    // "100 of 2,500 stations", when the directory says how many it has
+    // "100 of 2500 stations", when the directory says how many it has
     let total = results.total.and_then(|total| i32::try_from(total).ok());
     ui.set_search_total(total.unwrap_or(-1));
     ui.set_search_error(Default::default());
     BROWSE_FAILURES.set(0);
-    browse.row_logos.refresh(ui);
+    // A closed dialog shows no logos: an answer that comes after it
+    // closed loads none (they come when it opens)
+    if ui.get_browse_open() {
+        browse.row_logos.refresh(ui);
+    }
 }
 
 /// Add a page to the end of the list on screen: the rows there stay as

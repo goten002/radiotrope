@@ -472,25 +472,14 @@ export component StationBrowserDialog inherits Rectangle {
         : root.sort-order == "most-played" && root.named ? "most-played" : "popular";
     // How many stations the directory has for this search (-1: it didn't say)
     in property <int> total: -1;
-    // How many stations are listed, of how many: "100 of 2,500 stations".
-    // Without the directory's total, "100+ stations" while it has more.
+    // How many stations are listed, of how many: "100 of 2500 stations"
+    // (plain numbers, no thousands separator). Without the directory's
+    // total, "100+ stations" while it has more.
     out property <string> count-label: root.search-results.length == 0 ? ""
         : root.total > root.search-results.length
-            ? "\{root.grouped(root.search-results.length)} of \{root.grouped(root.total)} stations"
+            ? "\{root.search-results.length} of \{root.total} stations"
         : root.search-results.length == 1 && !root.has-more ? "1 station"
-        : "\{root.grouped(root.search-results.length)}\{root.has-more ? "+" : ""} stations";
-
-    // The three digits of a group: 7 as "007"
-    pure function group(n: int) -> string {
-        return n < 10 ? "00\{n}" : n < 100 ? "0\{n}" : "\{n}";
-    }
-
-    // A count with its thousands apart: 2,500
-    pure function grouped(n: int) -> string {
-        return n < 1000 ? "\{n}"
-            : n < 1000000 ? "\{floor(n / 1000)},\{root.group(mod(n, 1000))}"
-            : "\{floor(n / 1000000)},\{root.group(mod(floor(n / 1000), 1000))},\{root.group(mod(n, 1000))}";
-    }
+        : "\{root.search-results.length}\{root.has-more ? "+" : ""} stations";
 
     // Another list is on its way while this one stays on screen (a filter
     // or the order changed, or another name is searched)

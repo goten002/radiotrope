@@ -792,7 +792,7 @@ fn the_list_stays_with_its_focus_until_the_new_one_comes() {
     }
     assert_eq!(search.rows(), 100, "the rows stay while it loads");
     assert_eq!(search.first_name(), "Station 1");
-    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
     assert!(search.ui.get_browse_list_focused(), "and so does the focus");
     assert_eq!(search.ui.get_browse_active_row(), 3);
     assert!(!search.ui.get_browse_reload_hint(), "no line yet");
@@ -867,9 +867,9 @@ fn a_list_that_goes_gives_its_focus_to_the_search_field() {
 #[test]
 fn the_count_says_how_many_the_directory_has() {
     let mut search = Search::open_default();
-    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
     search.next_page();
-    assert_eq!(search.ui.get_browse_count(), "200 of 2,500 stations");
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
     // All of them listed
     search.search("few");
     assert_eq!(search.ui.get_browse_count(), "3 stations");
@@ -881,10 +881,10 @@ fn the_count_says_how_many_the_directory_has() {
         .stations
         .store(1_234_567, Ordering::Relaxed);
     search.search("many");
-    assert_eq!(search.ui.get_browse_count(), "100 of 1,234,567 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 1234567 stations");
     search.directory.stations.store(2005, Ordering::Relaxed);
     search.search("some");
-    assert_eq!(search.ui.get_browse_count(), "100 of 2,005 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2005 stations");
     // A directory that doesn't say: as before
     search.ui.set_search_total(-1);
     assert_eq!(search.ui.get_browse_count(), "100+ stations");
@@ -1043,7 +1043,7 @@ fn closed_and_opened_again_it_is_as_it_was_left() {
     assert_eq!(search.first_name(), "jazz 1");
     assert_eq!(search.ui.get_browse_scroll(), scroll);
     assert_eq!(search.ui.get_browse_visible_first(), first_in_view);
-    assert_eq!(search.ui.get_browse_count(), "200 of 2,500 stations");
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
     assert!(!search.ui.get_search_loading());
     // From the disk cache: the directory's stations are not asked for
     search.logos_shown();
@@ -1096,11 +1096,11 @@ fn a_list_kept_for_a_day_shows_at_once_and_is_asked_for_again() {
     search.reopen();
     assert_eq!(search.rows(), 100, "the old list shows at once");
     assert_eq!(search.ui.get_browse_scroll(), scroll);
-    assert_eq!(search.ui.get_browse_count(), "100 of 2,500 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
     assert!(search.ui.get_search_loading());
     search.frames_until("the list again", |ui| !ui.get_search_loading());
     assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
-    assert_eq!(search.ui.get_browse_count(), "100 of 2,600 stations");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2600 stations");
     assert_eq!(search.ui.get_browse_scroll(), scroll, "at the place it was");
 
     // It is new now
@@ -1171,6 +1171,126 @@ fn a_new_session_starts_fresh_but_for_the_order() {
         })
         .collect();
     assert_eq!(kept, ["search_order"]);
+}
+
+#[test]
+fn an_answer_that_comes_after_closing_loads_no_logos() {
+    let mut search = Search::open_default();
+    search.logos_shown();
+    // Another list is asked for, and the dialog closes before it comes
+    search.directory.hold("q=late");
+    search
+        .ui
+        .invoke_search_stations("late".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    search.directory.let_go("q=late");
+    search.frames_until("the late list", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "late 1", "the list is kept for later");
+    search.frames_for(Duration::from_millis(300));
+    assert_eq!(search.logos_held(), 0, "with no logo while it is closed");
+
+    // Opened, its rows get theirs
+    search.reopen();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+}
+
+#[test]
+fn a_logo_on_its_way_when_the_dialog_closes_is_not_kept() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    // The first logos are asked for and the directory takes its time
+    search.directory.hold("/logo/");
+    search.search("");
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("/logo/") == 0 {
+        assert!(Instant::now() < deadline, "waited too long for a logo");
+        search.frame();
+    }
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    search.directory.let_go("/logo/");
+    search.frames_for(Duration::from_millis(400));
+    assert_eq!(search.logos_held(), 0, "a late logo is not put on a closed list");
+
+    search.reopen();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+    search.close();
+}
+
+#[test]
+fn a_page_that_comes_after_closing_does_not_grow_the_kept_list() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    // The fourth page is on its way when the dialog closes
+    search.directory.hold("cursor=300");
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.frame();
+    search.close();
+    assert_eq!(search.rows(), 300);
+    search.directory.let_go("cursor=300");
+    search.frames_until("the late page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 300, "three pages are kept, no more");
+    assert_eq!(search.ui.get_browse_logos().row_count(), 300);
+    assert!(search.ui.get_has_more());
+    assert_eq!(search.logos_held(), 0);
+
+    // Opened again, the list goes on from there
+    search.reopen();
+    search.next_page();
+    assert_eq!(search.rows(), 400);
+    let last = search.ui.get_search_results().row_data(399);
+    assert_eq!(last.map(|station| station.name), Some("Station 400".into()));
+    search.close();
+}
+
+#[test]
+fn a_kept_list_stays_when_it_cant_be_brought_up_to_date() {
+    let mut search = Search::open_default();
+    search.next_page();
+    for _ in 0..3 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < 0.0);
+    search.close();
+
+    // The day after, with no directory to ask: the list shows and stays
+    crate::browse_ui::age_list(Duration::from_secs(25 * 60 * 60));
+    search.directory.failing.store(true, Ordering::Relaxed);
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    assert!(search.ui.get_search_loading(), "it is asked for again");
+    search.frames_until("the answer", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.rows(), 200, "the list stays");
+    assert_eq!(search.ui.get_search_error(), "", "and nothing is said");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
+
+    // The directory is back: the next page follows the rows kept
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    let last = search.ui.get_search_results().row_data(299);
+    assert_eq!(last.map(|station| station.name), Some("Station 300".into()));
+
+    // And the next opening asks for the list again
+    search.close();
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    search.frames_until("the list again", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.first_name(), "Station 1");
+    search.close();
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

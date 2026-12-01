@@ -114,9 +114,14 @@ impl RowLogos {
         }
     }
 
-    /// Put a loaded logo on its row, if the row is still near the screen
+    /// Put a loaded logo on its row, if the row is still near the screen.
+    /// Not once the dialog has closed: a logo that was on its way then
+    /// would stay in memory until the dialog closed the next time.
     fn set_logo(&self, ui: &App, gen: u64, row: usize, rgba: &[u8], w: u32, h: u32) {
-        if self.gen.load(Ordering::Relaxed) != gen || !keep_range(ui).contains(&row) {
+        if self.gen.load(Ordering::Relaxed) != gen
+            || !ui.get_browse_open()
+            || !keep_range(ui).contains(&row)
+        {
             return;
         }
         let model = ui.get_browse_logos();
