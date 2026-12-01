@@ -8,7 +8,7 @@ use radiotrope_app::data::types::{FavoriteSort, Station};
 use radiotrope_app::network::browse_logos::BrowseLogos;
 use radiotrope_app::network::logo::LogoService;
 
-use crate::app::controller::fresh_streams::{self, Lookup};
+use crate::app::controller::fresh_streams::{self, BatchLookup};
 use crate::app::state::AppSnapshot;
 use crate::context::lock;
 
@@ -74,9 +74,9 @@ pub(crate) struct Upkeep {
     pub(crate) browse_logos: Arc<BrowseLogos>,
     /// The cached directory answers; none when their folder can't be made
     pub(crate) api_cache: Option<radiotrope_app::network::ApiCache>,
-    /// Asks the directory for a station past the cache, for the
+    /// Asks the directory about several stations at once, for the
     /// favorites' monthly check; none leaves the check out
-    pub(crate) lookup: Option<Lookup>,
+    pub(crate) lookup: Option<BatchLookup>,
 }
 
 /// What one pass of the daily trim changed that the window shows or the
@@ -149,13 +149,21 @@ impl Upkeep {
     }
 
     /// Look up in the directory the favorites from it that weren't for a
-    /// month (see `FAVORITE_CHECK_AFTER`), a few a pass, and take in the
-    /// streams it lists that they lack. Nothing of a favorite is taken
-    /// away, whatever the directory says. The first lookup that fails ends
-    /// the pass: the directory isn't in reach, and the rest stay due.
-    /// Returns how many were looked up.
+    /// month (see `FAVORITE_CHECK_AFTER`), the longest-waiting first, in
+    /// one request for the pass (`FAVORITE_CHECKS_PER_PASS` of them at
+    /// most), and take in the streams it lists that they lack.
+    ///
+    /// Nothing of a favorite is taken away, whatever the directory says:
+    /// - a station it has gives the favorite the streams it lacks;
+    /// - a station it merged into another does the same, and the favorite
+    ///   takes the other's directory id, to be found under it next time;
+    /// - a station it no longer has leaves the favorite as it is.
+    ///
+    /// With no answer (the directory isn't in reach) nothing is marked,
+    /// and all stay due. Returns how many were looked up.
     fn check_favorites(&self) -> usize {
         use radiotrope_app::config::providers::{FAVORITE_CHECKS_PER_PASS, FAVORITE_CHECK_AFTER};
+        use radiotrope_app::providers::DirectoryAnswer;
         let Some(lookup) = &self.lookup else {
             return 0;
         };
@@ -165,20 +173,32 @@ impl Upkeep {
             FAVORITE_CHECK_AFTER,
             FAVORITE_CHECKS_PER_PASS,
         );
-        let mut checked = 0;
-        for (id, directory_id) in due {
-            let Ok(found) = lookup(&directory_id) else {
-                break;
-            };
-            lock(&self.favorites).directory_checked(
-                &id,
-                found.as_ref(),
-                now,
-                crate::stream_edit::MAX_STREAMS,
-            );
-            checked += 1;
+        if due.is_empty() {
+            return 0;
         }
-        checked
+        let ids: Vec<String> = due
+            .iter()
+            .map(|(_, directory_id)| directory_id.clone())
+            .collect();
+        let answers = match lookup(&ids) {
+            // An answer for each, or it is no answer
+            Ok(answers) if answers.len() == due.len() => answers,
+            _ => return 0,
+        };
+        let max = crate::stream_edit::MAX_STREAMS;
+        let mut favorites = lock(&self.favorites);
+        for ((id, _), answer) in due.iter().zip(&answers) {
+            match answer {
+                DirectoryAnswer::Found(station) => {
+                    favorites.directory_checked(id, Some(station), now, max)
+                }
+                DirectoryAnswer::Merged(survivor) => {
+                    favorites.directory_merged(id, survivor, now, max)
+                }
+                DirectoryAnswer::Missing => favorites.directory_checked(id, None, now, max),
+            };
+        }
+        due.len()
     }
 }
 
@@ -316,7 +336,7 @@ mod offline_tests {
     }
 
     /// The player started on `root`'s files, as `main` starts it
-    fn start(root: &Path, favorites_path: &Path, lookup: Option<Lookup>) -> Upkeep {
+    fn start(root: &Path, favorites_path: &Path, lookup: Option<BatchLookup>) -> Upkeep {
         let favorites = FavoritesManager::load_from(favorites_path).unwrap();
         let logos = ImageCache::with_dir(root.join("cache/logos")).unwrap();
         let browse = ImageCache::with_dir(root.join("cache/browse-logos")).unwrap();
@@ -377,7 +397,7 @@ mod offline_tests {
         let favorites_path = a_year_old_player(&root);
         let asked = Arc::new(AtomicUsize::new(0));
         let count = asked.clone();
-        let offline: Lookup = Arc::new(move |_| {
+        let offline: BatchLookup = Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             Err(AppError::NotFound("no network".into()))
         });
@@ -409,7 +429,7 @@ mod offline_tests {
         assert!(!upkeep.logo_service.cache().has("00000000deadbeef"));
         // ...and the favorites have all of theirs
         assert_favorites_whole(&upkeep);
-        // One lookup a pass was enough to learn the directory is away
+        // One request a pass, and it learned the directory is away
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         // Nothing was marked as looked up: all are still due
         assert!(!lock(&upkeep.favorites).is_dirty());
@@ -441,28 +461,41 @@ mod offline_tests {
     }
 
     #[test]
-    fn back_online_the_monthly_check_adds_streams_a_few_favorites_a_pass() {
+    fn back_online_the_monthly_check_asks_once_and_only_adds() {
         use radiotrope_app::config::providers::FAVORITE_CHECKS_PER_PASS;
         let root = temp_dir("check");
         let favorites_path = a_year_old_player(&root);
         // The directory: station 3 moved its main stream, station 4 was
-        // retired, the rest are as stored
-        let directory: Lookup = Arc::new(|id: &str| {
-            let i: usize = id.trim_start_matches("st_").parse().unwrap();
-            Ok(match i {
-                3 => {
-                    let mut station = favorite(3).station;
-                    let moved = format!("{UNREACHABLE}/station-3/moved");
-                    let backup = station.streams[1].clone();
-                    station.set_streams(vec![Stream::new(&moved), backup], &moved);
-                    Some(station)
-                }
-                4 => None,
-                _ => Some(favorite(i).station),
-            })
+        // retired, station 5 was merged into station 905, the rest are as
+        // stored
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let directory: BatchLookup = Arc::new(move |ids: &[String]| {
+            use radiotrope_app::providers::DirectoryAnswer;
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(ids
+                .iter()
+                .map(|id| {
+                    let i: usize = id.trim_start_matches("st_").parse().unwrap();
+                    match i {
+                        3 => {
+                            let mut station = favorite(3).station;
+                            let moved = format!("{UNREACHABLE}/station-3/moved");
+                            let backup = station.streams[1].clone();
+                            station.set_streams(vec![Stream::new(&moved), backup], &moved);
+                            DirectoryAnswer::Found(station)
+                        }
+                        4 => DirectoryAnswer::Missing,
+                        5 => DirectoryAnswer::Merged(favorite(905).station),
+                        _ => DirectoryAnswer::Found(favorite(i).station),
+                    }
+                })
+                .collect())
         });
         let upkeep = start(&root, &favorites_path, Some(directory));
         let done = upkeep.pass(true);
+        // All of them in one request
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(
             done.favorites_checked,
             FAVORITES.min(FAVORITE_CHECKS_PER_PASS)
@@ -492,10 +525,40 @@ mod offline_tests {
         let retired = favorites.get(&favorite(4).id()).unwrap();
         assert_eq!(retired.station.streams, favorite(4).station.streams);
         assert!(upkeep.logo_service.get_cached_row_rgba(retired).is_some());
+        // The merged one is still at its own address, with its name, its
+        // streams first and its logo, and is the other station's from
+        // now on
+        let merged = favorites
+            .get(&favorite(5).id())
+            .expect("at its own address");
+        assert_eq!(merged.name(), "Station 5");
+        assert_eq!(
+            merged.station.provider_id,
+            favorite(905).station.provider_id
+        );
+        let urls: Vec<&str> = merged
+            .station
+            .streams
+            .iter()
+            .map(|s| s.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{UNREACHABLE}/station-5/main"),
+                format!("{UNREACHABLE}/station-5/backup"),
+                format!("{UNREACHABLE}/station-905/main"),
+                format!("{UNREACHABLE}/station-905/backup"),
+            ]
+        );
+        assert_eq!(merged.station.logo_url, favorite(5).station.logo_url);
+        assert!(upkeep.logo_service.get_cached_row_rgba(merged).is_some());
         // All are looked up for the month: the next pass asks nobody
         assert!(favorites.is_dirty());
+        assert_eq!(favorites.all().len(), FAVORITES);
         drop(favorites);
         assert_eq!(upkeep.pass(false).favorites_checked, 0);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

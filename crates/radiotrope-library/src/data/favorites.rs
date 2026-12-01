@@ -877,6 +877,45 @@ impl FavoritesManager {
         changed
     }
 
+    /// The directory was asked about the favorite `id` at `now` and
+    /// answered that its station was merged into another, `survivor`:
+    /// the favorite is from now on that station's (its directory id is
+    /// the survivor's), and takes in what the directory says of it as in
+    /// [`directory_checked`](Self::directory_checked). Nothing else of
+    /// the favorite moves: its own id is its address's, so its name,
+    /// streams, logo and play counts stay where they are.
+    ///
+    /// A survivor without an id, or of another provider, is no answer:
+    /// the favorite is only marked as asked about.
+    ///
+    /// Returns whether the favorite's station changed.
+    pub fn directory_merged(
+        &mut self,
+        id: &str,
+        survivor: &crate::data::types::Station,
+        now: u64,
+        max_streams: usize,
+    ) -> bool {
+        let Some(favorite) = self.favorites.get_mut(id) else {
+            return false;
+        };
+        let new_id = survivor.provider_id.as_deref().filter(|d| !d.is_empty());
+        let changed = match new_id {
+            Some(new_id) if survivor.provider == favorite.station.provider => {
+                let moved = favorite.station.provider_id.as_deref() != Some(new_id);
+                favorite.station.provider_id = Some(new_id.to_string());
+                favorite.station.merge_directory(survivor, max_streams) || moved
+            }
+            _ => false,
+        };
+        favorite.checked_at = Some(now);
+        self.dirty = true;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
     /// Get all favorites
     pub fn all(&self) -> Vec<&Favorite> {
         self.favorites.values().collect()
@@ -1588,6 +1627,63 @@ mod tests {
             assert!(!favorites.directory_checked(&id, Some(&other), NOW, 12));
             assert_eq!(favorites.get(&id).unwrap().station, before);
             assert!(!favorites.directory_checked("no-such-id", Some(&other), NOW, 12));
+        }
+
+        /// The directory merged a favorite's station into another: the
+        /// favorite follows it, and loses nothing
+        #[test]
+        fn a_merged_station_gives_the_favorite_its_new_directory_id() {
+            let mut favorites = FavoritesManager::new();
+            let mut favorite = from_directory("My Rock", "http://rock/1", "st_old", NOW - 40 * DAY);
+            favorite.station.logo_url = Some("http://mine/logo.png".into());
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+
+            let survivor = Station::new("Rock FM", "http://rock.new/1")
+                .with_streams(vec![
+                    Stream::new("http://rock.new/1"),
+                    Stream::new("http://rock/1"),
+                ])
+                .with_provider("radiotrope", Some("st_new".into()))
+                .with_logo("https://assets.example/st_new.webp?v=1");
+            assert!(favorites.directory_merged(&id, &survivor, NOW, 12));
+
+            let favorite = favorites
+                .get(&id)
+                .expect("the favorite's own id didn't move");
+            assert_eq!(favorite.station.provider_id.as_deref(), Some("st_new"));
+            assert_eq!(favorite.name(), "My Rock");
+            assert_eq!(favorite.url(), "http://rock/1");
+            assert_eq!(
+                favorite.station.logo_url.as_deref(),
+                Some("http://mine/logo.png")
+            );
+            let urls: Vec<&str> = favorite
+                .station
+                .streams
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect();
+            assert_eq!(urls, ["http://rock/1", "http://rock.new/1"]);
+            assert_eq!(favorite.checked_at, Some(NOW));
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+            // The next check asks about the new id, and finds it as usual
+            assert_eq!(
+                favorites.directory_checks_due(NOW + 31 * DAY, MONTH, 10),
+                vec![(id.clone(), "st_new".to_string())]
+            );
+            assert!(!favorites.directory_checked(&id, Some(&survivor), NOW, 12));
+
+            // A survivor that can't be told, or of another provider, moves
+            // nothing
+            let before = favorites.get(&id).unwrap().station.clone();
+            let nameless = Station::new("X", "http://x/1").with_provider("radiotrope", None);
+            assert!(!favorites.directory_merged(&id, &nameless, NOW, 12));
+            let foreign =
+                Station::new("X", "http://x/1").with_provider("elsewhere", Some("st_x".into()));
+            assert!(!favorites.directory_merged(&id, &foreign, NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(!favorites.directory_merged("no-such-id", &survivor, NOW, 12));
         }
 
         #[test]

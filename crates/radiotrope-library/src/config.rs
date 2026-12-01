@@ -33,9 +33,11 @@ pub mod providers {
     /// with the directory in reach; what is stored is never taken away.
     pub const FAVORITE_CHECK_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
-    /// The most favorites looked up again in one daily pass, so a long
-    /// list saved on one day doesn't ask for all of itself on another
-    pub const FAVORITE_CHECKS_PER_PASS: usize = 50;
+    /// The most favorites looked up again in one daily pass: as many as
+    /// the directory answers for in one request (see
+    /// `RadiotropeProvider::lookup_stations`), so a pass is one request
+    /// however long the list
+    pub const FAVORITE_CHECKS_PER_PASS: usize = 200;
 
     /// Cached responses older than this are deleted (at startup and once a
     /// day). Until then they are still used when the directory cannot be

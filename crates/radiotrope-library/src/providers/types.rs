@@ -5,6 +5,18 @@
 use crate::data::countries::code_for_country;
 use crate::data::types::Station;
 
+/// What the directory says of a station it was asked about by id
+#[derive(Debug, Clone, PartialEq)]
+pub enum DirectoryAnswer {
+    /// It has the station, under the id asked
+    Found(Station),
+    /// The station was merged into another one: this is the one that
+    /// goes on, under its own id
+    Merged(Station),
+    /// It has no such station: retired, or not an id of its
+    Missing,
+}
+
 /// Results from a station search or browse operation
 #[derive(Debug, Clone)]
 pub struct SearchResults {

@@ -20,7 +20,7 @@ use crossbeam_channel::Sender;
 use radiotrope_app::data::favorites::FavoritesManager;
 use radiotrope_app::data::types::Station;
 use radiotrope_app::providers::radiotrope::RadiotropeProvider;
-use radiotrope_app::providers::StationProvider;
+use radiotrope_app::providers::{DirectoryAnswer, StationProvider};
 
 use super::play_report;
 use crate::app::state::AppCommand;
@@ -46,15 +46,37 @@ pub type StreamFinder = Arc<dyn Fn(FailedStation) + Send + Sync>;
 /// Gives the directory's station of an id, asked past the cache
 pub type Lookup = Arc<dyn Fn(&str) -> radiotrope_app::error::Result<Option<Station>> + Send + Sync>;
 
+/// Gives what the directory says now of each of several stations, by
+/// their ids: one answer per id, in the order asked. An error when the
+/// directory gave no answer.
+pub type BatchLookup =
+    Arc<dyn Fn(&[String]) -> radiotrope_app::error::Result<Vec<DirectoryAnswer>> + Send + Sync>;
+
+/// The Radiotrope directory the lookups ask
+fn directory() -> Option<&'static RadiotropeProvider> {
+    static DIRECTORY: OnceLock<Option<RadiotropeProvider>> = OnceLock::new();
+    DIRECTORY
+        .get_or_init(|| RadiotropeProvider::new().ok())
+        .as_ref()
+}
+
 /// The [`Lookup`] the player uses: the Radiotrope directory
 pub fn directory_lookup() -> Lookup {
-    static DIRECTORY: OnceLock<Option<RadiotropeProvider>> = OnceLock::new();
-    Arc::new(
-        |id: &str| match DIRECTORY.get_or_init(|| RadiotropeProvider::new().ok()) {
-            Some(directory) => directory.get_station_fresh(id),
-            None => Ok(None),
-        },
-    )
+    Arc::new(|id: &str| match directory() {
+        Some(directory) => directory.get_station_fresh(id),
+        None => Ok(None),
+    })
+}
+
+/// The [`BatchLookup`] the player uses: the Radiotrope directory, asked
+/// for all the stations in one request
+pub fn directory_batch_lookup() -> BatchLookup {
+    Arc::new(|ids: &[String]| match directory() {
+        Some(directory) => directory.lookup_stations(ids),
+        None => Err(radiotrope_app::error::AppError::Config(
+            "No station directory".into(),
+        )),
+    })
 }
 
 /// The finder the controller is given. For a station from the directory

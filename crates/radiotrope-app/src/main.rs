@@ -423,8 +423,8 @@ fn main() {
             });
         }
     };
-    // The directory, asked past the cache: for the favorites' monthly
-    // check and for a station that fails to play
+    // The directory, asked past the cache, for a station that fails to
+    // play (the favorites' monthly check asks it for many at once)
     let directory_lookup = app::controller::fresh_streams::directory_lookup();
     // Favorites that took in streams from the directory are saved and shown
     let favorites_checked = {
@@ -442,7 +442,7 @@ fn main() {
             logo_service: logo_service.clone(),
             browse_logos: browse_logos.clone(),
             api_cache: radiotrope_app::network::ApiCache::open_default(),
-            lookup: Some(directory_lookup.clone()),
+            lookup: Some(app::controller::fresh_streams::directory_batch_lookup()),
         },
         logos_refreshed,
         favorites_checked.clone(),
