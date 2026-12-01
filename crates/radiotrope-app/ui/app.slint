@@ -28,12 +28,12 @@ import { AboutDialog, AboutInfo } from "dialogs/about.slint";
 import { Updates } from "updates.slint";
 import { QuitDialog } from "dialogs/quit.slint";
 import { ReportPlaysDialog } from "dialogs/report-plays.slint";
-import { TextUtil, AgentsBubble, AgentRow, Motion } from "components.slint";
+import { TextUtil, AgentsBubble, AgentRow, Motion, FocusMode } from "components.slint";
 import { KeyboardSize } from "virtual-keyboard.slint";
 import { VizData, VizStyle, VizHint } from "visualization.slint";
 export { FavoritesFind, StreamEdit }
 export { HexColor } from "dialogs/accent-color.slint";
-export { Platform, NativeMenu }
+export { Platform, NativeMenu, FocusMode }
 export { AboutInfo, Updates, StatsData, StreamHealth, Defaults, ViewOptions, TextUtil, VizData, VizStyle, BrowseStation, FilterEntry, FavoriteStation, StationStream, WifiNetworkEntry, AgentRow, EqPresetGroup, ScheduleRow, ScheduleDraft, RemoteDevice, ConnectedPhone }
 
 // Hands the window's corner shape to Theme.round-surfaces: a global
@@ -608,6 +608,7 @@ export component App inherits PlatformWindow {
             // ever slips out of the dialog, Space and Enter can't press an
             // unseen button. Tab still moves, so the focus can get back.
             capture-key-pressed(event) => {
+                FocusMode.key-pressed(event);
                 if root.dialog-open && event.text != Key.Tab && event.text != Key.Backtab {
                     return accept;
                 }

@@ -472,9 +472,8 @@ fn stream_kbps(bytes: u64, decoded_s: f64) -> Option<f64> {
 /// The audio's own bitrate: the bytes of the packets decoded over the
 /// time they play for
 fn audio_kbps(stats: &DecoderStats) -> Option<f64> {
-    let bytes = stats.audio_bytes.load(Ordering::Relaxed);
-    let secs = stats.audio_micros.load(Ordering::Relaxed) as f64 / 1e6;
-    stream_kbps(bytes, secs)
+    let (bytes, micros) = stats.audio_totals();
+    stream_kbps(bytes, micros as f64 / 1e6)
 }
 
 /// Song info seen during the listen

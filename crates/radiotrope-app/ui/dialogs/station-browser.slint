@@ -329,8 +329,11 @@ component TextButton inherits Rectangle {
         activated => { root.clicked(); }
     }
 
+    // Inside its own edge: in the side panel it sits against the edges
+    // that cut the panel off
     if keys.has-focus: FocusRing {
         radius: root.border-radius;
+        offset: 0px;
     }
 }
 
@@ -1519,20 +1522,40 @@ export component StationBrowserDialog inherits Rectangle {
                         rows := Rectangle {
                             property <length> row-height: Theme.row-media;
                             property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
-                            property <int> pool: ceil(results-flick.height / self.row-height) + 4;
-                            property <int> count: max(0, min(root.search-results.length - self.first, self.pool));
+                            // The rows in view (and two either side)
+                            property <int> in-view: ceil(results-flick.height / self.row-height) + 4;
+                            // The rows there are: as many as the list has
+                            // shown at its tallest so far. The number never
+                            // goes down, and so not up again either, as the
+                            // window is resized: each change deals the
+                            // stations out again among the rows, with
+                            // their hover (FIX-5). It is not a number for
+                            // the tallest window there could be: every row
+                            // costs memory and a little of each frame, and
+                            // the kiosk's screen never grows.
+                            property <int> most;
+                            property <int> pool: max(self.in-view, self.most);
+                            property <int> count: max(0, min(root.search-results.length - self.first, self.in-view));
                             height: root.search-results.length * self.row-height + 2 * Theme.space-4
                                 + (root.has-more ? 40px : 0px);
-                            init => { root.show-rows(self.first, self.count); }
+                            init => {
+                                self.most = self.in-view;
+                                root.show-rows(self.first, self.count);
+                            }
+                            changed in-view => { self.most = max(self.most, self.in-view); }
                             changed first => { root.show-rows(self.first, self.count); }
                             changed count => { root.show-rows(self.first, self.count); }
 
-                            for k in rows.count: StationRow {
+                            for k in rows.pool: StationRow {
                                 // Each row keeps its station while it stays on
                                 // screen, so hover and highlight don't hop
                                 // between rows as the list scrolls
-                                property <int> idx: rows.first + mod(k - mod(rows.first, rows.count) + rows.count, rows.count);
+                                property <int> idx: rows.first + mod(k - mod(rows.first, rows.pool) + rows.pool, rows.pool);
                                 property <BrowseStation> station: root.search-results[self.idx];
+                                // A spare row: past the end of the list,
+                                // or further down than the rows in view
+                                // (the window was taller before)
+                                visible: self.idx < rows.first + rows.count;
                                 x: Theme.space-4;
                                 y: Theme.space-4 + self.idx * rows.row-height;
                                 width: rows.width - 2 * Theme.space-4;

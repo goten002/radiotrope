@@ -115,6 +115,14 @@ pub(crate) fn apply(ui: &App, settings: &radiotrope_app::data::settings::Setting
                 }
             };
             window_frame::watch_window(ui.window(), apply_corners.clone());
+            // Focus rings are for the keyboard: a click or a tap hides them
+            // until a key is used again
+            let ui_weak = ui.as_weak();
+            window_frame::on_pointer_press(move || {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.global::<crate::FocusMode>().invoke_pointer_used();
+                }
+            });
             ui.on_rounded_corners_changed(apply_corners.clone());
             let ui_weak = ui.as_weak();
             ui.on_minimize_window(move || {
