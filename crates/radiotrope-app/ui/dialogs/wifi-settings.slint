@@ -138,7 +138,7 @@ export component WifiSettingsDialog inherits Rectangle {
             focus-on-click: false;
             init => { self.focus(); }
             key-pressed(event) => {
-                FocusMode.key-used();
+                FocusMode.key-pressed(event);
                 if event.text == Key.Escape {
                     if root.show-password {
                         root.show-password = false;

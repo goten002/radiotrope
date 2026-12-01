@@ -472,7 +472,7 @@ export component EqualizerDialog inherits Rectangle {
                             init => { self.focus(); }
 
                             key-pressed(event) => {
-                                FocusMode.key-used();
+                                FocusMode.key-pressed(event);
                                 if event.text == Key.Escape {
                                     preset-popup.close();
                                     return accept;

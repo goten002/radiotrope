@@ -31,14 +31,31 @@ export component Icon inherits Rectangle {
 // when its list closes, a dialog gives it to its first control. A ring
 // there would mark nothing the user is doing.
 //
-// Keys say `key-used()`: the window's and the dialogs' key scopes, every
-// popup's, `ButtonKeys` and `KeyListCursor`. A press of the pointer or a
-// finger says `pointer-used()`: Rust does, from the window's own events
-// (window_frame.rs), since no element sees every press. Where nothing says
-// so (the kiosk has no window events), rings stay once a key was used.
+// Key handlers say `key-pressed(event)`: the window's and the dialogs' key
+// scopes, every popup's (their keys pass through neither; the UI lint
+// checks each has it), `ButtonKeys` and `KeyListCursor`. A press of the
+// pointer or a finger says `pointer-used()`: Rust does, from the window's
+// own events (window_frame.rs), since no element sees every press. Where
+// nothing says so (the kiosk has no window events), rings stay once a key
+// was used.
 export global FocusMode {
     in-out property <bool> keyboard: false;
 
+    // A key went down. A modifier on its own is not a use of the keyboard
+    // yet (Shift or Ctrl held for a click, Alt on the way to another
+    // window), and neither is a key still held down from before a click.
+    public function key-pressed(event: KeyEvent) {
+        if !event.repeat
+            && event.text != Key.Shift && event.text != Key.ShiftR
+            && event.text != Key.Control && event.text != Key.ControlR
+            && event.text != Key.Alt && event.text != Key.AltGr
+            && event.text != Key.Meta && event.text != Key.MetaR
+            && event.text != Key.CapsLock {
+            self.key-used();
+        }
+    }
+
+    // The focus was moved with the keyboard (it came by Tab)
     public function key-used() {
         if !self.keyboard {
             self.keyboard = true;
@@ -86,7 +103,7 @@ export component ButtonKeys inherits FocusScope {
         }
     }
     key-pressed(event) => {
-        FocusMode.key-used();
+        FocusMode.key-pressed(event);
         if (event.text == Key.Space || event.text == Key.Return)
             && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
             if !event.repeat {

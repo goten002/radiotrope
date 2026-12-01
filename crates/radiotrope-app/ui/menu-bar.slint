@@ -768,7 +768,7 @@ component MenuPane inherits Rectangle {
                 if MenuNav.active < 0 { self.focus(); }
             }
             key-pressed(event) => {
-                FocusMode.key-used();
+                FocusMode.key-pressed(event);
                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
                     return reject;
                 }

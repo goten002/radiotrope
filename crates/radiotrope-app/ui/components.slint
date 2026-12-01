@@ -927,7 +927,7 @@ export component DialogShell inherits Rectangle {
         accessible-label: root.title;
         accessible-description: root.subtitle;
         capture-key-pressed(event) => {
-            FocusMode.key-used();
+            FocusMode.key-pressed(event);
             if root.closing {
                 return accept;
             }
@@ -1844,7 +1844,7 @@ export component Dropdown inherits Rectangle {
                 init => { self.focus(); }
 
                 key-pressed(event) => {
-                    FocusMode.key-used();
+                    FocusMode.key-pressed(event);
                     if event.text == Key.Escape {
                         popup.close();
                         return accept;

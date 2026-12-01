@@ -573,7 +573,7 @@ export component App inherits PlatformWindow {
             // ever slips out of the dialog, Space and Enter can't press an
             // unseen button. Tab still moves, so the focus can get back.
             capture-key-pressed(event) => {
-                FocusMode.key-used();
+                FocusMode.key-pressed(event);
                 if root.dialog-open && event.text != Key.Tab && event.text != Key.Backtab {
                     return accept;
                 }

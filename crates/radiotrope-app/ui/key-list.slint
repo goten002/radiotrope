@@ -83,7 +83,7 @@ export component KeyListCursor inherits FocusScope {
     focus-lost => { root.tab-focus = false; }
 
     key-pressed(event) => {
-        FocusMode.key-used();
+        FocusMode.key-pressed(event);
         if root.key(event) == EventResult.accept {
             return accept;
         }

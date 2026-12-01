@@ -1,7 +1,8 @@
 //! FIX-5: focus rings show only while the keyboard is in use (`FocusMode`
 //! in component-primitives.slint). Every place that takes keys must say a
-//! key was used, the popups too, which the window's key scope doesn't
+//! key was pressed, the popups too, which the window's key scope doesn't
 //! reach: a ring that stays away under the keyboard is the worse mistake.
+//! (scripts/lint-ui-semantics.py checks that every popup says so.)
 
 use super::*;
 
@@ -74,8 +75,52 @@ fn no_focus_ring_until_a_key_is_used() {
         .find(|shot| shot.name == "main-stopped")
         .expect("the main window's shot");
     let staged = stage(&made, shot, "dark", &options).expect("the window opens");
-    let mode = staged.ui.global::<crate::FocusMode>();
+    let ui = staged.ui;
+    let mode = ui.global::<crate::FocusMode>();
     assert!(!mode.get_keyboard());
-    press(&staged.ui, Key::Tab);
+
+    // A modifier on its own is not a use of the keyboard: Shift or Ctrl
+    // held for a click, Alt on the way to another window
+    for modifier in [
+        Key::Shift,
+        Key::ShiftR,
+        Key::Control,
+        Key::ControlR,
+        Key::Alt,
+        Key::AltGr,
+        Key::Meta,
+        Key::MetaR,
+        Key::CapsLock,
+    ] {
+        press(&ui, modifier);
+        assert!(!mode.get_keyboard(), "rings after {modifier:?} alone");
+    }
+
+    press(&ui, Key::Tab);
     assert!(mode.get_keyboard());
+
+    // A key held down across a click: its repeats don't bring the rings
+    // back, the next key pressed does
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::DownArrow.into(),
+    });
+    mode.invoke_pointer_used();
+    ui.window().dispatch_event(WindowEvent::KeyPressRepeated {
+        text: Key::DownArrow.into(),
+    });
+    assert!(!mode.get_keyboard(), "rings after a repeat of a held key");
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::DownArrow.into(),
+    });
+    press(&ui, Key::DownArrow);
+    assert!(mode.get_keyboard());
+
+    // A shortcut counts: the modifier is held, the key is a key
+    mode.invoke_pointer_used();
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    assert!(!mode.get_keyboard());
+    type_text(&ui, "f");
+    assert!(mode.get_keyboard(), "no rings after Ctrl+F");
 }

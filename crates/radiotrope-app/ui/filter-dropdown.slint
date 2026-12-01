@@ -463,7 +463,7 @@ export component FilterDropdown inherits Rectangle {
 
                 // Down from the text box goes into the list
                 capture-key-pressed(event) => {
-                    FocusMode.key-used();
+                    FocusMode.key-pressed(event);
                     if event.text == Key.DownArrow && filter-input.has-focus && root.listing
                         && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
                         root.focus-list-request += 1;
