@@ -3,7 +3,8 @@
 //! the window is resized: in a list scrolled a few rows down it used to show
 //! on other rows for a moment, when a taller or shorter list dealt the
 //! stations out again among the rows and each row faded from its old
-//! background.
+//! background. The same after a long jump of the list, which hands rows to
+//! other stations whatever the number of rows.
 
 use super::*;
 
@@ -184,6 +185,59 @@ fn the_playing_tint_stays_on_its_row_while_the_window_is_resized() {
                 );
             }
         }
+        step(350);
+    }
+
+    // A long jump hands rows to other stations too: a list scrolled by as
+    // many rows as there are (whatever that number is: every jump from 10
+    // to 24 rows is tried) shows another station in the playing one's row,
+    // at the same place on the screen. It must not start with the tint and
+    // fade: only the window's size stood still for the checks above.
+    staged
+        .window
+        .set_size(slint::WindowSize::Logical(LogicalSize::new(800.0, 700.0)));
+    step(350);
+    let frame = Frame::of(&mut staged);
+    let rails = frame.rails();
+    assert_eq!(rails.len(), 1, "back at the first size: {rails:?}");
+    let (x, top) = rails[0];
+    let beside = x + 6;
+    for jump in 10..=24 {
+        let by = (jump * ROW) as f32;
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: over_list,
+            delta_x: 0.0,
+            delta_y: -by,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        for moment in ["at once", "40 ms later"] {
+            if moment != "at once" {
+                step(40);
+            } else {
+                slint::platform::update_timers_and_animations();
+            }
+            let frame = Frame::of(&mut staged);
+            let rails = frame.rails();
+            assert!(
+                rails.is_empty(),
+                "{jump} rows down, {moment}: the playing station is out of view: {rails:?}"
+            );
+            // Where the playing row was, and the rows around it
+            for row in [-3i32, -2, -1, 0, 1, 2] {
+                let row_top = (top as i32 + row * ROW as i32) as usize;
+                assert_eq!(
+                    frame.at(beside, middle(row_top)),
+                    plain,
+                    "{jump} rows down, {moment}: the background {row} rows from where the playing one was"
+                );
+            }
+        }
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: over_list,
+            delta_x: 0.0,
+            delta_y: by,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerExited);
         step(350);
     }
 }

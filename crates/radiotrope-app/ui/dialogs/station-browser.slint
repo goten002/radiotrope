@@ -1461,19 +1461,27 @@ export component StationBrowserDialog inherits Rectangle {
                         rows := Rectangle {
                             property <length> row-height: Theme.row-media;
                             property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
-                            // The rows there are: as many as the tallest
-                            // list shows, so the number doesn't change as
-                            // the window is resized or the list ends. Each
-                            // change would deal the stations out again
-                            // among the rows, with their hover (FIX-5).
-                            property <int> pool: max(ceil(Defaults.station-browser-max-height / self.row-height),
-                                ceil(results-flick.height / self.row-height)) + 4;
                             // The rows in view (and two either side)
-                            property <int> count: max(0, min(root.search-results.length - self.first,
-                                ceil(results-flick.height / self.row-height) + 4));
+                            property <int> in-view: ceil(results-flick.height / self.row-height) + 4;
+                            // The rows there are: as many as the list has
+                            // shown at its tallest so far. The number never
+                            // goes down, and so not up again either, as the
+                            // window is resized: each change deals the
+                            // stations out again among the rows, with
+                            // their hover (FIX-5). It is not a number for
+                            // the tallest window there could be: every row
+                            // costs memory and a little of each frame, and
+                            // the kiosk's screen never grows.
+                            property <int> most;
+                            property <int> pool: max(self.in-view, self.most);
+                            property <int> count: max(0, min(root.search-results.length - self.first, self.in-view));
                             height: root.search-results.length * self.row-height + 2 * Theme.space-4
                                 + (root.has-more ? 40px : 0px);
-                            init => { root.show-rows(self.first, self.count); }
+                            init => {
+                                self.most = self.in-view;
+                                root.show-rows(self.first, self.count);
+                            }
+                            changed in-view => { self.most = max(self.most, self.in-view); }
                             changed first => { root.show-rows(self.first, self.count); }
                             changed count => { root.show-rows(self.first, self.count); }
 
@@ -1483,8 +1491,10 @@ export component StationBrowserDialog inherits Rectangle {
                                 // between rows as the list scrolls
                                 property <int> idx: rows.first + mod(k - mod(rows.first, rows.pool) + rows.pool, rows.pool);
                                 property <BrowseStation> station: root.search-results[self.idx];
-                                // A spare row, past the end of the list
-                                visible: self.idx < root.search-results.length;
+                                // A spare row: past the end of the list,
+                                // or further down than the rows in view
+                                // (the window was taller before)
+                                visible: self.idx < rows.first + rows.count;
                                 x: Theme.space-4;
                                 y: Theme.space-4 + self.idx * rows.row-height;
                                 width: rows.width - 2 * Theme.space-4;
