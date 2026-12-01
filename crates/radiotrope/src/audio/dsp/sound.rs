@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::audio::owner::WriteOwner;
 use crate::config::sound::*;
 
 /// How loud matched stations play
@@ -328,7 +329,7 @@ pub enum LevelPhase {
 pub struct LevelReadout {
     /// The station allowed to write: one that is fading out or stopped
     /// can't
-    owner: AtomicU64,
+    owner: WriteOwner,
     phase: AtomicU8,
     /// Gain applied now, in dB (f32 bits)
     gain_db: AtomicU32,
@@ -364,7 +365,7 @@ impl LevelReadout {
 
     /// Make a new station the writer
     pub(crate) fn claim(&self) -> u64 {
-        self.owner.fetch_add(1, Ordering::AcqRel) + 1
+        self.owner.claim()
     }
 
     /// Write, if `owner` is still the writer
@@ -375,9 +376,25 @@ impl LevelReadout {
         gain_db: f32,
         loudness: Option<f32>,
     ) {
-        if self.owner.load(Ordering::Acquire) == owner {
+        self.set_if_with(owner, phase, gain_db, loudness, || {});
+    }
+
+    /// [`set_if`](Self::set_if), with `between` run after the check and
+    /// before the values are stored: the tests put the engine's steps
+    /// there. Nothing is left of it in `set_if`.
+    #[inline(always)]
+    fn set_if_with(
+        &self,
+        owner: u64,
+        phase: LevelPhase,
+        gain_db: f32,
+        loudness: Option<f32>,
+        between: impl FnOnce(),
+    ) {
+        self.owner.write_if(owner, || {
+            between();
             self.set(phase, gain_db, loudness);
-        }
+        });
     }
 
     fn set(&self, phase: LevelPhase, gain_db: f32, loudness: Option<f32>) {
@@ -394,7 +411,7 @@ impl LevelReadout {
 
     /// Nothing playing: and the last station can no longer write
     pub(crate) fn clear(&self) {
-        self.owner.fetch_add(1, Ordering::AcqRel);
+        self.owner.claim();
         self.set(LevelPhase::None, 0.0, None);
     }
 }
@@ -405,7 +422,7 @@ impl LevelReadout {
 #[derive(Debug, Default)]
 pub struct HumReadout {
     /// The station allowed to write (see [`LevelReadout`])
-    owner: AtomicU64,
+    owner: WriteOwner,
     /// The hum's frequency in Hz (the bits of an `f32`), 0 for none
     hz: AtomicU32,
 }
@@ -421,19 +438,27 @@ impl HumReadout {
     }
 
     pub(crate) fn claim(&self) -> u64 {
-        self.owner.fetch_add(1, Ordering::AcqRel) + 1
+        self.owner.claim()
     }
 
     pub(crate) fn set_if(&self, owner: u64, hz: Option<f32>) {
-        if self.owner.load(Ordering::Acquire) == owner {
+        self.set_if_with(owner, hz, || {});
+    }
+
+    /// [`set_if`](Self::set_if) with `between` run after the check (see
+    /// [`LevelReadout::set_if_with`])
+    #[inline(always)]
+    fn set_if_with(&self, owner: u64, hz: Option<f32>, between: impl FnOnce()) {
+        self.owner.write_if(owner, || {
+            between();
             self.hz
                 .store(hz.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
-        }
+        });
     }
 
     /// Nothing playing: and the last station can no longer write
     pub(crate) fn clear(&self) {
-        self.owner.fetch_add(1, Ordering::AcqRel);
+        self.owner.claim();
         self.hz.store(0, Ordering::Relaxed);
     }
 }
@@ -441,6 +466,9 @@ impl HumReadout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::owner::engine_during_write;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn everything_is_on_at_first() {
@@ -531,5 +559,114 @@ mod tests {
         r.clear();
         r.set_if(new, LevelPhase::Settled, -6.0, Some(-10.0));
         assert_eq!(r.phase(), LevelPhase::None);
+    }
+
+    // --- The readouts' owner ---
+
+    #[test]
+    fn a_stopped_stations_last_level_never_lands_after_the_clear() {
+        // The audio thread checked it may write; the engine stops the
+        // station and clears the readout; then the stores. They used to
+        // land on the cleared readout: a stopped station's level shown
+        // with nothing playing.
+        let readout = LevelReadout::new_shared();
+        let a = readout.claim();
+        readout.set_if(a, LevelPhase::Settled, -3.0, Some(-20.0));
+        thread::scope(|s| {
+            readout.set_if_with(a, LevelPhase::Settled, -4.0, Some(-21.0), || {
+                engine_during_write(s, &readout.owner, a, || readout.clear());
+            });
+        });
+        assert_eq!(readout.phase(), LevelPhase::None);
+        assert_eq!(readout.gain_db(), 0.0);
+        assert_eq!(readout.loudness_lufs(), None);
+        // And it can't write any more
+        readout.set_if(a, LevelPhase::Settled, -4.0, Some(-21.0));
+        assert_eq!(readout.phase(), LevelPhase::None);
+    }
+
+    #[test]
+    fn a_fading_stations_last_level_never_lands_over_the_next_ones() {
+        // The same with the next station claiming the readout and writing
+        // its first level in between
+        let readout = LevelReadout::new_shared();
+        let a = readout.claim();
+        thread::scope(|s| {
+            readout.set_if_with(a, LevelPhase::Settled, -4.0, Some(-21.0), || {
+                engine_during_write(s, &readout.owner, a, || {
+                    let b = readout.claim();
+                    readout.set_if(b, LevelPhase::Learning, 6.0, None);
+                });
+            });
+        });
+        assert_eq!(readout.phase(), LevelPhase::Learning);
+        assert_eq!(readout.gain_db(), 6.0);
+    }
+
+    #[test]
+    fn a_stopped_stations_last_hum_never_lands_after_the_clear() {
+        let readout = HumReadout::new_shared();
+        let a = readout.claim();
+        thread::scope(|s| {
+            readout.set_if_with(a, Some(50.0), || {
+                engine_during_write(s, &readout.owner, a, || readout.clear());
+            });
+        });
+        assert_eq!(readout.hz(), None);
+        readout.set_if(a, Some(50.0));
+        assert_eq!(readout.hz(), None);
+    }
+
+    #[test]
+    fn a_readout_claimed_with_no_write_under_way_does_not_wait() {
+        let readout = LevelReadout::new_shared();
+        let a = readout.claim();
+        let b = readout.claim();
+        assert_eq!(b, a + 1);
+        readout.set_if(a, LevelPhase::Settled, -4.0, None);
+        assert_eq!(readout.phase(), LevelPhase::None, "a no longer writes");
+        readout.set_if(b, LevelPhase::Settled, -4.0, None);
+        assert_eq!(readout.gain_db(), -4.0);
+    }
+
+    #[test]
+    fn a_cleared_readout_stays_clear_while_the_audio_thread_writes_on() {
+        // On two threads at full speed: the audio thread writes a level
+        // over and over, the engine clears the readout. From the clear on,
+        // no write may land. Before, one could, from a write checked just
+        // before the clear.
+        const TIME: Duration = Duration::from_secs(1);
+        let started = Instant::now();
+        let mut rounds = 0;
+        while rounds < 20 || started.elapsed() < TIME {
+            rounds += 1;
+            let readout = LevelReadout::new_shared();
+            let a = readout.claim();
+            let writing = AtomicBool::new(true);
+            let writes = AtomicU64::new(0);
+            let wrong = thread::scope(|s| {
+                s.spawn(|| {
+                    while writing.load(Ordering::Relaxed) {
+                        readout.set_if(a, LevelPhase::Settled, -4.0, Some(-21.0));
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                // Until the writes have begun
+                while writes.load(Ordering::Relaxed) == 0 {
+                    thread::yield_now();
+                }
+                readout.clear();
+                let mut wrong = None;
+                for _ in 0..2_000 {
+                    if readout.phase() != LevelPhase::None || readout.gain_db() != 0.0 {
+                        wrong = Some(readout.gain_db());
+                    }
+                }
+                writing.store(false, Ordering::Relaxed);
+                wrong
+            });
+            assert_eq!(wrong, None, "round {rounds}");
+            assert_eq!(readout.phase(), LevelPhase::None, "round {rounds}");
+        }
     }
 }

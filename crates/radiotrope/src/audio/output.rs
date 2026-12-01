@@ -27,6 +27,8 @@ use rodio::{
     CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, DeviceTrait, MixerDeviceSink,
 };
 
+use super::owner::WriteOwner;
+
 /// How often a [`SilentOutput`] takes its next buffer of audio
 const SILENT_PULL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -196,7 +198,8 @@ const BACKEND_ERROR_BURST: u32 = 20;
 #[derive(Clone)]
 pub(crate) struct OutputErrors {
     lost: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
+    /// The device generation that may raise `lost`: the current device's
+    generation: Arc<WriteOwner>,
     /// The device generation this stream belongs to
     mine: u64,
     /// Raised when this stream finds its device gone, current or not yet:
@@ -209,7 +212,7 @@ pub(crate) struct OutputErrors {
 }
 
 impl OutputErrors {
-    pub(crate) fn new(lost: Arc<AtomicBool>, generation: Arc<AtomicU64>, mine: u64) -> Self {
+    pub(crate) fn new(lost: Arc<AtomicBool>, generation: Arc<WriteOwner>, mine: u64) -> Self {
         Self {
             lost,
             generation,
@@ -238,16 +241,30 @@ impl OutputErrors {
     /// a `gone` read earlier. A loss reported in between was otherwise
     /// wiped by the write (`gone` read as false, the report raising `lost`,
     /// then false written over it), and nothing would reopen the output.
+    ///
+    /// The last device can raise `lost` no more from here on, and a raise
+    /// it is in the middle of lands before `lost` is cleared, not after:
+    /// that would have this device, just opened, taken for lost and opened
+    /// again.
     fn opened(&self) {
-        self.generation.store(self.mine, Ordering::SeqCst);
+        let generation = self.generation.claim();
+        debug_assert_eq!(generation, self.mine, "one open at a time");
         self.lost.store(false, Ordering::SeqCst);
         if self.gone.load(Ordering::SeqCst) {
             self.lost.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Called by cpal on the audio thread
+    /// Called by cpal on the audio thread. Never waits.
     pub(crate) fn report(&mut self, err: CpalError) {
+        self.report_with(err, || {});
+    }
+
+    /// [`report`](Self::report), with `between` run after the check that
+    /// this is the current device and before `lost` is raised: the tests
+    /// put the engine's next open there. Nothing is left of it in `report`.
+    #[inline(always)]
+    fn report_with(&mut self, err: CpalError, between: impl FnOnce()) {
         let gone = self.is_gone(&err, Instant::now());
         if err.kind() != CpalErrorKind::Xrun
             && self
@@ -262,9 +279,10 @@ impl OutputErrors {
             // An old device's stream can still report after it was
             // replaced; a new one's, before the open has finished, is
             // taken in by `opened`
-            if self.generation.load(Ordering::SeqCst) == self.mine {
+            self.generation.write_if(self.mine, || {
+                between();
                 self.lost.store(true, Ordering::SeqCst);
-            }
+            });
         }
     }
 
@@ -324,7 +342,7 @@ fn worth_trying(devices: Devices, device: &DeviceId, last: Option<&DeviceId>) ->
 /// Opens the engine's output devices
 pub(crate) struct DeviceOutputs {
     /// Raised by each device's errors only while it is the current one
-    generation: Arc<AtomicU64>,
+    generation: Arc<WriteOwner>,
     /// The device opened last
     last: Option<DeviceId>,
 }
@@ -332,7 +350,7 @@ pub(crate) struct DeviceOutputs {
 impl DeviceOutputs {
     pub(crate) fn new() -> Self {
         Self {
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::default(),
             last: None,
         }
     }
@@ -347,7 +365,7 @@ impl DeviceOutputs {
         lost: &Arc<AtomicBool>,
         devices: Devices,
     ) -> Result<(MixerDeviceSink, Option<String>), String> {
-        let mine = self.generation.load(Ordering::SeqCst) + 1;
+        let mine = self.generation.next();
         let errors = OutputErrors::new(lost.clone(), self.generation.clone(), mine);
         let open = |device: rodio::cpal::Device| {
             let id = device.id().ok();
@@ -517,15 +535,15 @@ impl DefaultWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::owner::engine_during_write;
 
-    fn new_errors() -> (OutputErrors, Arc<AtomicBool>, Arc<AtomicU64>) {
+    /// The errors of the current device, generation 1
+    fn new_errors() -> (OutputErrors, Arc<AtomicBool>, Arc<WriteOwner>) {
         let lost = Arc::new(AtomicBool::new(false));
-        let generation = Arc::new(AtomicU64::new(1));
-        (
-            OutputErrors::new(lost.clone(), generation.clone(), 1),
-            lost,
-            generation,
-        )
+        let generation = Arc::new(WriteOwner::default());
+        let errors = OutputErrors::new(lost.clone(), generation.clone(), generation.next());
+        errors.opened();
+        (errors, lost, generation)
     }
 
     fn backend(msg: &str) -> CpalError {
@@ -591,15 +609,15 @@ mod tests {
     #[test]
     fn a_loss_in_the_first_moments_of_an_open_is_kept() {
         // The old device is generation 1, the stream being opened 2
-        let lost = Arc::new(AtomicBool::new(true));
-        let generation = Arc::new(AtomicU64::new(1));
+        let (_, lost, generation) = new_errors();
+        lost.store(true, Ordering::SeqCst);
         let errors = OutputErrors::new(lost.clone(), generation.clone(), 2).for_stream();
         let mut reporter = errors.clone();
         // The new stream reports its device gone before the open returns
         reporter.report(error(CpalErrorKind::DeviceNotAvailable));
-        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        assert_eq!(generation.next(), 2);
         errors.opened();
-        assert_eq!(generation.load(Ordering::SeqCst), 2);
+        assert_eq!(generation.next(), 3);
         assert!(lost.load(Ordering::SeqCst), "the early loss was wiped");
 
         // A stream that opened fine starts with no loss, and an old
@@ -610,6 +628,29 @@ mod tests {
         assert!(!lost.load(Ordering::SeqCst));
         old.report(error(CpalErrorKind::DeviceNotAvailable));
         assert!(!lost.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_old_devices_loss_never_lands_on_the_device_opened_next() {
+        // The old device's stream finds it gone and checks that it is still
+        // the current one; the engine opens the next device; then the old
+        // stream raises `lost`. That used to land after the open had
+        // cleared it: the new device, which works, taken for lost and
+        // opened again.
+        let (mut old, lost, generation) = new_errors();
+        let new = OutputErrors::new(lost.clone(), generation.clone(), 2).for_stream();
+        thread::scope(|s| {
+            old.report_with(error(CpalErrorKind::DeviceNotAvailable), || {
+                engine_during_write(s, &generation, 1, || new.opened());
+            });
+        });
+        assert!(!lost.load(Ordering::SeqCst), "the new device isn't lost");
+        // And the old one can't raise it any more
+        old.report(error(CpalErrorKind::DeviceNotAvailable));
+        assert!(!lost.load(Ordering::SeqCst));
+        // The new one can
+        new.clone().report(error(CpalErrorKind::DeviceNotAvailable));
+        assert!(lost.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -830,7 +871,7 @@ mod tests {
     #[test]
     fn a_replaced_device_can_no_longer_raise_the_flag() {
         let (mut errors, lost, generation) = new_errors();
-        generation.store(2, Ordering::SeqCst);
+        assert_eq!(generation.claim(), 2);
         errors.report(error(CpalErrorKind::DeviceNotAvailable));
         assert!(!lost.load(Ordering::SeqCst));
     }
