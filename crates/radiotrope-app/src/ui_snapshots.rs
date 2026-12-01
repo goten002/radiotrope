@@ -2795,5 +2795,9 @@ mod row_reuse_tests;
 mod focus_mode_tests;
 
 #[cfg(test)]
+#[path = "focus_ring_audit.rs"]
+mod focus_ring_audit;
+
+#[cfg(test)]
 #[path = "search_review_test.rs"]
 mod search_review_tests;

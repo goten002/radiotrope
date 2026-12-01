@@ -329,8 +329,11 @@ component TextButton inherits Rectangle {
         activated => { root.clicked(); }
     }
 
+    // Inside its own edge: in the side panel it sits against the edges
+    // that cut the panel off
     if keys.has-focus: FocusRing {
         radius: root.border-radius;
+        offset: 0px;
     }
 }
 
