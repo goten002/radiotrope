@@ -864,6 +864,33 @@ fn a_list_that_goes_gives_its_focus_to_the_search_field() {
     search.close();
 }
 
+/// An answer that comes at once (as one from the disk cache does), before
+/// the window has had a turn: the focus is handed over all the same
+#[test]
+fn an_answer_that_comes_at_once_still_hands_the_focus_over() {
+    let mut search = Search::open_default();
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    assert!(search.ui.get_browse_list_focused());
+
+    search
+        .ui
+        .invoke_search_stations("none".into(), "".into(), "".into(), "popular".into());
+    // The answer is shown with no frame between the asking and it
+    let deadline = Instant::now() + PATIENCE;
+    while search.ui.get_search_loading() {
+        assert!(Instant::now() < deadline, "waited too long for the answer");
+        search.jobs.run_next(Duration::from_millis(5));
+    }
+    search.frame();
+    search.frame();
+    assert_eq!(search.rows(), 0);
+    assert!(!search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), -1);
+    // The search field has the focus: Esc closes the dialog
+    search.close();
+}
+
 #[test]
 fn the_count_says_how_many_the_directory_has() {
     let mut search = Search::open_default();

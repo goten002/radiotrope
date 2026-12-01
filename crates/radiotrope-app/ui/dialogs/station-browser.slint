@@ -497,24 +497,26 @@ export component StationBrowserDialog inherits Rectangle {
         running: root.reloading && !root.reload-hint;
         triggered => { root.reload-hint = true; }
     }
-    // The answer came. The new list starts at its top (Rust scrolled it
-    // there); if the old one had the focus, the keyboard's row is the
-    // first. No list (nothing found, or the directory failed): the search
-    // field takes the focus the list had, so Esc still closes the dialog.
-    changed search-loading => {
-        if !self.search-loading {
-            if root.search-results.length == 0 {
-                root.active-row = -1;
-                if root.list-focused {
-                    root.list-focused = false;
-                    root.focus-search-request += 1;
-                }
-            } else {
-                root.active-row = root.list-focused ? 0 : -1;
+    // The answer came (Rust calls this once the new list, or none, is on
+    // screen). The new list starts at its top (Rust scrolled it there); if
+    // the old one had the focus, the keyboard's row is the first. No list
+    // (nothing found, or the directory failed): the search field takes the
+    // focus the list had, so Esc still closes the dialog.
+    // Not a `changed search-loading` handler: those run a moment later,
+    // and an answer that comes at once (from the disk cache) has the
+    // property back as it was before one has looked.
+    public function list-answered() {
+        if root.search-results.length == 0 {
+            root.active-row = -1;
+            if root.list-focused {
+                root.list-focused = false;
+                root.focus-search-request += 1;
             }
-            // A streams menu was the old list's
-            root.streams-row = -1;
+        } else {
+            root.active-row = root.list-focused ? 0 : -1;
         }
+        // A streams menu was the old list's
+        root.streams-row = -1;
     }
 
     // One of the panel's five picks has this code

@@ -484,6 +484,11 @@ export component App inherits PlatformWindow {
     changed low-window => { KeyboardSize.compact = self.low-window; }
     init => { KeyboardSize.compact = self.low-window; }
 
+    // An answer of the directory is on screen: the new list, or none
+    public function browse-answered() {
+        browser-dialog.list-answered();
+    }
+
     public function open-search() {
         if browser-dialog.search-results.length == 0 && !browser-dialog.search-loading {
             browser-dialog.run-search();

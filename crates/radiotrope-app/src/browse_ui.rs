@@ -661,6 +661,9 @@ fn show_answer(
         }
     }
     ui.set_search_loading(false);
+    // The keyboard's row and the focus follow the new list (or go to the
+    // search field when there is none)
+    ui.invoke_browse_answered();
 }
 
 /// Show a page of browser results, appending to the list or replacing it,
