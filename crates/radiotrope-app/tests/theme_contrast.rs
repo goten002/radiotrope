@@ -590,15 +590,13 @@ fn graphics_and_edges_reach_3_for_every_accent() {
             theme.get("card"),
             GRAPHIC,
         );
-        for layer in LAYERS {
-            report.check(
-                &format!("{} focus-ring on {layer}", theme.name()),
-                theme.get("focus-ring"),
-                theme.get(layer),
-                GRAPHIC,
-            );
-        }
     }
+    // The focus ring is accent-graphic, checked above on every layer, on
+    // hovered and pressed rows and on both tints, for every accent
+    assert!(
+        DEFAULTS.contains("out property <color> focus-ring: accent-graphic;"),
+        "the focus ring is no longer accent-graphic: check its own contrast here"
+    );
     report.finish();
 }
 

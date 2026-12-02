@@ -314,7 +314,7 @@ export component AgentsDialog inherits Rectangle {
 
             SectionHeader { title: "NETWORK"; }
 
-            // While on, what the server says at the right: a green chip
+            // While on, what the server says at the right: an accent chip
             // while it listens, a red one (the reason in the bubble) when
             // it can't
             HorizontalLayout {
@@ -339,7 +339,7 @@ export component AgentsDialog inherits Rectangle {
                             accessible-label: self.text;
                             accessible-live-region: polite;
                             text: root.status-error ? "Can't start" : root.status;
-                            variant: root.status-error ? ChipVariant.danger : ChipVariant.success;
+                            variant: root.status-error ? ChipVariant.danger : ChipVariant.accent;
                             dot: !root.status-error;
                         }
                     }

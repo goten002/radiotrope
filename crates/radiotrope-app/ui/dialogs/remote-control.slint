@@ -66,7 +66,7 @@ component DeviceRow inherits Rectangle {
             alignment: center;
             Chip {
                 text: root.device.listening ? "Listening" : "Connected";
-                variant: root.device.listening ? ChipVariant.success : ChipVariant.neutral;
+                variant: root.device.listening ? ChipVariant.accent : ChipVariant.neutral;
                 keep: true;
             }
         }
@@ -182,7 +182,7 @@ export component RemoteControlDialog inherits Rectangle {
                     alignment: center;
                     Chip {
                         text: !root.status-error ? "Ready" : root.status-short;
-                        variant: root.status-error ? ChipVariant.danger : ChipVariant.success;
+                        variant: root.status-error ? ChipVariant.danger : ChipVariant.accent;
                         dot: !root.status-error;
                         keep: true;
                     }

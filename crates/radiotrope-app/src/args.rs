@@ -54,6 +54,11 @@ pub struct Args {
     #[cfg(feature = "ui-snapshots")]
     #[arg(long, hide = true, requires = "ui_snapshots", value_name = "PREFIX")]
     pub only: Option<String>,
+
+    /// The accent color in every shot that doesn't set its own: `#rrggbb`
+    #[cfg(feature = "ui-snapshots")]
+    #[arg(long, hide = true, requires = "ui_snapshots", value_name = "HEX", value_parser = crate::ui_snapshots::parse_accent)]
+    pub accent: Option<(u8, u8, u8)>,
 }
 
 /// Shown after the options in `--help`, in the same layout as the terminal
