@@ -826,6 +826,9 @@ export component DialogShell inherits Rectangle {
     // input focuses itself on open (Esc then reaches the shell from the
     // input): with nothing focused, Esc does nothing.
     in property <bool> auto-focus: true;
+    // No title row and no close button (the kiosk's on-screen keyboard is
+    // up and the room is the content's); the title is still the name
+    in property <bool> title-folded: false;
     // Show a back arrow at the start of the title row
     in property <bool> show-back: false;
     // Raised by Esc, the close button, a backdrop click and Cancel, after
@@ -1031,7 +1034,7 @@ export component DialogShell inherits Rectangle {
                 padding: root.content-padding;
                 spacing: Theme.dialog-gap;
 
-                if root.title != "": HorizontalLayout {
+                if root.title != "" && !root.title-folded: HorizontalLayout {
                     spacing: 10px;
                     padding-right: 32px;
 
@@ -1148,6 +1151,7 @@ export component DialogShell inherits Rectangle {
                 icon: @image-url("icons/xmark.svg");
                 label: "Close";
                 icon-size: Theme.icon-sm;
+                visible: !root.title-folded;
                 clicked => { root.leave(); }
             }
         }

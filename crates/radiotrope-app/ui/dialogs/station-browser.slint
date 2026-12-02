@@ -412,7 +412,11 @@ export component StationBrowserDialog inherits Rectangle {
     callback sort-order-changed(string);
     // Without a name the most played come first either way, so the list
     // offers "Most played" only while one is typed
-    property <bool> named: root.search-query != "";
+    // Set when the text changes rather than bound to it: a binding would
+    // have everything that reads it (the order's pill, the panel's list,
+    // the Search button) drawn again on every key typed
+    property <bool> named;
+    changed search-query => { self.named = self.search-query != ""; }
     property <[string]> sort-labels: root.named
         ? ["Best match", "Name, A to Z", "Most played"] : ["Best match", "Name, A to Z"];
     // The row of that list the pill shows: follows the order and the name
@@ -469,10 +473,54 @@ export component StationBrowserDialog inherits Rectangle {
         : [{ name: "Best match", code: "popular" }, { name: "Name, A to Z", code: "name" }];
     property <string> sort-shown-code: root.sort-order == "name" ? "name"
         : root.sort-order == "most-played" && root.named ? "most-played" : "popular";
-    // How many stations are listed; "+" while the directory has more
-    property <string> count-label: root.search-results.length == 0 ? ""
+    // How many stations the directory has for this search (-1: it didn't say)
+    in property <int> total: -1;
+    // How many stations are listed, of how many: "100 of 2500 stations"
+    // (plain numbers, no thousands separator). Without the directory's
+    // total, "100+ stations" while it has more.
+    out property <string> count-label: root.search-results.length == 0 ? ""
+        : root.total > root.search-results.length
+            ? "\{root.search-results.length} of \{root.total} stations"
         : root.search-results.length == 1 && !root.has-more ? "1 station"
         : "\{root.search-results.length}\{root.has-more ? "+" : ""} stations";
+
+    // Another list is on its way while this one stays on screen (a filter
+    // or the order changed, or another name is searched)
+    property <bool> reloading: root.search-loading && root.search-results.length > 0;
+    // Said with a line over the list, once it has taken a moment: a quick
+    // answer changes the rows and nothing else
+    out property <bool> reload-hint;
+    changed reloading => {
+        if !self.reloading {
+            self.reload-hint = false;
+        }
+    }
+    reload-timer := Timer {
+        interval: 250ms;
+        running: root.reloading && !root.reload-hint;
+        triggered => { root.reload-hint = true; }
+    }
+    // The answer came (Rust calls this once the new list, or none, is on
+    // screen). The new list starts at its top (Rust scrolled it there); if
+    // the old one had the focus, the keyboard's row is the first. No list
+    // (nothing found, or the directory failed): the search field takes the
+    // focus the list had, so Esc still closes the dialog.
+    // Not a `changed search-loading` handler: those run a moment later,
+    // and an answer that comes at once (from the disk cache) has the
+    // property back as it was before one has looked.
+    public function list-answered() {
+        if root.search-results.length == 0 {
+            root.active-row = -1;
+            if root.list-focused {
+                root.list-focused = false;
+                root.focus-search-request += 1;
+            }
+        } else {
+            root.active-row = root.list-focused ? 0 : -1;
+        }
+        // A streams menu was the old list's
+        root.streams-row = -1;
+    }
 
     // One of the panel's five picks has this code
     pure function in-top(entries: [FilterEntry], code: string) -> bool {
@@ -573,8 +621,8 @@ export component StationBrowserDialog inherits Rectangle {
     property <string> picked: "";
     // The keyboard's row in the results (-1: none yet), whether the list
     // has the focus, and requests to give it or the search field the focus
-    property <int> active-row: -1;
-    property <bool> list-focused;
+    out property <int> active-row: -1;
+    out property <bool> list-focused;
     property <int> focus-list-request;
     property <int> focus-search-request;
     // The on-screen keyboard (the kiosk only): up after a tap on the search
@@ -583,6 +631,9 @@ export component StationBrowserDialog inherits Rectangle {
     property <bool> keyboard-open: false;
     property <bool> keyboard-shown: root.touch && root.keyboard-open;
     changed show-dialog => {
+        if self.show-dialog {
+            root.opened();
+        }
         if !self.show-dialog {
             root.keyboard-open = false;
             root.streams-row = -1;
@@ -608,6 +659,8 @@ export component StationBrowserDialog inherits Rectangle {
     callback visible-rows-changed();
     // The dialog closed: its logos can be let go
     callback closed();
+    // It opened, on the list it had (a list kept long is asked for again)
+    callback opened();
 
     function show-rows(first: int, count: int) {
         root.visible-first = first;
@@ -633,9 +686,10 @@ export component StationBrowserDialog inherits Rectangle {
     callback stream-picked(int, int);
 
     // Ask for the next page, unless it is on its way or has failed (then
-    // the countdown or Try Again fetches it)
+    // the countdown or Try Again fetches it), or the list is about to be
+    // replaced
     function fetch-more() {
-        if root.has-more && !root.search-loading-more && root.search-error == "" {
+        if root.has-more && !root.search-loading && !root.search-loading-more && root.search-error == "" {
             root.search-loading-more = true;
             root.load-more();
         }
@@ -710,7 +764,7 @@ export component StationBrowserDialog inherits Rectangle {
     public function stage(detail: string) {
         root.search-query = detail == "empty" ? "no such station" : detail == "popular" ? "" : "jazz";
         if detail == "filtered" || detail == "filtered-empty" || detail == "next-loading"
-            || detail == "next-error" {
+            || detail == "next-error" || detail == "reloading" {
             root.country-code = "GB";
             root.country-name = "United Kingdom";
             root.genre-code = "jazz";
@@ -734,9 +788,15 @@ export component StationBrowserDialog inherits Rectangle {
         if detail == "sorted" {
             root.sort-order = "name";
         }
+        root.named = root.search-query != "";
         root.sort-shown = root.sort-row();
         root.show-dialog = true;
         root.keyboard-open = detail == "osk";
+        // The filters changed and the directory is taking its time
+        if detail == "reloading" {
+            root.search-loading = true;
+            root.reload-hint = true;
+        }
         if detail == "streams" {
             root.open-streams(0);
         }
@@ -763,14 +823,9 @@ export component StationBrowserDialog inherits Rectangle {
 
     // Search again with the query on screen, for a filter just changed
     public function run-search() {
-        // The list goes away while it loads: if it had the focus, the
-        // search field takes it, so Esc still closes the dialog
-        if root.list-focused {
-            root.focus-search-request += 1;
-        }
-        root.active-row = -1;
+        // The list on screen stays, with its place and the focus, until
+        // the new one comes
         root.shown-query = root.search-query;
-        root.list-scroll = 0;
         root.search-loading = true;
         root.search-stations(root.search-query, root.country-code, root.genre-code, root.sort-order);
     }
@@ -779,8 +834,12 @@ export component StationBrowserDialog inherits Rectangle {
         // Ends a little above the on-screen keyboard while it is up (from
         // the top: a shorter shell would otherwise be centred)
         y: 0;
-        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.space-6 : root.height;
+        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.viewport-inset - 2px : root.height;
         title: "Search Stations";
+        // With the keyboard up the title and the pills fold away and the
+        // search field stands at the top, so the results have the room
+        title-folded: root.keyboard-shown;
+        content-padding: root.keyboard-shown ? Theme.space-8 : Theme.dialog-padding;
         // The card grows with the window, so a big one shows more stations
         card-width: root.wide ? Defaults.station-browser-panel-card-width
             : root.width >= Defaults.station-browser-wide-from
@@ -865,7 +924,7 @@ export component StationBrowserDialog inherits Rectangle {
             AccentButton {
                 label: "Search";
                 height: root.field-height;
-                enabled: root.search-query != "";
+                enabled: root.named;
                 clicked => {
                     if root.search-query != "" {
                         root.run-search();
@@ -881,9 +940,8 @@ export component StationBrowserDialog inherits Rectangle {
         // (a drag, the wheel, or Tab to a pill); the count stays put.
         // A wide window has the side panel instead. Not while the
         // on-screen keyboard is up either: the results keep the room
-        if !root.wide: HorizontalLayout {
-            height: root.keyboard-shown ? 0px : root.pill-height;
-            visible: !root.keyboard-shown;
+        if !root.wide && !root.keyboard-shown: HorizontalLayout {
+            height: root.pill-height;
 
             TouchArea {
                 horizontal-stretch: 1;
@@ -1620,6 +1678,32 @@ export component StationBrowserDialog inherits Rectangle {
                 // puts it away (the list then has its full height to pick from)
                 if root.keyboard-shown: TouchArea {
                     clicked => { root.keyboard-open = false; }
+                }
+
+                // Another list is on its way: a thin line runs along the top
+                // of the one still on screen
+                if root.reload-hint: Rectangle {
+                    y: 0;
+                    height: 2px;
+                    background: Theme.accent-graphic.with-alpha(0.25);
+                    accessible-role: AccessibleRole.progress-indicator;
+                    accessible-label: "Loading stations…";
+
+                    clip: true;
+
+                    // A quarter of the line, crossing it again and again
+                    property <duration> ran;
+                    Timer {
+                        interval: 32ms;
+                        running: true;
+                        triggered => { parent.ran += self.interval; }
+                    }
+
+                    Rectangle {
+                        x: mod(parent.ran / 1200ms, 1) * parent.width;
+                        width: parent.width / 4;
+                        background: Theme.accent-graphic;
+                    }
                 }
 
                 // The streams of a result, to play another than the one its

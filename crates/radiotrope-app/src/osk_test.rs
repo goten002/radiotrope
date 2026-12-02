@@ -199,6 +199,68 @@ fn a_tap_on_the_field_brings_it_up_and_esc_still_closes() {
     );
 }
 
+#[test]
+fn a_swipe_down_over_the_keys_puts_it_away_and_types_nothing() {
+    let (ui, time) = open("search-osk-touch");
+    let searched = searches(&ui);
+    let played = plays(&ui);
+
+    // A finger down on the "e", drawn down the keyboard, and lifted
+    let button = slint::platform::PointerEventButton::Left;
+    let (x, top) = (180.0, height(&ui) - 203.0 + 6.0 + 22.0);
+    let at = |y: f32| slint::LogicalPosition::new(x, y);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: at(top) });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: at(top),
+        button,
+    });
+    for step in 1..=8 {
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: at(top + 10.0 * step as f32),
+        });
+    }
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: at(top + 80.0),
+        button,
+    });
+    settle(&time);
+    assert!(ui.get_dialog_open());
+    assert!(searched.borrow().is_empty());
+    assert_keyboard_away(&ui, &time, &played);
+    assert_eq!(
+        ui.get_browse_query(),
+        "jazz",
+        "the key under the finger typed nothing"
+    );
+}
+
+#[test]
+fn it_folds_the_title_and_the_filters_away_and_back() {
+    let (ui, time) = open("search-filtered-touch");
+    let played = plays(&ui);
+    // The field is under the title; with the keyboard up it is at the top
+    // of the card, where the title was
+    tap_field(&ui, &time);
+    type_keys(&ui, &time, "x");
+    assert_eq!(ui.get_browse_query(), "jazzx");
+    tap(&ui, &time, 300.0, 75.0);
+    tap_e(&ui, &time);
+    assert_eq!(
+        ui.get_browse_query(),
+        "jazzxe",
+        "the field took the tap, the keyboard stayed"
+    );
+    assert!(ui.get_dialog_open());
+
+    // Away again: the title is back, and a tap where it is does nothing
+    tap_hide(&ui, &time);
+    tap(&ui, &time, 300.0, 75.0);
+    assert!(ui.get_dialog_open());
+    assert!(played.borrow().is_empty());
+    assert_keyboard_away(&ui, &time, &played);
+}
+
 /// The name searched for last
 fn last(searched: &RefCell<Vec<String>>) -> Option<String> {
     searched.borrow().last().cloned()
