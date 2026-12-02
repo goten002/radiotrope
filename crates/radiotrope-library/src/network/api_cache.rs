@@ -42,10 +42,22 @@ impl ApiCache {
         &self.dir
     }
 
-    /// Body stored for `key` if it was written less than `ttl` ago
+    /// Body stored for `key` if it was written less than `ttl` ago.
+    ///
+    /// An entry written "in the future" is not fresh: the clock was set
+    /// back since, and its age can't be told. Counted as new it would be
+    /// served without asking until the clock caught up, which after a
+    /// wrong year is never. It is still there for
+    /// [`get_any`](Self::get_any), and the next answer stored for the key
+    /// carries the right time.
     pub fn get_fresh(&self, key: &str, ttl: Duration) -> Option<Vec<u8>> {
         let path = self.path(key);
-        let age = age_of(&path)?;
+        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let now = SystemTime::now();
+        if modified > now + CLOCK_SLACK {
+            return None;
+        }
+        let age = now.duration_since(modified).unwrap_or_default();
         if age < ttl {
             fs::read(path).ok()
         } else {
@@ -101,10 +113,16 @@ impl ApiCache {
     }
 }
 
-/// Time since the file was last written
+/// How far in the future an entry's time may be and still be this
+/// clock's: file times and the clock don't tick together, and a network
+/// disk stamps files with its own
+const CLOCK_SLACK: Duration = Duration::from_secs(5 * 60);
+
+/// Time since the file was last written, for the trim by age
 fn age_of(path: &Path) -> Option<Duration> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
-    // A timestamp in the future (clock change) counts as brand new
+    // A timestamp in the future (clock change) counts as brand new: it
+    // is kept, for offline use, and never served as fresh (`get_fresh`)
     Some(
         SystemTime::now()
             .duration_since(modified)
@@ -134,6 +152,36 @@ mod tests {
             b"[1]"
         );
         assert!(cache.get_fresh("GET b", Duration::from_secs(60)).is_none());
+        let _ = fs::remove_dir_all(cache.dir());
+    }
+
+    /// The clock was ahead when the entry was stored, and was set right
+    /// since: the entry is asked about again, not served for as long as
+    /// the clock was wrong, and it is not thrown away either
+    #[test]
+    fn an_entry_from_the_future_is_not_fresh_and_is_kept() {
+        let cache = temp_cache("future");
+        let day = Duration::from_secs(24 * 3600);
+        let stamp = |ahead: Duration| {
+            for entry in fs::read_dir(cache.dir()).unwrap().flatten() {
+                let file = fs::File::options().write(true).open(entry.path()).unwrap();
+                file.set_modified(SystemTime::now() + ahead).unwrap();
+            }
+        };
+        cache.put("GET a", b"[1]");
+        stamp(365 * day);
+        assert!(cache.get_fresh("GET a", day).is_none());
+        assert_eq!(cache.get_any("GET a").unwrap(), b"[1]");
+        cache.prune(30 * day);
+        assert_eq!(cache.get_any("GET a").unwrap(), b"[1]");
+        // A few seconds ahead is no clock change (a network disk's time)
+        stamp(Duration::from_secs(20));
+        assert_eq!(cache.get_fresh("GET a", day).unwrap(), b"[1]");
+        assert!(cache.get_fresh("GET a", Duration::ZERO).is_none());
+        // Stored again, it has the right time
+        stamp(365 * day);
+        cache.put("GET a", b"[2]");
+        assert_eq!(cache.get_fresh("GET a", day).unwrap(), b"[2]");
         let _ = fs::remove_dir_all(cache.dir());
     }
 

@@ -8,12 +8,14 @@
 //! provider remembers the cursor that continues each list at each offset it
 //! has reached, and walks the list from the start for an offset it has not.
 
-use crate::config::providers::{CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL};
+use crate::config::providers::{
+    CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL, STATION_GONE_CACHE_TTL,
+};
 use crate::data::countries::{code_for_country, country_name};
 use crate::data::languages::{language_code, language_name};
 use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
-use crate::network::client::{body_of, fetch_json};
+use crate::network::client::{body_of, fetch_json, read_body};
 use crate::network::{ApiCache, HttpClient};
 
 use super::traits::StationProvider;
@@ -30,6 +32,9 @@ pub const PROVIDER_ID: &str = "radiotrope";
 
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
+
+/// What is cached for a station the directory doesn't have (a 404)
+const GONE: &[u8] = b"null";
 
 /// Remembered cursors kept before the oldest lists are forgotten
 const MAX_CURSORS: usize = 2000;
@@ -354,15 +359,28 @@ impl RadiotropeProvider {
     /// `Duration::ZERO` the directory is always asked, its answer replaces
     /// the cached one, and the cached one is still what comes back when
     /// the directory can't be reached.
+    ///
+    /// "No such station" is cached too, for
+    /// [`STATION_GONE_CACHE_TTL`] at most.
     fn station_at(&self, path: &str, ttl: Duration) -> Result<Option<Station>> {
         let url = self.url(path, &[])?;
+        let gone = self
+            .client
+            .cache()
+            .and_then(|cache| cache.get_any(&format!("GET {url}")))
+            .is_some_and(|body| body == GONE);
+        let ttl = if gone {
+            ttl.min(STATION_GONE_CACHE_TTL)
+        } else {
+            ttl
+        };
         let found: Option<ApiStation> =
             self.client.get_or_fetch(&format!("GET {url}"), ttl, || {
                 let response = self.client.inner().get(url.clone()).send()?;
                 if response.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Ok((None, b"null".to_vec()));
+                    return Ok((None, GONE.to_vec()));
                 }
-                let bytes = response.error_for_status()?.bytes()?.to_vec();
+                let bytes = read_body(response.error_for_status()?)?;
                 let station = serde_json::from_slice(&bytes)
                     .map_err(|e| AppError::InvalidResponse(e.to_string()))?;
                 Ok((Some(station), bytes))
@@ -1053,6 +1071,50 @@ mod tests {
             "https://stream.example.gr/new"
         );
         assert_eq!(seen.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// One of the directory's servers doesn't know yet of a station
+    /// another listed: its "no such station" is believed for a quarter of
+    /// an hour, not for the day a station's answer is
+    #[test]
+    fn no_such_station_is_believed_for_minutes_not_for_the_day() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ID: &str = "st_0000000000001";
+        let known = Arc::new(AtomicBool::new(false));
+        let is_known = known.clone();
+        let (base, seen) = serve(move |_| {
+            if is_known.load(Ordering::SeqCst) {
+                (200, station_json(ID, "new"))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let cache = temp_cache("gone");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let make_old = |age: Duration| {
+            for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - age)
+                    .unwrap();
+            }
+        };
+        assert!(provider.get_station(ID).unwrap().is_none());
+        known.store(true, Ordering::SeqCst);
+        // Moments later: not asked again
+        assert!(provider.get_station(ID).unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // After the quarter of an hour: asked, and there
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // A station that is there is good for the day
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(cache.dir());
     }
 

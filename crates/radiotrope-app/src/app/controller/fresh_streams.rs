@@ -68,41 +68,80 @@ pub fn finder(
     lookup: Lookup,
     favorite_changed: Arc<dyn Fn() + Send + Sync>,
 ) -> StreamFinder {
-    let asked: Mutex<HashMap<String, Instant>> = Mutex::default();
+    let asked = Mutex::new(Asked::default());
     Arc::new(move |failed: FailedStation| {
-        let station = {
-            let favorites = favorites.lock().unwrap_or_else(|e| e.into_inner());
-            play_report::play_to_report(&failed.url, true, &favorites)
-        };
-        let Some(station) = station else {
-            return;
-        };
-        {
-            let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            asked.retain(|_, at| now.duration_since(*at) < LOOKUP_AGAIN_AFTER);
-            if asked.contains_key(&failed.url) {
-                return;
-            }
-            asked.insert(failed.url.clone(), now);
-        }
-        let (favorites, commands) = (favorites.clone(), commands.clone());
-        let (lookup, favorite_changed) = (lookup.clone(), favorite_changed.clone());
-        let _ = std::thread::Builder::new()
-            .name("find-streams".into())
-            .spawn(move || {
-                let found = look_up(&failed, &station, &lookup, &favorites);
-                if found.favorite_changed {
-                    favorite_changed();
-                }
-                if !found.streams.is_empty() {
-                    let _ = commands.send(AppCommand::MoreStreams {
-                        play_seq: failed.play_seq,
-                        streams: found.streams,
-                    });
-                }
-            });
+        // The lookup goes on by itself, on its thread
+        let _ = begin(
+            failed,
+            Instant::now(),
+            &asked,
+            &favorites,
+            &commands,
+            &lookup,
+            &favorite_changed,
+        );
     })
+}
+
+/// The stations looked up lately, by their address, and when
+#[derive(Default)]
+struct Asked(HashMap<String, Instant>);
+
+impl Asked {
+    /// Whether the station at `url` may be looked up at `now`: it wasn't
+    /// in the last [`LOOKUP_AGAIN_AFTER`]. If so, it counts as looked up
+    /// at `now`.
+    fn may_ask(&mut self, url: &str, now: Instant) -> bool {
+        self.0
+            .retain(|_, at| now.saturating_duration_since(*at) < LOOKUP_AGAIN_AFTER);
+        if self.0.contains_key(url) {
+            return false;
+        }
+        self.0.insert(url.to_string(), now);
+        true
+    }
+}
+
+/// What the finder does with a station that failed at `now`: the lookup's
+/// thread, or `None` when there is nothing to ask (not a directory
+/// station, or one asked about lately)
+fn begin(
+    failed: FailedStation,
+    now: Instant,
+    asked: &Mutex<Asked>,
+    favorites: &Arc<Mutex<FavoritesManager>>,
+    commands: &Sender<AppCommand>,
+    lookup: &Lookup,
+    favorite_changed: &Arc<dyn Fn() + Send + Sync>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let station = {
+        let favorites = favorites.lock().unwrap_or_else(|e| e.into_inner());
+        play_report::play_to_report(&failed.url, true, &favorites)
+    }?;
+    if !asked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .may_ask(&failed.url, now)
+    {
+        return None;
+    }
+    let (favorites, commands) = (favorites.clone(), commands.clone());
+    let (lookup, favorite_changed) = (lookup.clone(), favorite_changed.clone());
+    std::thread::Builder::new()
+        .name("find-streams".into())
+        .spawn(move || {
+            let found = look_up(&failed, &station, &lookup, &favorites);
+            if found.favorite_changed {
+                favorite_changed();
+            }
+            if !found.streams.is_empty() {
+                let _ = commands.send(AppCommand::MoreStreams {
+                    play_seq: failed.play_seq,
+                    streams: found.streams,
+                });
+            }
+        })
+        .ok()
 }
 
 /// What a lookup after a failed play found
@@ -279,16 +318,27 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let changed = Arc::new(AtomicUsize::new(0));
         let count = changed.clone();
-        let finder = finder(
-            favorites,
-            tx,
-            lookup,
-            Arc::new(move || {
-                count.fetch_add(1, Ordering::SeqCst);
-            }),
-        );
-        finder(failed());
-        match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+        let favorite_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let lately = Mutex::new(Asked::default());
+        let start = Instant::now();
+        let begin = |failed: FailedStation, now: Instant| {
+            begin(
+                failed,
+                now,
+                &lately,
+                &favorites,
+                &tx,
+                &lookup,
+                &favorite_changed,
+            )
+        };
+        // Whether a lookup begins is decided at once; the test waits for
+        // the lookup itself to end, not for a set time
+        let looked_up = begin(failed(), start).expect("a lookup begins");
+        looked_up.join().unwrap();
+        match rx.try_recv().unwrap() {
             AppCommand::MoreStreams { play_seq, streams } => {
                 assert_eq!(play_seq, 7);
                 assert_eq!(streams, [NEW]);
@@ -296,21 +346,53 @@ mod tests {
             _ => panic!("expected the streams"),
         }
         assert_eq!(changed.load(Ordering::SeqCst), 1);
-        // An outage's retry of the same station, moments later
-        finder(FailedStation {
-            play_seq: 8,
-            ..failed()
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
 
+        // An outage's retries of the same station: none is looked up
+        // until ten minutes have passed
+        let retry = |play_seq| FailedStation {
+            play_seq,
+            ..failed()
+        };
+        assert!(begin(retry(8), start + Duration::from_secs(30)).is_none());
+        let nearly = LOOKUP_AGAIN_AFTER - Duration::from_secs(1);
+        assert!(begin(retry(9), start + nearly).is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let again = begin(retry(10), start + LOOKUP_AGAIN_AFTER).expect("due again");
+        again.join().unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // The favorite has the stream by now: nothing new to send or save
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AppCommand::MoreStreams { play_seq: 10, .. }
+        ));
+        assert_eq!(changed.load(Ordering::SeqCst), 1);
+
         // A custom station is nobody's to look up
-        finder(FailedStation {
+        let custom = FailedStation {
             url: "http://custom.example/live".into(),
             tried: vec!["http://custom.example/live".into()],
-            play_seq: 9,
-        });
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+            play_seq: 11,
+        };
+        assert!(begin(custom, start).is_none());
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn each_station_has_its_own_ten_minutes() {
+        let mut asked = Asked::default();
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        assert!(asked.may_ask("http://a", start));
+        assert!(asked.may_ask("http://b", start + 5 * minute));
+        assert!(!asked.may_ask("http://a", start + 9 * minute));
+        // A refusal doesn't start the ten minutes again
+        assert!(asked.may_ask("http://a", start + 10 * minute));
+        assert!(!asked.may_ask("http://b", start + 10 * minute));
+        assert!(asked.may_ask("http://b", start + 15 * minute));
+        // Those that are due again are forgotten
+        assert!(asked.may_ask("http://c", start + 60 * minute));
+        assert_eq!(asked.0.len(), 1);
     }
 }
