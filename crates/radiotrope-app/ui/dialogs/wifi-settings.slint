@@ -4,7 +4,7 @@
 // shows and asks; the iwd thread (src/wifi) answers through the app's
 // wifi-* properties.
 import { Theme } from "../defaults.slint";
-import { Icon, IconButton, Toggle, Chip, ChipVariant, ButtonKeys, FocusRing } from "../components.slint";
+import { Icon, IconButton, Toggle, Chip, ChipVariant, ButtonKeys, FocusRing, FocusMode } from "../components.slint";
 import { AccentButton, SecondaryButton, DangerButton } from "../buttons.slint";
 import { ScrollBar } from "../scroll-bar.slint";
 import { VirtualKeyboard } from "../virtual-keyboard.slint";
@@ -138,6 +138,7 @@ export component WifiSettingsDialog inherits Rectangle {
             focus-on-click: false;
             init => { self.focus(); }
             key-pressed(event) => {
+                FocusMode.key-pressed(event);
                 if event.text == Key.Escape {
                     if root.show-password {
                         root.show-password = false;
@@ -187,8 +188,9 @@ export component WifiSettingsDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    // The connection, as a status chip: green when
-                    // connected, accent while connecting, grey otherwise
+                    // The connection, as a status chip: accent when
+                    // connected and (pulsing) while connecting, grey
+                    // otherwise
                     HorizontalLayout {
                         horizontal-stretch: 1;
                         alignment: start;
@@ -197,8 +199,8 @@ export component WifiSettingsDialog inherits Rectangle {
                             alignment: center;
                             Chip {
                                 text: root.headline;
-                                variant: root.state == "connected" ? ChipVariant.success
-                                    : root.state == "connecting" ? ChipVariant.accent : ChipVariant.neutral;
+                                variant: root.state == "connected" || root.state == "connecting"
+                                    ? ChipVariant.accent : ChipVariant.neutral;
                                 dot: root.state == "connected" || root.state == "connecting";
                                 pulse: root.state == "connecting";
                             }
@@ -386,7 +388,7 @@ export component WifiSettingsDialog inherits Rectangle {
                                     alignment: center;
                                     Chip {
                                         text: "Connected";
-                                        variant: ChipVariant.success;
+                                        variant: ChipVariant.accent;
                                         keep: true;
                                     }
                                 }
@@ -477,7 +479,7 @@ export component WifiSettingsDialog inherits Rectangle {
                         alignment: center;
                         Chip {
                             text: "Connected";
-                            variant: ChipVariant.success;
+                            variant: ChipVariant.accent;
                             keep: true;
                         }
                     }

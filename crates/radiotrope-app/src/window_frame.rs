@@ -41,6 +41,9 @@ thread_local! {
     /// Called when the user does something in the window
     static ON_ACTIVITY: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Called when a mouse button or a finger goes down in the window
+    static ON_POINTER_PRESS: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Call `active` whenever the user does something in the window (a key, a
@@ -48,6 +51,21 @@ thread_local! {
 /// nothing happens wakes up on it. One listener; a second call replaces it.
 pub fn on_activity(active: impl Fn() + 'static) {
     ON_ACTIVITY.with(|a| *a.borrow_mut() = Some(std::rc::Rc::new(active)));
+}
+
+/// Call `pressed` at every press of a mouse button or a finger in the
+/// window, before Slint acts on it: the focus rings are for the keyboard
+/// (`FocusMode` in component-primitives.slint), and no element sees every
+/// press. One listener; a second call replaces it.
+pub fn on_pointer_press(pressed: impl Fn() + 'static) {
+    ON_POINTER_PRESS.with(|p| *p.borrow_mut() = Some(std::rc::Rc::new(pressed)));
+}
+
+fn note_pointer_press() {
+    let pressed = ON_POINTER_PRESS.with(|p| p.borrow().clone());
+    if let Some(pressed) = pressed {
+        pressed();
+    }
 }
 
 fn note_activity() {
@@ -82,6 +100,16 @@ pub fn watch_window(window: &slint::Window, new_window: impl Fn() + 'static) {
             WindowEvent::Focused(_) | WindowEvent::Occluded(_) => {
                 WINDOW_CHANGED.set(Some(std::time::Instant::now()));
                 note_activity();
+            }
+            _ => {}
+        }
+        match event {
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                ..
+            } => note_pointer_press(),
+            WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Started => {
+                note_pointer_press();
             }
             _ => {}
         }

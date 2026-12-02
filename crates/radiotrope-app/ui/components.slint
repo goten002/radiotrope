@@ -4,8 +4,8 @@
 // headers, info rows, chips, icon buttons, form fields)
 
 import { Theme, Defaults } from "defaults.slint";
-import { Icon, FocusRing, ButtonKeys } from "component-primitives.slint";
-export { Icon, FocusRing, ButtonKeys }
+import { Icon, FocusRing, FocusMode, ButtonKeys } from "component-primitives.slint";
+export { Icon, FocusRing, FocusMode, ButtonKeys }
 import { ScrollBar } from "scroll-bar.slint";
 import { AccentButton, SecondaryButton, DangerButton } from "buttons.slint";
 
@@ -826,6 +826,9 @@ export component DialogShell inherits Rectangle {
     // input focuses itself on open (Esc then reaches the shell from the
     // input): with nothing focused, Esc does nothing.
     in property <bool> auto-focus: true;
+    // No title row and no close button (the kiosk's on-screen keyboard is
+    // up and the room is the content's); the title is still the name
+    in property <bool> title-folded: false;
     // Show a back arrow at the start of the title row
     in property <bool> show-back: false;
     // Raised by Esc, the close button, a backdrop click and Cancel, after
@@ -927,6 +930,7 @@ export component DialogShell inherits Rectangle {
         accessible-label: root.title;
         accessible-description: root.subtitle;
         capture-key-pressed(event) => {
+            FocusMode.key-pressed(event);
             if root.closing {
                 return accept;
             }
@@ -1030,7 +1034,7 @@ export component DialogShell inherits Rectangle {
                 padding: root.content-padding;
                 spacing: Theme.dialog-gap;
 
-                if root.title != "": HorizontalLayout {
+                if root.title != "" && !root.title-folded: HorizontalLayout {
                     spacing: 10px;
                     padding-right: 32px;
 
@@ -1082,15 +1086,24 @@ export component DialogShell inherits Rectangle {
                     vertical-stretch: 1;
                     preferred-height: body-content.preferred-height;
 
+                    // The scroll area reaches past the content on every
+                    // side by as much as a focus ring does, so the ring of
+                    // a control at the content's edge isn't cut off
                     body := Flickable {
+                        property <length> bleed: Theme.focus-ring-offset;
                         mouse-drag-pan-enabled: root.mouse-drag-scroll;
+                        x: -self.bleed;
+                        y: -self.bleed;
+                        width: parent.width + 2 * self.bleed;
+                        height: parent.height + 2 * self.bleed;
                         content-width: self.width;
-                        content-height: body-content.height;
-                        width: parent.width;
+                        content-height: body-content.height + 2 * self.bleed;
 
                         body-content := VerticalLayout {
-                            width: body.width;
-                            height: max(body.height, self.preferred-height);
+                            x: body.bleed;
+                            y: body.bleed;
+                            width: body.width - 2 * body.bleed;
+                            height: max(body.height - 2 * body.bleed, self.preferred-height);
                             spacing: Theme.dialog-gap;
                             @children
                         }
@@ -1138,6 +1151,7 @@ export component DialogShell inherits Rectangle {
                 icon: @image-url("icons/xmark.svg");
                 label: "Close";
                 icon-size: Theme.icon-sm;
+                visible: !root.title-folded;
                 clicked => { root.leave(); }
             }
         }
@@ -1834,6 +1848,7 @@ export component Dropdown inherits Rectangle {
                 init => { self.focus(); }
 
                 key-pressed(event) => {
+                    FocusMode.key-pressed(event);
                     if event.text == Key.Escape {
                         popup.close();
                         return accept;
@@ -1981,8 +1996,12 @@ export component PickerOption inherits Rectangle {
         activated => { root.clicked(); }
     }
 
+    // Within the Picker's own padding and the space to the next option
+    // (3px, 2px when compact): any further out and the options beside it
+    // would be drawn over the ring
     if keys.has-focus: FocusRing {
         radius: root.border-radius;
+        offset: root.compact ? 2px : 3px;
     }
 }
 

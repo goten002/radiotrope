@@ -7,8 +7,7 @@ component StatTile inherits Rectangle {
     in property <string> value;
     in property <color> tone: Theme.text-primary;
     // Status colours as their readable text tone
-    property <color> foreground: root.tone == Theme.success ? Theme.success-text
-        : root.tone == Theme.danger ? Theme.danger-text
+    property <color> foreground: root.tone == Theme.danger ? Theme.danger-text
         : root.tone == Theme.warning ? Theme.warning-text : root.tone;
 
     // Equal share of the row whatever the text, so tiles don't jump as
@@ -119,8 +118,8 @@ export component StatisticsDialog inherits Rectangle {
             StatTile {
                 label: "STREAM";
                 value: StatsData.health-text;
-                tone: StatsData.health == StreamHealth.playing ? Theme.success
-                    : StatsData.health == StreamHealth.stopped ? Theme.text-primary
+                // Playing is a live state like connecting: the accent
+                tone: StatsData.health == StreamHealth.stopped ? Theme.text-primary
                     : StatsData.health == StreamHealth.failed ? Theme.danger
                     : Theme.accent-text;
             }

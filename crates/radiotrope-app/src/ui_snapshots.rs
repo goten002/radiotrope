@@ -45,6 +45,12 @@ pub fn parse_scale(value: &str) -> Result<f32, String> {
         .ok_or_else(|| "scale must be a number between 0.25 and 8".into())
 }
 
+/// `--accent`: a hex color as the Accent Color dialog takes it
+pub fn parse_accent(value: &str) -> Result<(u8, u8, u8), String> {
+    radiotrope_app::hex_color::parse_hex_color(value)
+        .ok_or_else(|| "accent must be a hex color such as #ffd866".into())
+}
+
 /// The window size the screens are drawn at
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum Size {
@@ -85,6 +91,9 @@ pub struct Options {
     pub touch: bool,
     /// Only the shots whose names start with one of these (comma-separated)
     pub only: Option<String>,
+    /// The accent color (red, green, blue) in every shot that doesn't set
+    /// its own, instead of the default
+    pub accent: Option<(u8, u8, u8)>,
 }
 
 struct Shot {
@@ -602,7 +611,7 @@ const SHOTS: &[Shot] = &[
         "search-results",
         "search",
         "results",
-        "Station results for a name; \"24+ stations\" while the directory has more.",
+        "Station results for a name; \"24 of 1280 stations\" while the directory has more.",
     ),
     Shot::new(
         "search-results-min",
@@ -831,6 +840,12 @@ const SHOTS: &[Shot] = &[
         "search",
         "next-loading",
         "Loaded results while another page is requested.",
+    ),
+    Shot::new(
+        "search-reloading",
+        "search",
+        "reloading",
+        "A filter changed and the directory is slow: the list stays, with a thin line along its top.",
     ),
     Shot::new(
         "search-next-page-error",
@@ -1508,6 +1523,9 @@ fn stage<W: Canvas>(
     crate::setup_text_util(&ui);
     crate::window_settings::setup_hex_color(&ui);
     seed(&ui);
+    if let Some((red, green, blue)) = options.accent {
+        ui.set_accent_color(Color::from_rgb_u8(red, green, blue));
+    }
     configure(&ui, shot);
     let needs_layout = matches!(shot.screen, "menu" | "view-group" | "tools-group");
     if !needs_layout {
@@ -2166,7 +2184,7 @@ fn configure(ui: &App, shot: &Shot) {
         "search" => {
             if matches!(
                 shot.state,
-                "filtered" | "filtered-empty" | "next-loading" | "next-error"
+                "filtered" | "filtered-empty" | "next-loading" | "next-error" | "reloading"
             ) {
                 ui.set_snapshot_country_flag(flag_image(Some("GB"), None));
             }
@@ -2184,6 +2202,7 @@ fn configure(ui: &App, shot: &Shot) {
                     | "filtered"
                     | "next-loading"
                     | "next-error"
+                    | "reloading"
                     | "keyboard"
                     | "osk"
                     | "streams"
@@ -2203,6 +2222,13 @@ fn configure(ui: &App, shot: &Shot) {
                 || shot.state.starts_with("more-")
             {
                 ui.set_has_more(true);
+                ui.set_search_total(1280);
+            }
+            // The longest pills beside the longest count the row has to
+            // take: "24 of 12480 stations"
+            if shot.state.starts_with("long-filters") {
+                ui.set_has_more(true);
+                ui.set_search_total(12_480);
             }
             if shot.state == "no-logos" {
                 ui.set_browse_logos(ModelRc::default());
@@ -2233,6 +2259,7 @@ fn configure(ui: &App, shot: &Shot) {
             }
             if shot.state == "next-loading" {
                 ui.set_has_more(true);
+                ui.set_search_total(310);
                 ui.set_search_loading_more(true);
             }
             if matches!(shot.state, "error" | "next-error") {
@@ -2773,6 +2800,18 @@ mod osk_tests;
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "labels_femtovg_test.rs"]
 mod labels_femtovg_tests;
+
+#[cfg(test)]
+#[path = "row_reuse_test.rs"]
+mod row_reuse_tests;
+
+#[cfg(test)]
+#[path = "focus_mode_test.rs"]
+mod focus_mode_tests;
+
+#[cfg(test)]
+#[path = "focus_ring_audit.rs"]
+mod focus_ring_audit;
 
 #[cfg(test)]
 #[path = "search_review_test.rs"]

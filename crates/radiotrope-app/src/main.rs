@@ -131,6 +131,7 @@ fn main() {
             size: args.size.unwrap_or_default(),
             touch: args.touch,
             only: args.only,
+            accent: args.accent,
         };
         if let Err(error) = ui_snapshots::run(&out_dir, &options) {
             eprintln!("UI snapshots: {error}");
