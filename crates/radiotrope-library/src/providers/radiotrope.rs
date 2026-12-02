@@ -8,12 +8,16 @@
 //! provider remembers the cursor that continues each list at each offset it
 //! has reached, and walks the list from the start for an offset it has not.
 
-use crate::config::providers::{CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL};
+use crate::config::providers::{
+    CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL, STATION_GONE_CACHE_TTL,
+};
 use crate::data::countries::{code_for_country, country_name};
 use crate::data::languages::{language_code, language_name};
 use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
-use crate::network::client::{body_of, etag_of, fetch_json, fetch_json_if_changed, Fetched};
+use crate::network::client::{
+    body_of, etag_of, fetch_json, fetch_json_if_changed, read_body, Fetched,
+};
 use crate::network::{ApiCache, HttpClient};
 
 use super::traits::StationProvider;
@@ -32,6 +36,9 @@ pub const PROVIDER_ID: &str = "radiotrope";
 
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
+
+/// What is cached for a station the directory doesn't have (a 404)
+const GONE: &[u8] = b"null";
 
 /// Remembered cursors kept before the oldest lists are forgotten
 const MAX_CURSORS: usize = 2000;
@@ -373,8 +380,21 @@ impl RadiotropeProvider {
     /// `Duration::ZERO` the directory is always asked, its answer replaces
     /// the cached one, and the cached one is still what comes back when
     /// the directory can't be reached.
+    ///
+    /// "No such station" is cached too, for
+    /// [`STATION_GONE_CACHE_TTL`] at most.
     fn station_at(&self, path: &str, ttl: Duration) -> Result<Option<Station>> {
         let url = self.url(path, &[])?;
+        let gone = self
+            .client
+            .cache()
+            .and_then(|cache| cache.get_any(&format!("GET {url}")))
+            .is_some_and(|body| body == GONE);
+        let ttl = if gone {
+            ttl.min(STATION_GONE_CACHE_TTL)
+        } else {
+            ttl
+        };
         let found: Option<ApiStation> =
             self.client
                 .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
@@ -389,7 +409,7 @@ impl RadiotropeProvider {
                         reqwest::StatusCode::NOT_FOUND => {
                             return Ok(Fetched::New {
                                 data: None,
-                                body: b"null".to_vec(),
+                                body: GONE.to_vec(),
                                 etag: None,
                             })
                         }
@@ -397,7 +417,7 @@ impl RadiotropeProvider {
                     }
                     let response = response.error_for_status()?;
                     let etag = etag_of(&response);
-                    let body = response.bytes()?.to_vec();
+                    let body = read_body(response)?;
                     let station = serde_json::from_slice(&body)
                         .map_err(|e| AppError::InvalidResponse(e.to_string()))?;
                     Ok(Fetched::New {
@@ -480,16 +500,24 @@ impl RadiotropeProvider {
 /// ids it calls missing. A station there under another id than the one
 /// asked in its place is the one that id's station was merged into.
 ///
-/// That reading by place is only trusted when the count fits. When it
-/// doesn't, a station answers the id it carries, and an id with no such
-/// station counts as missing: better no news than another station's.
+/// That reading by place is only trusted when the count fits and the
+/// order is the one asked. When not, a station answers the id it carries,
+/// and an id with no such station counts as missing: better no news than
+/// another station's.
 fn answers_of(sent: &[&str], found: ApiLookup) -> Vec<DirectoryAnswer> {
     let ApiLookup { stations, missing } = found;
     let present: Vec<usize> = (0..sent.len())
         .filter(|&i| !missing.iter().any(|m| m == sent[i]))
         .collect();
     let mut answers = vec![DirectoryAnswer::Missing; sent.len()];
-    if stations.len() == present.len() {
+    // By place: the count fits, and no station stands in the place of an
+    // id whose own station is in the answer too (that id wasn't merged:
+    // the order is not the one asked)
+    let by_place = stations.len() == present.len()
+        && present.iter().zip(&stations).all(|(&at, station)| {
+            station.id == sent[at] || !stations.iter().any(|s| s.id == sent[at])
+        });
+    if by_place {
         for (at, station) in present.into_iter().zip(stations) {
             let same_id = station.id == sent[at];
             // One without streams has nothing to give
@@ -1291,6 +1319,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(cache.dir());
     }
 
+    /// One of the directory's servers doesn't know yet of a station
+    /// another listed: its "no such station" is believed for a quarter of
+    /// an hour, not for the day a station's answer is
+    #[test]
+    fn no_such_station_is_believed_for_minutes_not_for_the_day() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ID: &str = "st_0000000000001";
+        let known = Arc::new(AtomicBool::new(false));
+        let is_known = known.clone();
+        let (base, seen) = serve(move |_| {
+            if is_known.load(Ordering::SeqCst) {
+                (200, station_json(ID, "new"))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let cache = temp_cache("gone");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let make_old = |age: Duration| {
+            for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - age)
+                    .unwrap();
+            }
+        };
+        assert!(provider.get_station(ID).unwrap().is_none());
+        known.store(true, Ordering::SeqCst);
+        // Moments later: not asked again
+        assert!(provider.get_station(ID).unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // After the quarter of an hour: asked, and there
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // A station that is there is good for the day
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
     /// Station lists are fresh for a day, and outlive the directory
     #[test]
     fn a_station_list_is_asked_for_once_a_day_and_kept_when_the_directory_is_down() {
@@ -1528,11 +1600,78 @@ mod tests {
         );
     }
 
+    /// The right stations in another order than asked: no id was merged,
+    /// and none takes its neighbour's station
+    #[test]
+    fn a_lookup_answer_in_another_order_merges_nothing() {
+        let (base, _seen) = serve_lookup(|_| {
+            (
+                200,
+                lookup_json(
+                    &[
+                        (station_id(1), "one"),
+                        (station_id(3), "three"),
+                        (station_id(2), "two"),
+                    ],
+                    &[],
+                ),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids = [station_id(1), station_id(2), station_id(3)];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        for (id, answer) in ids.iter().zip(&answers) {
+            match answer {
+                DirectoryAnswer::Found(station) => {
+                    assert_eq!(station.provider_id.as_ref(), Some(id))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Two favorites of one station, and a station merged into one that
+    /// was asked about too: the directory repeats the station, in place
+    #[test]
+    fn a_lookup_answer_may_repeat_a_station() {
+        let (base, _seen) = serve_lookup(|_| {
+            (
+                200,
+                lookup_json(
+                    &[
+                        (station_id(1), "one"),
+                        (station_id(1), "one"),
+                        (station_id(9), "nine"),
+                        (station_id(9), "nine"),
+                    ],
+                    &[],
+                ),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids = [station_id(1), station_id(1), station_id(2), station_id(9)];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        assert!(matches!(answers[0], DirectoryAnswer::Found(_)));
+        assert!(matches!(answers[1], DirectoryAnswer::Found(_)));
+        match &answers[2] {
+            DirectoryAnswer::Merged(station) => {
+                assert_eq!(station.provider_id, Some(station_id(9)))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(answers[3], DirectoryAnswer::Found(_)));
+    }
+
     #[test]
     fn a_lookup_the_directory_doesnt_answer_is_an_error() {
         let (base, _seen) = serve_lookup(|_| (503, "{}".into()));
         let provider = RadiotropeProvider::with_base_url(&base).unwrap();
         assert!(provider.lookup_stations(&[station_id(1)]).is_err());
+        // Asked to slow down: no answer either, and one request was all
+        let (base, seen) = serve_lookup(|_| (429, r#"{"error":"rate_limited"}"#.into()));
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        assert!(provider.lookup_stations(&[station_id(1)]).is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
         // Not what was asked for
         let (base, _seen) = serve_lookup(|_| (200, "<html>Down</html>".into()));
         let provider = RadiotropeProvider::with_base_url(&base).unwrap();

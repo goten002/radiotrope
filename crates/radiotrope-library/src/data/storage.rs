@@ -23,10 +23,9 @@ pub const PORTABLE_DATA: &str = "data";
 /// its folder from here, so portable mode moves all of it at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirs {
-    /// Settings, favorites with their logos (in `logos`), stats,
-    /// schedules: what to back up
+    /// Settings, favorites, stats, schedules: what to back up
     pub config: Option<PathBuf>,
-    /// Directory answers and the station browser's logos: safe to delete
+    /// Logos and directory answers: safe to delete
     pub cache: Option<PathBuf>,
     /// Files that stay on this computer: the log, the instance lock, the
     /// agent token, paired phones. The local (not roaming) app data folder

@@ -39,6 +39,18 @@ pub mod providers {
     /// however long the list
     pub const FAVORITE_CHECKS_PER_PASS: usize = 200;
 
+    /// How long "the directory has no such station" is believed. Much
+    /// shorter than a station's own answer: the directory's servers are
+    /// not all on the same snapshot, so one may not know yet of a station
+    /// another just listed, and a day of "no such station" would follow.
+    pub const STATION_GONE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+    /// The largest directory answer taken, counted after it is unpacked
+    /// (gzip): a full page of 200 stations is under 200 KB. More than
+    /// this is not the directory's doing, and a few KB of gzip can unpack
+    /// to gigabytes.
+    pub const API_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
     /// Cached responses older than this are deleted (at startup and once a
     /// day). Until then they are still used when the directory cannot be
     /// reached.

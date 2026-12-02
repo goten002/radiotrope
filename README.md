@@ -479,10 +479,7 @@ the config folder: `~/.config/radiotrope/` on Linux,
 `data\config\` next to the program). They are written atomically with a backup,
 and two open players see each other's favorite changes.
 
-The logos of your favorites are kept with them, in the `logos` folder there, so
-favorites show their logos with no internet connection.
-
-On macOS the cache (the station browser's logos, directory answers) is in
+On macOS the cache (station logos, directory answers) is in
 `~/Library/Caches/radiotrope/` and recordings go to `~/Music/Radiotrope/` by
 default. Choosing Desktop, Documents or Downloads as the recordings folder
 makes macOS ask once whether Radiotrope may use it.

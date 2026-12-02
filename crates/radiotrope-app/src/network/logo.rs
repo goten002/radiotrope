@@ -131,12 +131,10 @@ impl Drop for Claim<'_> {
 }
 
 impl LogoService {
-    /// Create a new logo service with default settings: the favorites'
-    /// logos are kept in the settings folder (see
-    /// [`ImageCache::open_kept`]). A folder that can't be created doesn't
-    /// stop it (see [`ImageCache::open`]).
+    /// Create a new logo service with default settings. A cache folder
+    /// that can't be created doesn't stop it (see [`ImageCache::open`]).
     pub fn new() -> Result<Self> {
-        Self::with_cache(ImageCache::open_kept())
+        Self::with_cache(ImageCache::open("logos"))
     }
 
     /// Create a logo service with a custom cache directory (for testing)

@@ -39,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 
 ### Changed
 - Station lists (search, top stations, a country or genre) are kept for a day instead of 15 minutes, so opening Search Stations and paging through it asks the directory far less. A station that fails to play is looked up in the directory again on the spot, and streams it lists that the player didn't have are tried at once, so a station that moved keeps playing.
-- Favorites work with no internet connection: their logos are now kept with the favorites in the settings folder (`logos`), not in the cache folder that the system or a clean-up tool may empty. Logos already downloaded are moved there at the first start. Nothing of a favorite is removed by age or size.
+- Favorites work with no internet connection: nothing of a favorite, its logo included, is removed by age or size, and a logo or a station lookup that can't be renewed keeps what is there.
 - A favorite saved from the directory is checked there once a month: streams the directory has added are added after the favorite's own. Its name, its default stream, its order and streams you added are never changed or removed.
 - Directory answers are downloaded compressed (a page of 100 stations is 13 KB instead of 88 KB).
 - A station list or station that is a day old is checked with the directory instead of downloaded again: when nothing changed, the answer is a few hundred bytes and what is stored is good for another day. The monthly check of favorites asks about all of them in one request (up to 200), and a favorite whose station the directory merged into another one follows it there.
