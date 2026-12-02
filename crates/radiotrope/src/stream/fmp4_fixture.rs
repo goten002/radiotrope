@@ -184,7 +184,8 @@ pub(crate) fn media_segment(sequence: u32, start: u64, frames: &[&[u8]], events:
 }
 
 /// The frames of an ADTS stream, without their headers: what an MP4 track
-/// holds
+/// holds. Only the AAC+ tests use it, and those don't run on Windows ARM64
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub(crate) fn adts_frames(stream: &[u8]) -> Vec<&[u8]> {
     let mut frames = Vec::new();
     let mut at = 0;
