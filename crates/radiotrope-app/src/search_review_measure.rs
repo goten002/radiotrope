@@ -640,8 +640,10 @@ fn measure_typed_memory() {
     for n in 0..20 {
         search.ui.set_browse_query("".into());
         search.type_slowly(&format!("warm{n}"), Duration::from_millis(5));
+        let first = format!("warm{n} 1");
         search.frames_until("the list", |ui| {
-            !ui.get_search_loading() && ui.get_browse_count().starts_with("20 ")
+            let shown = ui.get_search_results().row_data(0);
+            !ui.get_search_loading() && shown.is_some_and(|row| row.name == first.as_str())
         });
     }
     note(&search, 0);
@@ -649,8 +651,10 @@ fn measure_typed_memory() {
         search.ui.set_browse_query("".into());
         // The filters' list in between, as when the field is emptied
         search.type_slowly(&format!("name{n}"), Duration::from_millis(5));
+        let first = format!("name{n} 1");
         search.frames_until("the list", |ui| {
-            !ui.get_search_loading() && ui.get_browse_count().starts_with("20 ")
+            let shown = ui.get_search_results().row_data(0);
+            !ui.get_search_loading() && shown.is_some_and(|row| row.name == first.as_str())
         });
         if n % 3 == 0 {
             search.logos_shown();
