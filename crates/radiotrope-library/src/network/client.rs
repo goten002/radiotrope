@@ -274,6 +274,11 @@ pub fn fetch_json_if_changed<T: DeserializeOwned>(
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(Fetched::Unchanged);
     }
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(AppError::Busy {
+            retry_after: retry_after_of(&response),
+        });
+    }
     let response = response.error_for_status()?;
     let etag = etag_of(&response);
     let body = read_body(response)?;
@@ -282,6 +287,14 @@ pub fn fetch_json_if_changed<T: DeserializeOwned>(
         body,
         etag,
     })
+}
+
+/// How long a server that is busy (429) asks us to wait: its
+/// `Retry-After` in seconds. A date there, or nothing, is `None`.
+pub fn retry_after_of(response: &reqwest::blocking::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let secs: u64 = value.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
 }
 
 /// The ETag header of `response`, if it is text
@@ -438,6 +451,42 @@ mod tests {
             }
         });
         (url, sent)
+    }
+
+    /// A 429 says how long to wait, when the server said it in seconds
+    #[test]
+    fn a_busy_server_is_an_error_that_says_how_long_to_wait() {
+        use std::io::{Read, Write};
+        let serve = |retry_after: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/json", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 429 Too Many Requests\r\n{retry_after}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            });
+            url
+        };
+        let client = HttpClient::new().unwrap();
+        let ask = |url: String| {
+            fetch_json_if_changed::<Vec<u32>>(client.inner().get(url), None)
+                .err()
+                .expect("an error")
+        };
+        let e = ask(serve("Retry-After: 7\r\n"));
+        assert_eq!(e.busy_for(), Some(Some(Duration::from_secs(7))));
+        assert_eq!(
+            crate::error::ServiceProblem::of(&e),
+            crate::error::ServiceProblem::Busy
+        );
+        // A date, or nothing: busy, for a time it didn't say
+        let e = ask(serve("Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n"));
+        assert_eq!(e.busy_for(), Some(None));
+        assert_eq!(ask(serve("")).busy_for(), Some(None));
     }
 
     /// Make everything in `cache` an hour old

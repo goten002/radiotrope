@@ -7,7 +7,10 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 
-use radiotrope_app::config::ui::SEARCH_PAGE_SIZE;
+use radiotrope_app::config::ui::{
+    SEARCH_BUSY_MAX_WAIT, SEARCH_BUSY_TRIES, SEARCH_BUSY_WAIT, SEARCH_MIN_GAP, SEARCH_PAGE_SIZE,
+    SEARCH_TYPED_PAGE_SIZE,
+};
 use radiotrope_app::data::favorites::{FavoritesManager, PlayMetadata};
 use radiotrope_app::data::types::Station;
 use radiotrope_app::error::ServiceProblem;
@@ -48,7 +51,10 @@ pub(crate) fn setup(
     );
     let browse = Browse {
         ui: ui.as_weak(),
-        state: Default::default(),
+        state: Arc::new(Mutex::new(Listed {
+            first: SEARCH_PAGE_SIZE,
+            ..Default::default()
+        })),
         asked: Default::default(),
         list: list_gen,
         row_logos: row_logos.clone(),
@@ -96,8 +102,11 @@ pub(crate) fn setup(
             browse.row_logos.refresh(&ui);
             let old = list_age().is_some_and(|age| age >= LIST_FRESH);
             if old && ui.get_search_results().row_count() > 0 && !ui.get_search_loading() {
-                let query = lock(&browse.state).0.clone();
-                ask_first_page(&browse, &worker, query, true);
+                let (query, first) = {
+                    let listed = lock(&browse.state);
+                    (listed.query.clone(), listed.first)
+                };
+                ask_first_page(&browse, &worker, query, first, true);
             }
         });
     }
@@ -113,7 +122,27 @@ pub(crate) fn setup(
                 genre: genre.to_string(),
                 order: order_of(&order),
             };
-            start_browse(&browse, &worker, query);
+            start_browse(&browse, &worker, query, SEARCH_PAGE_SIZE);
+        });
+    }
+
+    // search-typed callback: the same for a name as it is typed (the
+    // dialog waited for the keys to pause). A name's first page is short.
+    {
+        let (browse, worker) = (browse.clone(), worker.clone());
+        ui.on_search_typed(move |query, country, genre, order| {
+            let query = BrowseQuery {
+                name: query.trim().to_string(),
+                country: country.to_string(),
+                genre: genre.to_string(),
+                order: order_of(&order),
+            };
+            let limit = if query.name.is_empty() {
+                SEARCH_PAGE_SIZE
+            } else {
+                SEARCH_TYPED_PAGE_SIZE
+            };
+            start_browse(&browse, &worker, query, limit);
         });
     }
 
@@ -131,13 +160,20 @@ pub(crate) fn setup(
             }
             // The offset moves on only once the page is in the list, so a
             // list put aside meanwhile keeps the offset of the rows it holds
-            let (query, offset) = {
-                let s = lock(&browse.state);
-                (s.0.clone(), s.1 + SEARCH_PAGE_SIZE)
+            let (query, offset, first_failed) = {
+                let listed = lock(&browse.state);
+                (listed.query.clone(), listed.next, listed.first_failed)
             };
+            // The rows on screen are another search's (its first page
+            // failed): Try Again asks for that first page
+            if first_failed {
+                ui.set_search_loading_more(false);
+                return;
+            }
             worker.ask(PageRequest {
                 query,
                 offset,
+                limit: SEARCH_PAGE_SIZE,
                 keep_place: false,
                 asked: browse.asked.load(Ordering::Relaxed),
             });
@@ -155,9 +191,12 @@ pub(crate) fn setup(
                 return;
             }
             ui.set_search_error(Default::default());
-            if ui.get_search_results().row_count() == 0 {
-                let query = lock(&browse.state).0.clone();
-                start_browse(&browse, &worker, query);
+            let (query, first, first_failed) = {
+                let listed = lock(&browse.state);
+                (listed.query.clone(), listed.first, listed.first_failed)
+            };
+            if ui.get_search_results().row_count() == 0 || first_failed {
+                start_browse(&browse, &worker, query, first);
             } else {
                 ui.set_search_loading_more(true);
                 ui.invoke_load_more_stations();
@@ -287,9 +326,17 @@ pub(crate) fn setup(
     }
 }
 
-/// A closed dialog keeps this many stations of its list (whole pages), to
-/// open on again in this session. Nothing of it is written to disk.
+/// A closed dialog keeps up to this many stations of its list (whole
+/// pages), to open on again in this session. Nothing of it is written to
+/// disk.
 const CLOSED_LIST_ROWS: usize = 3 * SEARCH_PAGE_SIZE;
+
+/// How many rows of a list are kept when it closes: its first page and
+/// as many next pages as [`CLOSED_LIST_ROWS`] has room for
+fn closed_list_rows(first: usize) -> usize {
+    let first = first.clamp(1, CLOSED_LIST_ROWS);
+    first + (CLOSED_LIST_ROWS - first) / SEARCH_PAGE_SIZE * SEARCH_PAGE_SIZE
+}
 
 /// How long a kept list is shown as it is. Opened later than this after
 /// its search, the dialog shows it at once and asks for it again.
@@ -326,19 +373,20 @@ pub(crate) fn age_list(time: std::time::Duration) {
 /// opens at its top otherwise.
 fn shorten_closed_list(ui: &App, browse: &Browse) {
     let results = ui.get_search_results();
+    let keep = closed_list_rows(lock(&browse.state).first);
     // Another list is on its way and replaces this one whole
-    if results.row_count() <= CLOSED_LIST_ROWS || ui.get_search_loading() {
+    if results.row_count() <= keep || ui.get_search_loading() {
         return;
     }
-    let kept: Vec<BrowseStation> = results.iter().take(CLOSED_LIST_ROWS).collect();
+    let kept: Vec<BrowseStation> = results.iter().take(keep).collect();
     // A page on its way belongs after the rows let go: it is dropped
     browse.asked.fetch_add(1, Ordering::Relaxed);
     browse.list.fetch_add(1, Ordering::Relaxed);
     // The next page asked for is the one after the last kept
-    lock(&browse.state).1 = CLOSED_LIST_ROWS - SEARCH_PAGE_SIZE;
+    lock(&browse.state).next = keep;
     ui.set_search_loading_more(false);
     let in_view = ui.get_browse_visible_first().max(0) + ui.get_browse_visible_count().max(0);
-    if in_view as usize > CLOSED_LIST_ROWS {
+    if in_view as usize > keep {
         ui.set_browse_scroll(0.0);
     }
     ui.set_browse_logos(ModelRc::from(std::rc::Rc::new(VecModel::from(vec![
@@ -467,11 +515,8 @@ impl BrowseQuery {
 }
 
 /// Fetch one page of browser results from the Radiotrope directory
-fn fetch_browse_page(
-    query: &BrowseQuery,
-    offset: usize,
-) -> radiotrope_app::error::Result<SearchResults> {
-    browse_directory()?.search_filtered(&query.filter(), SEARCH_PAGE_SIZE, offset)
+fn fetch_browse_page(request: &PageRequest) -> radiotrope_app::error::Result<SearchResults> {
+    browse_directory()?.search_filtered(&request.query.filter(), request.limit, request.offset)
 }
 
 /// The directory the station browser lists, made once: it remembers where
@@ -500,7 +545,7 @@ pub(crate) fn use_directory(directory: RadiotropeProvider) {
 struct Browse {
     ui: slint::Weak<App>,
     /// What is listed, and how far it has paged
-    state: Arc<Mutex<(BrowseQuery, usize)>>,
+    state: Arc<Mutex<Listed>>,
     /// Bumped with every new search: the answer to an older one, and the
     /// next page of its list, are dropped when they come
     asked: Arc<AtomicU64>,
@@ -510,10 +555,26 @@ struct Browse {
     favorites: Arc<Mutex<FavoritesManager>>,
 }
 
+/// What the list is of, and how far it has paged
+#[derive(Default)]
+struct Listed {
+    query: BrowseQuery,
+    /// Where its next page starts (the rows it holds, once its pages came)
+    next: usize,
+    /// How long its first page is: a name searched as it is typed has a
+    /// short one ([`SEARCH_TYPED_PAGE_SIZE`])
+    first: usize,
+    /// Its first page failed and the rows on screen are the search before
+    /// (the directory was busy): Try Again asks for the first page
+    first_failed: bool,
+}
+
 /// A page of a list, to ask the directory for
 struct PageRequest {
     query: BrowseQuery,
     offset: usize,
+    /// How many stations
+    limit: usize,
     /// A first page that brings the list on screen up to date: the list
     /// keeps its place when the new one is as long
     keep_place: bool,
@@ -543,17 +604,46 @@ impl SearchWorker {
             .name("station-browse".into())
             .spawn(move || {
                 let (lock, ready) = &*newest;
+                let mut pace = Pace::default();
                 loop {
                     let request = {
                         let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
+                        let mut request = loop {
                             if let Some(request) = waiting.take() {
                                 break request;
                             }
                             waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                        };
+                        // Not sooner than the directory allows: a request
+                        // made meanwhile takes this one's place
+                        while let Some(wait) = pace.wait() {
+                            waiting = ready
+                                .wait_timeout(waiting, wait)
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                            if let Some(newer) = waiting.take() {
+                                request = newer;
+                            }
                         }
+                        request
                     };
-                    let results = fetch_browse_page(&request.query, request.offset);
+                    pace.sent();
+                    let results = fetch_browse_page(&request);
+                    // Busy: the same request again once the directory
+                    // allows it, unless a newer one came meanwhile. The
+                    // rows on screen stay until then.
+                    let busy = results.as_ref().err().and_then(|e| e.busy_for());
+                    if let Some(retry_after) = busy {
+                        if pace.busy(&request, retry_after) {
+                            let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if waiting.is_none() {
+                                *waiting = Some(request);
+                            }
+                            continue;
+                        }
+                    } else {
+                        pace.not_busy();
+                    }
                     answer(request, results);
                 }
             })
@@ -569,20 +659,82 @@ impl SearchWorker {
     }
 }
 
-/// Replace the browser list with the first page of `query`, fetched in the
-/// background. The list on screen stays until the answer comes. The answer
-/// to an older request that comes later is dropped.
-fn start_browse(browse: &Browse, worker: &SearchWorker, query: BrowseQuery) {
-    ask_first_page(browse, worker, query, false);
+/// When the search thread may send its next request: requests are
+/// [`SEARCH_MIN_GAP`] apart, and a directory that said it is busy (429) is
+/// left alone for as long as it asked
+#[derive(Default)]
+struct Pace {
+    last_sent: Option<std::time::Instant>,
+    busy_until: Option<std::time::Instant>,
+    /// The request the directory was busy for (its search and offset),
+    /// and how many times in a row
+    busy_for: Option<(u64, usize)>,
+    busy_tries: u32,
+}
+
+impl Pace {
+    /// How long to wait before the next request may go; `None`: now
+    fn wait(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let gap = self.last_sent.map(|sent| sent + SEARCH_MIN_GAP);
+        let until = gap.max(self.busy_until)?;
+        (until > now).then(|| until - now)
+    }
+
+    fn sent(&mut self) {
+        self.last_sent = Some(std::time::Instant::now());
+    }
+
+    /// The directory was busy for `request`. True when it is to be sent
+    /// again (after its Retry-After); false when it has been tried
+    /// [`SEARCH_BUSY_TRIES`] times, and the failure is to be shown.
+    fn busy(&mut self, request: &PageRequest, retry_after: Option<std::time::Duration>) -> bool {
+        let wait = retry_after
+            .unwrap_or(SEARCH_BUSY_WAIT)
+            .clamp(SEARCH_MIN_GAP, SEARCH_BUSY_MAX_WAIT);
+        self.busy_until = Some(std::time::Instant::now() + wait);
+        let this = (request.asked, request.offset);
+        if self.busy_for != Some(this) {
+            self.busy_for = Some(this);
+            self.busy_tries = 0;
+        }
+        self.busy_tries += 1;
+        self.busy_tries < SEARCH_BUSY_TRIES
+    }
+
+    fn not_busy(&mut self) {
+        self.busy_until = None;
+        self.busy_for = None;
+        self.busy_tries = 0;
+    }
+}
+
+/// Replace the browser list with the first page of `query`, `limit`
+/// stations long, fetched in the background. The list on screen stays
+/// until the answer comes. The answer to an older request that comes
+/// later is dropped.
+fn start_browse(browse: &Browse, worker: &SearchWorker, query: BrowseQuery, limit: usize) {
+    ask_first_page(browse, worker, query, limit, false);
 }
 
 /// Ask for the first page of `query`, for a new list or (`keep_place`) to
 /// bring the one on screen up to date
-fn ask_first_page(browse: &Browse, worker: &SearchWorker, query: BrowseQuery, keep_place: bool) {
+fn ask_first_page(
+    browse: &Browse,
+    worker: &SearchWorker,
+    query: BrowseQuery,
+    limit: usize,
+    keep_place: bool,
+) {
     // The list on screen is still the one paged so far while it is only
     // brought up to date: its offset moves when the answer is shown
     if !keep_place {
-        *lock(&browse.state) = (query.clone(), 0);
+        *lock(&browse.state) = Listed {
+            query: query.clone(),
+            next: 0,
+            first: limit,
+            first_failed: false,
+        };
     }
     let asked = browse.asked.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(ui) = browse.ui.upgrade() {
@@ -594,6 +746,7 @@ fn ask_first_page(browse: &Browse, worker: &SearchWorker, query: BrowseQuery, ke
     worker.ask(PageRequest {
         query,
         offset: 0,
+        limit,
         keep_place,
         asked,
     });
@@ -616,7 +769,7 @@ fn show_answer(
         ui.set_search_loading_more(false);
         match results {
             Ok(results) => {
-                lock(&browse.state).1 = request.offset;
+                lock(&browse.state).next = request.offset + request.limit;
                 show_browse_results(&ui, results, true, browse);
                 // A page that came after the dialog closed: the closed
                 // list is no longer for it
@@ -636,6 +789,16 @@ fn show_answer(
         ui.set_search_loading(false);
         return;
     }
+    // The directory stayed busy: the rows on screen stay too (they are the
+    // search before), with what happened and when it is tried again
+    if let Err(e) = &results {
+        if e.busy_for().is_some() && ui.get_search_results().row_count() > 0 {
+            lock(&browse.state).first_failed = true;
+            ui.set_search_loading(false);
+            show_browse_error(&ui, e);
+            return;
+        }
+    }
     // The list on screen until now goes, with the logos on their way to it
     browse.list.fetch_add(1, Ordering::Relaxed);
     let as_long = results
@@ -646,7 +809,11 @@ fn show_answer(
     }
     match results {
         Ok(results) => {
-            lock(&browse.state).1 = 0;
+            {
+                let mut listed = lock(&browse.state);
+                listed.next = request.limit;
+                listed.first = request.limit;
+            }
             LIST_LOADED.set(Some(std::time::Instant::now()));
             #[cfg(test)]
             LIST_AGED.set(std::time::Duration::ZERO);

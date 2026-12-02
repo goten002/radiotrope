@@ -216,6 +216,8 @@ export component App inherits PlatformWindow {
     // Station search: name query, country code, genre slug (each may be
     // empty) and the order
     callback search-stations(string, string, string, string);
+    // The same while a name is typed (search as you type)
+    callback search-typed(string, string, string, string);
     // The order of Search Stations' results ("popular", "name" or
     // "most-played"), kept in the settings, and a new one picked
     in-out property <string> search-order <=> browser-dialog.sort-order;
@@ -923,6 +925,9 @@ export component App inherits PlatformWindow {
                 recording: root.is-recording;
                 search-stations(query, country, genre, order) => {
                     root.search-stations(query, country, genre, order);
+                }
+                search-typed(query, country, genre, order) => {
+                    root.search-typed(query, country, genre, order);
                 }
                 sort-order-changed(order) => { root.search-order-changed(order); }
                 load-filter-entries(kind) => { root.load-filter-entries(kind); }

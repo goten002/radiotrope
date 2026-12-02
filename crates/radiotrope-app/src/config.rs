@@ -85,6 +85,28 @@ pub mod ui {
     /// Search results page size
     pub const SEARCH_PAGE_SIZE: usize = 100;
 
+    /// The first page of a name searched as it is typed: a few screens of
+    /// rows, as the directory's paging advice has it for search as you
+    /// type. The next pages are [`SEARCH_PAGE_SIZE`] long.
+    pub const SEARCH_TYPED_PAGE_SIZE: usize = 20;
+
+    /// Search Stations sends a request at most this often (4 a second),
+    /// whatever comes from the window. The directory allows 10 a second
+    /// and bursts of 30.
+    pub const SEARCH_MIN_GAP: Duration = Duration::from_millis(250);
+
+    /// The directory said it was busy (429) without saying for how long:
+    /// the newest search is sent again after this
+    pub const SEARCH_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+    /// The longest Search Stations waits on a busy directory before the
+    /// next try, whatever its Retry-After says
+    pub const SEARCH_BUSY_MAX_WAIT: Duration = Duration::from_secs(30);
+
+    /// A busy directory is tried this many times for one search before it
+    /// is said on screen (the rows stay)
+    pub const SEARCH_BUSY_TRIES: u32 = 4;
+
     /// How often the menu bar's agents chip checks who uses the player
     pub const AGENTS_REFRESH: Duration = Duration::from_secs(1);
 

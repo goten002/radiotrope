@@ -306,6 +306,9 @@ export global TextUtil {
     // The text without its last character: the on-screen keyboard's
     // Backspace (Slint can't cut a string)
     pure callback drop-last(string) -> string;
+    // The name to search for: the text trimmed. While it is typed
+    // (`typed`), a text too short to search is "" (the filters' list).
+    pure callback search-name(string, /* typed */ bool) -> string;
 }
 
 export enum ChipVariant { neutral, accent, danger, success, warning }

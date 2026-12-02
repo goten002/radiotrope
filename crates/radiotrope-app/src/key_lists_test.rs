@@ -835,9 +835,15 @@ fn a_window_resized_across_the_width_keeps_its_filters_and_order() {
     press_times(&ui, &time, Key::Tab, 3);
     ui.window().set_size(LogicalSize::new(800.0, 600.0));
     settle(&time);
+    // The filters and the order stay. Enter asks for nothing more: that
+    // list is on screen (search as you type would have asked for it)
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(*searched.borrow(), [kept.clone(), kept]);
+    assert_eq!(*searched.borrow(), [kept]);
+    assert_eq!(
+        (ui.get_browse_country(), ui.get_browse_genre()),
+        ("GB".into(), "jazz".into())
+    );
     assert_eq!(ui.get_search_order(), "name");
     press(&ui, Key::Escape);
     settle(&time);

@@ -73,14 +73,46 @@ fn tap_search_key(ui: &App, time: &Cell<Duration>) {
     tap(ui, time, width - 50.0, height(ui) - 6.0 - 22.0);
 }
 
-/// Every name searched for
+/// Every name searched for: at once (Enter, Search) or as it was typed
 fn searches(ui: &App) -> Rc<RefCell<Vec<String>>> {
     let searched = Rc::new(RefCell::new(Vec::new()));
     ui.on_search_stations({
         let searched = searched.clone();
         move |name, _, _, _| searched.borrow_mut().push(name.to_string())
     });
+    ui.on_search_typed({
+        let searched = searched.clone();
+        move |name, _, _, _| searched.borrow_mut().push(name.to_string())
+    });
     searched
+}
+
+/// The names searched at once, and the names searched as they were typed
+type Searched = (Rc<RefCell<Vec<String>>>, Rc<RefCell<Vec<String>>>);
+
+fn searches_apart(ui: &App) -> Searched {
+    let (now, typed) = Default::default();
+    ui.on_search_stations({
+        let now: Rc<RefCell<Vec<String>>> = Rc::clone(&now);
+        move |name, _, _, _| now.borrow_mut().push(name.to_string())
+    });
+    ui.on_search_typed({
+        let typed: Rc<RefCell<Vec<String>>> = Rc::clone(&typed);
+        move |name, _, _, _| typed.borrow_mut().push(name.to_string())
+    });
+    (now, typed)
+}
+
+/// A key typed, and `gap` of time after it (no settling)
+fn key_then(ui: &App, time: &Cell<Duration>, text: &str, gap: Duration) {
+    let text = SharedString::from(text);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+    slint::platform::update_timers_and_animations();
+    time.set(time.get() + gap);
+    slint::platform::update_timers_and_animations();
 }
 
 /// `text` typed on a physical keyboard
@@ -137,8 +169,12 @@ fn its_keys_type_and_search_puts_it_away() {
     tap_e(&ui, &time);
     tap_e(&ui, &time);
     assert!(played.borrow().is_empty());
+    // Each tap searched once the taps paused (they are slow here)
+    assert_eq!(*searched.borrow(), ["jazze", "jazzee"]);
+    // Its list is on screen: Search puts the keyboard away and asks for
+    // nothing more
     tap_search_key(&ui, &time);
-    assert_eq!(*searched.borrow(), ["jazzee"]);
+    assert_eq!(*searched.borrow(), ["jazze", "jazzee"]);
     assert_keyboard_away(&ui, &time, &played);
 }
 
@@ -152,6 +188,102 @@ fn enter_searches_and_puts_it_away() {
     press_key(&ui, &time, Key::Return);
     assert_eq!(*searched.borrow(), ["jazze"]);
     assert_keyboard_away(&ui, &time, &played);
+}
+
+/// Search as you type: keys that come fast make one search, once they
+/// pause. A typist's keys, 120 ms apart: the desktop waits 200 ms.
+#[test]
+fn fast_keys_make_one_search_once_they_pause() {
+    let (ui, time) = open("search-results");
+    let (now, typed) = searches_apart(&ui);
+    ui.set_browse_query("".into());
+    tap_field(&ui, &time);
+    for key in "smoothjazz".chars() {
+        key_then(&ui, &time, &key.to_string(), Duration::from_millis(120));
+    }
+    assert!(typed.borrow().is_empty(), "nothing while the keys come");
+    key_then(&ui, &time, "!", Duration::from_millis(220));
+    assert_eq!(*typed.borrow(), ["smoothjazz!"], "one search");
+    settle(&time);
+    assert_eq!(typed.borrow().len(), 1, "and no more");
+    assert!(now.borrow().is_empty());
+}
+
+/// Taps 300 ms apart on the on-screen keyboard, which waits 350 ms
+#[test]
+fn fast_taps_make_one_search_once_they_pause() {
+    let (ui, time) = open("search-osk-touch");
+    let (now, typed) = searches_apart(&ui);
+    ui.set_browse_query("".into());
+    let (x, y) = (180.0, height(&ui) - 203.0 + 6.0 + 22.0);
+    let position = slint::LogicalPosition::new(x, y);
+    let button = slint::platform::PointerEventButton::Left;
+    for _ in 0..10 {
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        slint::platform::update_timers_and_animations();
+        time.set(time.get() + Duration::from_millis(60));
+        slint::platform::update_timers_and_animations();
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        time.set(time.get() + Duration::from_millis(240));
+        slint::platform::update_timers_and_animations();
+    }
+    assert_eq!(ui.get_browse_query(), "eeeeeeeeee");
+    assert!(typed.borrow().is_empty(), "nothing while the taps come");
+    // A key types when the finger lifts: 350 ms after the last lift
+    time.set(time.get() + Duration::from_millis(120));
+    slint::platform::update_timers_and_animations();
+    assert_eq!(*typed.borrow(), ["eeeeeeeeee"], "one search");
+    assert!(now.borrow().is_empty());
+}
+
+/// Fewer than two letters search nothing: the filters' list stays
+#[test]
+fn one_letter_searches_nothing_and_two_do() {
+    let (ui, time) = open("search-results");
+    let (now, typed) = searches_apart(&ui);
+    ui.set_browse_query("".into());
+    tap_field(&ui, &time);
+    type_keys(&ui, &time, "j");
+    settle(&time);
+    assert!(typed.borrow().is_empty(), "one letter: no request");
+    type_keys(&ui, &time, "a");
+    assert_eq!(*typed.borrow(), ["ja"]);
+    // Back to one letter: the filters' list again ("" is that list)
+    press_key(&ui, &time, Key::Backspace);
+    assert_eq!(*typed.borrow(), ["ja", ""]);
+    press_key(&ui, &time, Key::Backspace);
+    settle(&time);
+    assert_eq!(
+        *typed.borrow(),
+        ["ja", ""],
+        "emptied: that list is on screen"
+    );
+    assert!(now.borrow().is_empty());
+}
+
+/// Enter (and the Search button) search what is typed at once, without
+/// waiting for the pause; the wait is dropped, so it is not asked twice
+#[test]
+fn enter_searches_at_once() {
+    let (ui, time) = open("search-results");
+    let (now, typed) = searches_apart(&ui);
+    tap_field(&ui, &time);
+    key_then(&ui, &time, "x", Duration::from_millis(16));
+    press(&ui, Key::Return);
+    assert_eq!(*now.borrow(), ["jazzx"], "at once");
+    settle(&time);
+    settle(&time);
+    assert!(typed.borrow().is_empty(), "the wait was dropped");
+    // Enter again with that list on screen asks for nothing
+    press_key(&ui, &time, Key::Return);
+    assert_eq!(*now.borrow(), ["jazzx"]);
+    // A single letter is searched when Enter asks for it
+    ui.set_browse_query("".into());
+    key_then(&ui, &time, "q", Duration::from_millis(16));
+    press_key(&ui, &time, Key::Return);
+    assert_eq!(*now.borrow(), ["jazzx", "q"]);
 }
 
 #[test]
