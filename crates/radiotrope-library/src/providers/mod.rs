@@ -9,7 +9,9 @@ pub mod types;
 // Re-exports
 pub use radiotrope::RadiotropeProvider;
 pub use traits::StationProvider;
-pub use types::{Category, CategoryType, SearchOrder, SearchResults, StationFilter};
+pub use types::{
+    Category, CategoryType, DirectoryAnswer, SearchOrder, SearchResults, StationFilter,
+};
 
 use crate::data::types::Station;
 use crate::error::Result;

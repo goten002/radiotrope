@@ -120,18 +120,59 @@ impl HttpClient {
         ttl: Duration,
         fetch: impl FnOnce() -> Result<(T, Vec<u8>)>,
     ) -> Result<T> {
+        self.get_or_revalidate(key, ttl, |_| {
+            fetch().map(|(data, body)| Fetched::New {
+                data,
+                body,
+                etag: None,
+            })
+        })
+    }
+
+    /// Like [`get_or_fetch`](Self::get_or_fetch), for a server that sends
+    /// ETags: an entry past its `ttl` is asked about, not asked for.
+    ///
+    /// `fetch` gets the ETag stored with the entry, to send as
+    /// `If-None-Match` (see [`fetch_json_if_changed`]). When the server
+    /// answers that nothing changed, the stored entry is served and counts
+    /// as written now. `fetch` gets no tag when there is nothing stored
+    /// that a 304 could stand for: no entry, one that no longer reads as
+    /// `T`, or one stored without a tag.
+    pub fn get_or_revalidate<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        ttl: Duration,
+        fetch: impl FnOnce(Option<&str>) -> Result<Fetched<T>>,
+    ) -> Result<T> {
+        let unasked = || AppError::InvalidResponse("Not modified, but nothing was stored".into());
         let Some(cache) = &self.cache else {
-            return fetch().map(|(data, _)| data);
+            return match fetch(None)? {
+                Fetched::New { data, .. } => Ok(data),
+                Fetched::Unchanged => Err(unasked()),
+            };
         };
         if let Some(data) = cache.get_fresh(key, ttl).and_then(|b| parse(&b).ok()) {
             return Ok(data);
         }
-        match fetch() {
-            Ok((data, bytes)) => {
-                cache.put(key, &bytes);
+        let stored = cache
+            .get_any(key)
+            .and_then(|body| parse::<T>(&body).ok().map(|data| (data, body)));
+        let etag = stored.as_ref().and_then(|(_, body)| cache.etag(key, body));
+        match fetch(etag.as_deref()) {
+            Ok(Fetched::New { data, body, etag }) => {
+                cache.put_with_etag(key, &body, etag.as_deref());
                 Ok(data)
             }
-            Err(e) => cache.get_any(key).and_then(|b| parse(&b).ok()).ok_or(e),
+            Ok(Fetched::Unchanged) => match stored {
+                Some((data, _)) if etag.is_some() => {
+                    cache.touch(key);
+                    Ok(data)
+                }
+                // A 304 nobody asked for: an error, answered like any
+                // other with what is stored
+                stored => stored.map(|(data, _)| data).ok_or_else(unasked),
+            },
+            Err(e) => stored.map(|(data, _)| data).ok_or(e),
         }
     }
 
@@ -200,6 +241,53 @@ pub fn fetch_json<T: DeserializeOwned>(
 ) -> Result<(T, Vec<u8>)> {
     let bytes = body_of(request)?;
     Ok((parse(&bytes)?, bytes))
+}
+
+/// What the server answered to a request that may have carried an ETag
+pub enum Fetched<T> {
+    /// A full answer: parsed, its body, and the ETag sent with it
+    New {
+        data: T,
+        body: Vec<u8>,
+        etag: Option<String>,
+    },
+    /// 304: what the ETag was stored with is still the answer
+    Unchanged,
+}
+
+/// Send `request`, with `etag` as `If-None-Match` when there is one, and
+/// parse a full answer as JSON (see [`fetch_json`]). A 304 is
+/// [`Fetched::Unchanged`].
+///
+/// The tag is sent back as it came, weak or strong. With the answer
+/// unpacked by reqwest (gzip), the ETag header is still the server's: the
+/// directory sends one tag whatever the encoding.
+pub fn fetch_json_if_changed<T: DeserializeOwned>(
+    request: reqwest::blocking::RequestBuilder,
+    etag: Option<&str>,
+) -> Result<Fetched<T>> {
+    let request = match etag {
+        Some(tag) => request.header(reqwest::header::IF_NONE_MATCH, tag),
+        None => request,
+    };
+    let response = request.send()?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(Fetched::Unchanged);
+    }
+    let response = response.error_for_status()?;
+    let etag = etag_of(&response);
+    let body = read_body(response)?;
+    Ok(Fetched::New {
+        data: parse(&body)?,
+        body,
+        etag,
+    })
+}
+
+/// The ETag header of `response`, if it is text
+pub fn etag_of(response: &reqwest::blocking::Response) -> Option<String> {
+    let tag = response.headers().get(reqwest::header::ETAG)?;
+    Some(tag.to_str().ok()?.to_string())
 }
 
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -317,6 +405,250 @@ mod tests {
         let _ = std::fs::remove_dir_all(cache.dir());
     }
 
+    /// One scripted answer of [`serve_tagged`]: status, ETag, body
+    type Scripted = (u16, Option<&'static str>, &'static str);
+
+    /// Serve one request per entry of `script`, in order. Returns the URL
+    /// and, for each request served, its `If-None-Match` (None: not sent).
+    fn serve_tagged(script: Vec<Scripted>) -> (String, std::sync::mpsc::Receiver<Option<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/json", listener.local_addr().unwrap());
+        let (sent_tx, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, etag, body) in script {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let condition = request.lines().find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("if-none-match")
+                        .then(|| value.trim().to_string())
+                });
+                let _ = sent_tx.send(condition);
+                let etag = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{etag}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, sent)
+    }
+
+    /// Make everything in `cache` an hour old
+    fn age(cache: &ApiCache) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const WEAK: &str = "W/\"0123456789abcdef0123456789abcdef\"";
+
+    fn ask(client: &HttpClient, url: &str) -> Result<Vec<u32>> {
+        client.get_or_revalidate(&format!("GET {url}"), MINUTE, |etag| {
+            fetch_json_if_changed(client.inner().get(url), etag)
+        })
+    }
+
+    #[test]
+    fn an_old_entry_is_asked_about_and_a_304_makes_it_fresh() {
+        let cache = temp_cache("revalidate");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![(200, Some(WEAK), "[1,2,3]"), (304, Some(WEAK), "")]);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1, 2, 3]);
+        assert_eq!(sent.recv().unwrap(), None, "nothing stored, no condition");
+
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1, 2, 3]);
+        // The weak tag went back exactly as it came
+        assert_eq!(sent.recv().unwrap().as_deref(), Some(WEAK));
+        // The 304 renewed the entry: fresh for another TTL, no request
+        // (the server would answer no third one)
+        let key = format!("GET {url}");
+        assert!(cache.get_fresh(&key, MINUTE).is_some());
+        assert_eq!(ask(&client, &url).unwrap(), vec![1, 2, 3]);
+        assert!(sent.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The directory's tag says what the content is, not which request
+    /// it answers: two lists can carry one tag. A 304 still serves each
+    /// URL what was stored for that URL, whatever its query
+    #[test]
+    fn a_304_serves_what_was_stored_for_that_very_url() {
+        let cache = temp_cache("own-url");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![
+            (200, Some(WEAK), "[1]"),
+            (200, Some(WEAK), "[2]"),
+            (200, None, "[3]"),
+            (304, Some(WEAK), ""),
+            (304, Some(WEAK), ""),
+            (200, None, "[3]"),
+        ]);
+        let (gb, fr) = (format!("{url}?near=GB"), format!("{url}?near=FR"));
+        for _ in 0..2 {
+            assert_eq!(ask(&client, &gb).unwrap(), vec![1]);
+            assert_eq!(ask(&client, &fr).unwrap(), vec![2]);
+            // No tag of a neighbour's goes out for a list stored without
+            assert_eq!(ask(&client, &url).unwrap(), vec![3]);
+            age(&cache);
+        }
+        let sent: Vec<_> = sent.iter().take(6).collect();
+        let tag = Some(WEAK.to_string());
+        assert_eq!(sent, vec![None, None, None, tag.clone(), tag, None]);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// An entry dated in the future (the clock was set back) is asked
+    /// about with its tag, and the 304 gives it the right time
+    #[test]
+    fn an_entry_from_the_future_is_revalidated() {
+        let cache = temp_cache("future-tag");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![(200, Some(WEAK), "[1]"), (304, Some(WEAK), "")]);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap();
+            file.set_modified(ahead).unwrap();
+        }
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        let sent: Vec<_> = sent.iter().take(2).collect();
+        assert_eq!(sent, vec![None, Some(WEAK.to_string())]);
+        assert!(cache.get_fresh(&format!("GET {url}"), MINUTE).is_some());
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    #[test]
+    fn a_changed_answer_replaces_the_entry_and_its_tag() {
+        let cache = temp_cache("changed");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![
+            (200, Some("\"one\""), "[1]"),
+            (200, Some("\"two\""), "[2]"),
+            (304, Some("\"two\""), ""),
+        ]);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        let sent: Vec<_> = sent.iter().take(3).collect();
+        assert_eq!(
+            sent,
+            vec![
+                None,
+                Some("\"one\"".to_string()),
+                Some("\"two\"".to_string())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The directory's tags before its content-only ones carried the
+    /// snapshot number (`"1837-16f032d2c5b9d339"`), and stopped matching
+    /// at the next snapshot. One stored from then is sent back as it is,
+    /// gets a whole answer, and gives way to the new tag.
+    #[test]
+    fn an_old_style_tag_costs_one_whole_answer() {
+        const OLD: &str = "\"1837-16f032d2c5b9d339\"";
+        let cache = temp_cache("old-tag");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![
+            (200, Some(OLD), "[1]"),
+            (200, Some(WEAK), "[1]"),
+            (304, Some(WEAK), ""),
+        ]);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        let sent: Vec<_> = sent.iter().take(3).collect();
+        assert_eq!(
+            sent,
+            vec![None, Some(OLD.to_string()), Some(WEAK.to_string())]
+        );
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    #[test]
+    fn without_a_tag_that_fits_the_whole_answer_is_asked_for() {
+        let cache = temp_cache("no-tag");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, sent) = serve_tagged(vec![
+            // The server sends no tag
+            (200, None, "[1]"),
+            (200, Some(WEAK), "[2]"),
+            // An older build stored another body since: the tag isn't its
+            (200, Some(WEAK), "[2]"),
+            // The body file was deleted (a cleaner), the tag file wasn't
+            (200, Some(WEAK), "[2]"),
+            // The body no longer reads as the type asked for
+            (200, Some(WEAK), "[2]"),
+        ]);
+        let key = format!("GET {url}");
+        assert_eq!(ask(&client, &url).unwrap(), vec![1]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        cache.put(&key, b"[9]");
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "json") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|e| e == "json") {
+                std::fs::write(entry.path(), b"{\"not\":\"a list\"}").unwrap();
+            }
+        }
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![2]);
+        let sent: Vec<_> = sent.iter().take(5).collect();
+        assert_eq!(sent, vec![None; 5], "no request carried a condition");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    #[test]
+    fn offline_or_a_304_nobody_asked_for_serves_what_is_stored() {
+        let cache = temp_cache("offline-tag");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        // A tagless answer, then a 304 all the same (a broken proxy)
+        let (url, _sent) = serve_tagged(vec![(200, None, "[4]"), (304, None, "")]);
+        assert_eq!(ask(&client, &url).unwrap(), vec![4]);
+        age(&cache);
+        assert_eq!(ask(&client, &url).unwrap(), vec![4]);
+        // It did not renew the entry
+        assert!(cache.get_fresh(&format!("GET {url}"), MINUTE).is_none());
+        // The server is gone: the old entry still answers
+        assert_eq!(ask(&client, &url).unwrap(), vec![4]);
+        // With nothing stored, such a 304 is an error
+        let (url, _sent) = serve_tagged(vec![(304, None, "")]);
+        assert!(matches!(
+            ask(&client, &url),
+            Err(AppError::InvalidResponse(_))
+        ));
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
     /// A few KB of gzip that unpack to far more than any answer of the
     /// directory's (a hostile server or proxy): reading stops at the
     /// limit, it is an error, and nothing of it is stored
@@ -361,6 +693,8 @@ mod tests {
         assert!(matches!(plain, Err(AppError::InvalidResponse(_))));
         let body = body_of(client.inner().get(&url));
         assert!(matches!(body, Err(AppError::InvalidResponse(_))));
+        let asked = fetch_json_if_changed::<u32>(client.inner().get(&url), None);
+        assert!(matches!(asked, Err(AppError::InvalidResponse(_))));
 
         // What was stored before is still what shows
         cache.put(&key, b"7");

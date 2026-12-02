@@ -43,6 +43,8 @@ mpeg2ts = "0.6"
 crossbeam-channel = "0.5"
 
 # Network (TLS by rustls, with the system's certificates: no OpenSSL)
+# gzip only: brotli and zstd make a directory answer 6 to 7% smaller
+# still, for 160 to 220 KB of program (and a C library, for zstd)
 reqwest = { version = "0.13", default-features = false, features = [
     "blocking", "rustls", "http2", "form", "json", "gzip"
 ] }
