@@ -95,6 +95,15 @@ pub mod ui {
     /// and bursts of 30.
     pub const SEARCH_MIN_GAP: Duration = Duration::from_millis(250);
 
+    /// The longest Search Stations waits after a key before it searches
+    /// what is typed. The wait follows the typist (see
+    /// `text::TypingPace`): someone whose keys come 400 ms apart is not
+    /// searched between every two of them.
+    pub const SEARCH_TYPING_WAIT_MAX: Duration = Duration::from_millis(600);
+
+    /// Keys this far apart or more are a pause, not the typist's pace
+    pub const SEARCH_TYPING_PAUSE: Duration = Duration::from_secs(1);
+
     /// The directory said it was busy (429) without saying for how long:
     /// the newest search is sent again after this
     pub const SEARCH_BUSY_WAIT: Duration = Duration::from_secs(2);

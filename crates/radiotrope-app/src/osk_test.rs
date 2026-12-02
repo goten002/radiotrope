@@ -238,6 +238,46 @@ fn fast_taps_make_one_search_once_they_pause() {
     assert!(now.borrow().is_empty());
 }
 
+/// The wait follows the typist: keys 400 ms apart make one search too,
+/// once they pause (the wait grew past their gap), and a fast typist who
+/// comes after is waited for 200 ms again. The window's clock is the
+/// test's, so the pace is told from it.
+#[test]
+fn a_slow_typists_word_is_one_search_too() {
+    let (ui, time) = open("search-results");
+    let (now, typed) = searches_apart(&ui);
+    let started = std::time::Instant::now();
+    let pace = RefCell::new(radiotrope_app::text::TypingPace::default());
+    let clock = time.clone();
+    ui.on_search_typing_wait(move |shortest| {
+        let shortest = Duration::from_millis(shortest as u64);
+        let wait = pace.borrow_mut().key(started + clock.get(), shortest);
+        wait.as_millis() as i64
+    });
+    ui.set_browse_query("".into());
+    tap_field(&ui, &time);
+    for key in "smoothjazz".chars() {
+        key_then(&ui, &time, &key.to_string(), Duration::from_millis(400));
+    }
+    assert!(typed.borrow().is_empty(), "nothing while the keys come");
+    // 560 ms after the last key
+    key_then(&ui, &time, "!", Duration::from_millis(540));
+    assert!(typed.borrow().is_empty(), "not yet");
+    time.set(time.get() + Duration::from_millis(40));
+    slint::platform::update_timers_and_animations();
+    assert_eq!(*typed.borrow(), ["smoothjazz!"], "one search");
+    // Someone fast: their second and third keys tell the pace
+    time.set(time.get() + Duration::from_secs(5));
+    slint::platform::update_timers_and_animations();
+    for key in "fm9".chars() {
+        key_then(&ui, &time, &key.to_string(), Duration::from_millis(100));
+    }
+    assert_eq!(typed.borrow().len(), 1);
+    key_then(&ui, &time, "8", Duration::from_millis(220));
+    assert_eq!(typed.borrow().len(), 2, "200 ms after the last key");
+    assert!(now.borrow().is_empty());
+}
+
 /// Fewer than two letters search nothing: the filters' list stays
 #[test]
 fn one_letter_searches_nothing_and_two_do() {
@@ -284,6 +324,14 @@ fn enter_searches_at_once() {
     key_then(&ui, &time, "q", Duration::from_millis(16));
     press_key(&ui, &time, Key::Return);
     assert_eq!(*now.borrow(), ["jazzx", "q"]);
+    // A space after it doesn't put the filters' list back
+    type_keys(&ui, &time, " ");
+    settle(&time);
+    assert!(typed.borrow().is_empty(), "{:?}", typed.borrow());
+    // One more letter is a name to search as it is typed
+    type_keys(&ui, &time, "r");
+    settle(&time);
+    assert_eq!(*typed.borrow(), ["q r"]);
 }
 
 #[test]

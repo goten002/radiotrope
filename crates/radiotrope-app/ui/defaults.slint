@@ -491,9 +491,10 @@ export global Defaults {
     out property <length> station-browser-panel-card-width: 1080px;
     out property <length> station-browser-max-height: 960px;
     // Search as you type: the list is searched this long after the last
-    // key. A typist's keys come 150 to 300 ms apart, so 200 ms waits for a
-    // pause, not a gap inside a word; taps on the on-screen keyboard come
-    // 300 to 600 ms apart, so it waits longer.
+    // key at the least, and on-screen taps wait longer. These are the
+    // waits of a fast typist; for a slower one the wait grows to a little
+    // more than their own gap between keys, up to 600 ms (TypingPace in
+    // text.rs), so a word is searched once and not between its letters.
     out property <duration> search-typing-delay: 200ms;
     out property <duration> search-typing-delay-osk: 350ms;
     // A list on its way says so with a line over the old rows once it has

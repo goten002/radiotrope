@@ -146,6 +146,17 @@ pub(crate) fn setup(
         });
     }
 
+    // A key was typed in the field: how long the dialog waits for the next
+    // one before it searches, which follows the typist's pace
+    {
+        let pace = std::cell::RefCell::new(radiotrope_app::text::TypingPace::default());
+        ui.on_search_typing_wait(move |shortest| {
+            let shortest = std::time::Duration::from_millis(shortest.max(0) as u64);
+            let wait = pace.borrow_mut().key(std::time::Instant::now(), shortest);
+            wait.as_millis() as i64
+        });
+    }
+
     // load-more-stations callback
     {
         let (browse, worker) = (browse.clone(), worker.clone());
@@ -515,8 +526,11 @@ impl BrowseQuery {
 }
 
 /// Fetch one page of browser results from the Radiotrope directory
-fn fetch_browse_page(request: &PageRequest) -> radiotrope_app::error::Result<SearchResults> {
-    browse_directory()?.search_filtered(&request.query.filter(), request.limit, request.offset)
+fn fetch_browse_page(
+    directory: &RadiotropeProvider,
+    request: &PageRequest,
+) -> radiotrope_app::error::Result<SearchResults> {
+    directory.search_filtered(&request.query.filter(), request.limit, request.offset)
 }
 
 /// The directory the station browser lists, made once: it remembers where
@@ -628,7 +642,21 @@ impl SearchWorker {
                         request
                     };
                     pace.sent();
-                    let results = fetch_browse_page(&request);
+                    let (results, rest) = match browse_directory() {
+                        Ok(directory) => {
+                            let results = fetch_browse_page(&directory, &request);
+                            (results, directory.take_busy())
+                        }
+                        Err(e) => (Err(e), None),
+                    };
+                    // Busy, but a list kept from before was there to
+                    // show: it is shown, and the directory is still left
+                    // alone for as long as it asked
+                    if let (Ok(_), Some(retry_after)) = (&results, rest) {
+                        pace.rest(retry_after);
+                        answer(request, results);
+                        continue;
+                    }
                     // Busy: the same request again once the directory
                     // allows it, unless a newer one came meanwhile. The
                     // rows on screen stay until then.
@@ -689,10 +717,7 @@ impl Pace {
     /// again (after its Retry-After); false when it has been tried
     /// [`SEARCH_BUSY_TRIES`] times, and the failure is to be shown.
     fn busy(&mut self, request: &PageRequest, retry_after: Option<std::time::Duration>) -> bool {
-        let wait = retry_after
-            .unwrap_or(SEARCH_BUSY_WAIT)
-            .clamp(SEARCH_MIN_GAP, SEARCH_BUSY_MAX_WAIT);
-        self.busy_until = Some(std::time::Instant::now() + wait);
+        self.rest(retry_after);
         let this = (request.asked, request.offset);
         if self.busy_for != Some(this) {
             self.busy_for = Some(this);
@@ -700,6 +725,15 @@ impl Pace {
         }
         self.busy_tries += 1;
         self.busy_tries < SEARCH_BUSY_TRIES
+    }
+
+    /// The directory said it is busy: nothing is sent for as long as it
+    /// asked ([`SEARCH_BUSY_WAIT`] when it didn't say)
+    fn rest(&mut self, retry_after: Option<std::time::Duration>) {
+        let wait = retry_after
+            .unwrap_or(SEARCH_BUSY_WAIT)
+            .clamp(SEARCH_MIN_GAP, SEARCH_BUSY_MAX_WAIT);
+        self.busy_until = Some(std::time::Instant::now() + wait);
     }
 
     fn not_busy(&mut self) {
@@ -813,6 +847,9 @@ fn show_answer(
                 let mut listed = lock(&browse.state);
                 listed.next = request.limit;
                 listed.first = request.limit;
+                // Also for a list only brought up to date: the rows are
+                // its own again
+                listed.first_failed = false;
             }
             LIST_LOADED.set(Some(std::time::Instant::now()));
             #[cfg(test)]

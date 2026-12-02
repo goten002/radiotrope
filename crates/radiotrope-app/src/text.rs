@@ -1,5 +1,9 @@
 //! Text helpers for the UI
 
+use std::time::{Duration, Instant};
+
+use crate::config::ui::{SEARCH_TYPING_PAUSE, SEARCH_TYPING_WAIT_MAX};
+
 /// Digit with the widest advance in the bundled Inter font (SemiBold and
 /// Regular); "1" is the narrowest
 const WIDEST_DIGIT: char = '4';
@@ -67,6 +71,45 @@ fn is_word_character(c: char) -> bool {
     )
 }
 
+/// How long Search Stations waits after a key before it searches what is
+/// typed: a little longer than the typist's own gap between keys, so a
+/// word is searched once, when they pause, and not between its letters.
+/// The gap is the middle one of the last three (one quick double letter,
+/// or one hesitation, doesn't change it). A gap of
+/// [`SEARCH_TYPING_PAUSE`] or more is a pause and tells nothing of the
+/// pace.
+#[derive(Default)]
+pub struct TypingPace {
+    last_key: Option<Instant>,
+    /// The last gaps between keys, the newest last
+    gaps: [Option<Duration>; 3],
+}
+
+impl TypingPace {
+    /// A key came at `now`. How long to wait for the next before the text
+    /// is searched: never less than `shortest` (the wait of a fast typist)
+    /// and never more than [`SEARCH_TYPING_WAIT_MAX`], unless `shortest`
+    /// is.
+    pub fn key(&mut self, now: Instant, shortest: Duration) -> Duration {
+        if let Some(last) = self.last_key.replace(now) {
+            let gap = now.saturating_duration_since(last);
+            if gap < SEARCH_TYPING_PAUSE {
+                self.gaps.rotate_left(1);
+                self.gaps[2] = Some(gap);
+            }
+        }
+        let mut known: Vec<Duration> = self.gaps.iter().flatten().copied().collect();
+        known.sort();
+        // The middle of three; of two the longer; the only one
+        let Some(gap) = known.get(known.len() / 2) else {
+            return shortest;
+        };
+        // 40% over the gap: the next key of an even typist comes sooner
+        let wait = *gap + *gap * 2 / 5;
+        wait.clamp(shortest, SEARCH_TYPING_WAIT_MAX.max(shortest))
+    }
+}
+
 pub use radiotrope_library::text::*;
 
 #[cfg(test)]
@@ -102,6 +145,66 @@ mod tests {
         // Enter searches what is there, however short
         assert_eq!(search_name(" j ", false), "j");
         assert_eq!(search_name("", false), "");
+    }
+
+    /// The waits after each key of a word typed with `gaps` (ms) between
+    /// its keys
+    fn waits(pace: &mut TypingPace, shortest: u64, gaps: &[u64]) -> Vec<u64> {
+        let mut now = Instant::now();
+        let mut waits = vec![pace.key(now, Duration::from_millis(shortest))];
+        for gap in gaps {
+            now += Duration::from_millis(*gap);
+            waits.push(pace.key(now, Duration::from_millis(shortest)));
+        }
+        waits.iter().map(|wait| wait.as_millis() as u64).collect()
+    }
+
+    #[test]
+    fn the_wait_after_a_key_follows_the_typist() {
+        // A fast typist: the shortest wait, after every key
+        let fast = waits(&mut TypingPace::default(), 200, &[80; 9]);
+        assert_eq!(fast, [200; 10]);
+        assert_eq!(waits(&mut TypingPace::default(), 200, &[140; 9]), [200; 10]);
+        // A slow one: longer than their gap from the second key on, so the
+        // word is searched once, at its end (the first key alone is too
+        // short a name to search)
+        let slow = waits(&mut TypingPace::default(), 200, &[400; 9]);
+        assert_eq!(slow[0], 200);
+        assert!(slow[1..].iter().all(|wait| *wait == 560), "{slow:?}");
+        let average = waits(&mut TypingPace::default(), 200, &[250; 9]);
+        assert!(average[1..].iter().all(|wait| *wait == 350), "{average:?}");
+        // Never longer than the longest wait
+        let slower = waits(&mut TypingPace::default(), 200, &[900; 4]);
+        assert!(slower[1..].iter().all(|wait| *wait == 600), "{slower:?}");
+        // Taps on the on-screen keyboard: its own shortest wait
+        let taps = waits(&mut TypingPace::default(), 350, &[300; 5]);
+        assert_eq!(taps, [350, 420, 420, 420, 420, 420]);
+        let longest = waits(&mut TypingPace::default(), 700, &[650; 2]);
+        assert_eq!(longest, [700; 3], "the shortest wait is kept");
+    }
+
+    #[test]
+    fn one_odd_gap_doesnt_change_the_wait() {
+        // A slow typist's quick double letter
+        let mut pace = TypingPace::default();
+        let slow = waits(&mut pace, 200, &[400, 400, 400, 90, 400, 400]);
+        assert_eq!(slow[3..], [560; 4], "{slow:?}");
+        // A fast typist who stops to think: the gap is not their pace
+        let mut pace = TypingPace::default();
+        let fast = waits(&mut pace, 200, &[100, 100, 100, 700, 100, 100]);
+        assert_eq!(fast, [200; 7]);
+        // A pause between two words tells nothing; the pace is remembered
+        let mut pace = TypingPace::default();
+        waits(&mut pace, 200, &[400; 5]);
+        let mut now = Instant::now() + Duration::from_secs(60);
+        assert_eq!(pace.key(now, Duration::from_millis(200)).as_millis(), 560);
+        // and it is learned again from someone else's keys
+        for _ in 0..2 {
+            now += Duration::from_millis(100);
+            pace.key(now, Duration::from_millis(200));
+        }
+        now += Duration::from_millis(100);
+        assert_eq!(pace.key(now, Duration::from_millis(200)).as_millis(), 200);
     }
 
     #[test]
