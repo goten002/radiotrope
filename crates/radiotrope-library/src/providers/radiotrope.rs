@@ -1348,7 +1348,7 @@ mod tests {
         assert_eq!(provider.take_busy(), Some(None));
         assert_eq!(provider.take_busy(), None);
         // Nothing stored for this one: the error, and the word too
-        let e = provider.search("other", 5, 0).err().expect("an error");
+        let e = provider.search("other", 5, 0).expect_err("an error");
         assert_eq!(e.busy_for(), Some(None));
         assert_eq!(provider.take_busy(), Some(None));
         assert_eq!(*seen.lock().unwrap(), vec![200, 429, 429]);
