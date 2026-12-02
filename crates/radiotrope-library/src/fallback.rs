@@ -106,11 +106,107 @@ impl StreamList {
         self.failed += 1;
         Some(self.current())
     }
+
+    /// Every stream of the station, the default first
+    pub fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    /// Every stream was tried and none connected
+    pub fn all_failed(&self) -> bool {
+        self.connecting && !self.urls.is_empty() && self.failed + 1 >= self.urls.len()
+    }
+
+    /// More streams of the station were found after all of its own failed
+    /// (the directory lists new addresses for it): they are tried next, in
+    /// order, with [`next_stream`](Self::next_stream). Returns how many
+    /// were new. Nothing is added, and 0 returned, unless
+    /// [`all_failed`](Self::all_failed): a station that plays, or that
+    /// still has streams to try, keeps to its own.
+    pub fn extend_after_failure(&mut self, more: Vec<String>) -> usize {
+        if !self.all_failed() {
+            return 0;
+        }
+        let mut new = Vec::new();
+        for url in more {
+            if !url.trim().is_empty() && !self.urls.contains(&url) && !new.contains(&url) {
+                new.push(url);
+            }
+        }
+        let added = new.len();
+        // The streams are tried from `first` round to the one before it:
+        // the new ones go after the last one tried, which keeps the
+        // default at 0
+        if self.first == 0 {
+            self.urls.extend(new);
+        } else {
+            self.urls.splice(self.first..self.first, new);
+            self.first += added;
+        }
+        added
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streams_found_after_every_one_failed_are_tried_next() {
+        let mut list = three();
+        // Still streams of its own to try: nothing is taken
+        assert_eq!(list.extend_after_failure(vec!["http://d".into()]), 0);
+        list.next_stream();
+        list.next_stream();
+        assert!(list.next_stream().is_none());
+        assert!(list.all_failed());
+        // Known ones, empty ones and repeats aren't new
+        let more = ["http://a", "http://d", " ", "http://d", "http://e"];
+        assert_eq!(
+            list.extend_after_failure(more.iter().map(|u| u.to_string()).collect()),
+            2
+        );
+        assert_eq!(list.count(), 5);
+        assert!(!list.all_failed());
+        assert_eq!(list.next_stream(), Some("http://d"));
+        assert_eq!(list.index(), 3);
+        assert_eq!(list.next_stream(), Some("http://e"));
+        assert!(list.next_stream().is_none());
+        // The station is still the one at its default
+        assert!(list.is_station("http://a"));
+        assert_eq!(list.urls()[0], "http://a");
+    }
+
+    #[test]
+    fn streams_found_for_a_station_that_began_with_a_backup_keep_the_order() {
+        let mut list = three();
+        // The second stream played before; a reconnect begins with it
+        list.next_stream();
+        list.played();
+        list.restart();
+        assert_eq!(list.current(), "http://b");
+        assert_eq!(list.next_stream(), Some("http://c"));
+        assert_eq!(list.next_stream(), Some("http://a"));
+        assert!(list.next_stream().is_none());
+        assert_eq!(list.extend_after_failure(vec!["http://d".into()]), 1);
+        assert_eq!(list.next_stream(), Some("http://d"));
+        assert!(list.next_stream().is_none());
+        assert_eq!(list.urls()[0], "http://a");
+        // It plays: the next start begins with it, then the others
+        list.played();
+        list.restart();
+        assert_eq!(list.current(), "http://d");
+        assert_eq!(list.next_stream(), Some("http://b"));
+    }
+
+    #[test]
+    fn a_station_that_played_takes_no_new_streams() {
+        let mut list = three();
+        list.played();
+        assert!(!list.all_failed());
+        assert_eq!(list.extend_after_failure(vec!["http://d".into()]), 0);
+        assert_eq!(list.count(), 3);
+    }
 
     fn three() -> StreamList {
         StreamList::new("http://a", vec!["http://b".into(), "http://c".into()])

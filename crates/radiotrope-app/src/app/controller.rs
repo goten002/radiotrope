@@ -25,6 +25,7 @@ use super::state::{AppCommand, AppSnapshot, NoticeKind, RecordingNotice, Recordi
 
 mod alarm_tone;
 pub mod fallback;
+pub mod fresh_streams;
 pub mod play_report;
 mod resume;
 mod scheduling;
@@ -135,6 +136,12 @@ pub struct AppController {
     /// The backups that came with a Play or Step, until its station is
     /// made the current one
     new_backups: Option<Vec<String>>,
+    /// Asked for more streams when every one of a station's failed (see
+    /// [`fresh_streams`])
+    stream_finder: Option<fresh_streams::StreamFinder>,
+    /// The `play_seq` of the station it was last asked about: it is asked
+    /// once a start
+    stream_finder_asked: Option<u64>,
     /// The backups of a station started by its address alone (a scheduled
     /// entry): see [`fallback::favorite_backups`]
     backups_of: Option<fallback::BackupsOf>,
@@ -191,6 +198,8 @@ impl AppController {
             unreported: None,
             streams: fallback::StreamList::default(),
             new_backups: None,
+            stream_finder: None,
+            stream_finder_asked: None,
             backups_of: None,
             observer: None,
         }
@@ -378,6 +387,9 @@ impl AppController {
                 self.new_backups = Some(backups);
                 self.count_start(&url);
                 self.step_to(&url, name, logo_url, country);
+            }
+            AppCommand::MoreStreams { play_seq, streams } => {
+                self.take_more_streams(play_seq, streams);
             }
             AppCommand::Stop => {
                 self.unreported = None;
@@ -623,6 +635,56 @@ impl AppController {
             .unwrap_or_default()
     }
 
+    /// Ask `finder` for more streams when every one of a station's
+    /// failed (see [`fresh_streams`])
+    pub fn with_stream_finder(mut self, finder: fresh_streams::StreamFinder) -> Self {
+        self.stream_finder = Some(finder);
+        self
+    }
+
+    /// Every stream of the station failed before any played: the
+    /// directory may list others by now. The finder answers, if it finds
+    /// any, with [`AppCommand::MoreStreams`]; the failure shows meanwhile.
+    fn find_more_streams(&mut self) {
+        let Some(finder) = self.stream_finder.clone() else {
+            return;
+        };
+        if !self.streams.all_failed() {
+            return;
+        }
+        let play_seq = self
+            .shared_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .play_seq;
+        if self.stream_finder_asked.replace(play_seq) == Some(play_seq) {
+            return;
+        }
+        let tried = self.streams.urls().to_vec();
+        if let Some(url) = tried.first().cloned() {
+            finder(fresh_streams::FailedStation {
+                url,
+                tried,
+                play_seq,
+            });
+        }
+    }
+
+    /// The streams the directory lists now for the station that failed:
+    /// the ones it didn't have are tried, in order. Nothing happens when
+    /// the station was changed, stopped or started again meanwhile.
+    fn take_more_streams(&mut self, play_seq: u64, streams: Vec<String>) {
+        {
+            let state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.play_seq != play_seq || !state.is_error || state.is_resolving {
+                return;
+            }
+        }
+        if self.streams.extend_after_failure(streams) > 0 {
+            self.try_next_stream("every stream it had failed");
+        }
+    }
+
     /// Count a play in the directory with `reporter` (see [`play_report`])
     pub fn with_play_reporter(mut self, reporter: play_report::PlayReporter) -> Self {
         self.play_reporter = Some(reporter);
@@ -807,6 +869,7 @@ impl AppController {
     fn try_next_stream(&mut self, error: &str) -> bool {
         let failed = self.streams.current().to_string();
         let Some(next) = self.streams.next_stream().map(str::to_string) else {
+            self.find_more_streams();
             return false;
         };
         eprintln!("Stream {failed} didn't connect ({error}); trying {next}");
@@ -2204,6 +2267,111 @@ mod tests {
             assert_eq!(state.stream_url.as_deref(), Some(THIRD));
             assert_eq!((state.stream_index, state.stream_count), (2, 3));
             assert!(!state.is_error);
+        }
+
+        /// A controller whose finder notes what it is asked
+        /// What a test's finder was asked
+        type Asked = Arc<Mutex<Vec<fresh_streams::FailedStation>>>;
+
+        fn with_finder() -> (AppController, Arc<Mutex<AppSnapshot>>, Asked) {
+            let (controller, state) = controller();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let noted = asked.clone();
+            let controller = controller.with_stream_finder(Arc::new(
+                move |failed: fresh_streams::FailedStation| noted.lock().unwrap().push(failed),
+            ));
+            (controller, state, asked)
+        }
+
+        const FOURTH: &str = "http://127.0.0.1:1/fourth.mp3";
+
+        #[test]
+        fn a_station_whose_streams_all_failed_tries_the_ones_the_directory_lists_now() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            resolve_fails(&mut controller);
+            // Streams left to try: the directory isn't asked yet
+            assert!(asked.lock().unwrap().is_empty());
+            resolve_fails(&mut controller);
+            resolve_fails(&mut controller);
+            // The station failed, and shows it while the directory is asked
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, false, true));
+            let failed = asked.lock().unwrap().pop().expect("the finder was asked");
+            assert!(asked.lock().unwrap().is_empty(), "asked once");
+            assert_eq!(failed.url, DEFAULT);
+            assert_eq!(failed.tried, [DEFAULT, SECOND, THIRD]);
+            assert_eq!(failed.play_seq, state.lock().unwrap().play_seq);
+
+            // The directory lists a stream the station didn't have
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![SECOND.into(), FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, true, false));
+            // It plays
+            let _ = controller.cmd_rx.recv_timeout(Duration::from_secs(20));
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(on(1, playing()));
+            let state = state.lock().unwrap();
+            assert_eq!(state.playback, PlaybackState::Playing);
+            assert_eq!(state.stream_url.as_deref(), Some(FOURTH));
+            assert_eq!(state.station_url.as_deref(), Some(DEFAULT));
+        }
+
+        #[test]
+        fn a_new_stream_that_fails_too_is_the_stations_failure_and_isnt_asked_about_again() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            for _ in 0..3 {
+                resolve_fails(&mut controller);
+            }
+            let failed = asked.lock().unwrap().pop().unwrap();
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, false, true));
+            assert!(asked.lock().unwrap().is_empty(), "once a start");
+            // Nothing new the second time: the failure stays
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, false, true));
+        }
+
+        #[test]
+        fn streams_found_for_a_station_stopped_or_changed_meanwhile_are_dropped() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            for _ in 0..3 {
+                resolve_fails(&mut controller);
+            }
+            let failed = asked.lock().unwrap().pop().unwrap();
+
+            // Stopped by the user
+            controller.handle_command(AppCommand::Stop);
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            {
+                let state = state.lock().unwrap();
+                assert!(!state.is_resolving);
+                assert_eq!(state.playback, PlaybackState::Stopped);
+                assert_eq!(state.stream_count, 3);
+            }
+
+            // Picked again: a late answer about the earlier start is not
+            // this one's
+            play(&mut controller);
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, true, false));
+            controller.handle_command(AppCommand::Stop);
         }
 
         #[test]

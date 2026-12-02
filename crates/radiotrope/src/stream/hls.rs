@@ -1002,6 +1002,8 @@ pub(crate) fn resolve_hls(
     deadline: Deadline,
 ) -> Result<HlsFound> {
     let client = reqwest::blocking::Client::builder()
+        // Only the directory asks for gzip (see `HttpClient::new`)
+        .gzip(false)
         .user_agent(user_agent())
         .timeout(Duration::from_secs(SEGMENT_TIMEOUT_SECS))
         .build()?;
@@ -1322,6 +1324,8 @@ impl SegmentDownloader {
 
     fn download(&self) -> std::result::Result<(), String> {
         let client = reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(SEGMENT_TIMEOUT_SECS * 2))

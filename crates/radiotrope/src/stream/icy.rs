@@ -152,6 +152,8 @@ impl IcyReader {
         // connecting can be cut short by the deadline
         deadline.check()?;
         let client = reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
             .user_agent(user_agent())
             .connect_timeout(deadline.cap(Duration::from_secs(CONNECT_TIMEOUT_SECS)))
             .timeout(Duration::from_secs(READ_TIMEOUT_SECS))
@@ -878,6 +880,8 @@ fn read_chunk_with_meta(
 /// `Err` says why this attempt failed.
 fn reconnect(url: &str) -> std::result::Result<Connection, String> {
     let client = reqwest::blocking::Client::builder()
+        // Only the directory asks for gzip (see `HttpClient::new`)
+        .gzip(false)
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(READ_TIMEOUT_SECS))

@@ -271,6 +271,8 @@ mod tests {
 
     fn client_waiting(timeout: std::time::Duration) -> reqwest::blocking::Client {
         reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
             .no_proxy()
             .timeout(timeout)
             .build()

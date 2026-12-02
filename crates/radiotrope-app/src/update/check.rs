@@ -132,6 +132,8 @@ pub fn check(mode: Mode) -> Result<Found, CheckError> {
 /// User-Agent and nothing else of ours
 pub(super) fn client(timeout: Option<Duration>) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
+        // Only the directory asks for gzip (see `HttpClient::new`)
+        .gzip(false)
         .user_agent(radiotrope::config::network::user_agent())
         .https_only(true)
         .connect_timeout(TIMEOUT)

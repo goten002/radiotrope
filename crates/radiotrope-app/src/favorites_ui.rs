@@ -702,7 +702,31 @@ pub(crate) struct EditedFavorite<'a> {
     pub(crate) country: &'a str,
 }
 
-/// Show an edited favorite: drop its old logo, update the player when it
+/// A favorite was edited from `old` to `new`. Its cached logo is cached
+/// by its id, which follows the stream address: the logo is renamed with
+/// it. A logo address that changed leaves the cached one in place, out of
+/// date (see [`LogoService::is_stale`]): it is downloaded again when it
+/// can be, and shows until then. Only a logo the user took away is
+/// deleted.
+pub(crate) fn keep_logo_of_edited(
+    logos: &LogoService,
+    old: Option<&radiotrope_app::data::types::Favorite>,
+    new: &radiotrope_app::data::types::Favorite,
+) {
+    let Some(old) = old else {
+        return;
+    };
+    let (old_id, new_id) = (old.id(), new.id());
+    if old_id != new_id && !logos.cache().rename_id(&old_id, &new_id) {
+        // Nothing to move, or the new id has a logo already
+        logos.delete(old);
+    }
+    if new.station.logo_url.as_deref().is_none_or(str::is_empty) {
+        logos.delete(new);
+    }
+}
+
+/// Show an edited favorite: move its logo, update the player when it
 /// is the station there, redraw the list, and fetch the new logo
 pub(crate) fn show_edited_favorite(
     ui: &App,
@@ -719,9 +743,11 @@ pub(crate) fn show_edited_favorite(
         logo_url,
         country,
     } = edited;
-    // Drop the old cached logo (cache key = station id = url hash)
-    if let Some(old_fav) = old {
-        logo_svc.delete(old_fav);
+    // The cached logo follows the favorite to its new id, and stays
+    // until the new one is fetched: with no network it is the only one
+    let now = lock(favs).get_by_url(url).cloned();
+    if let Some(now) = &now {
+        keep_logo_of_edited(logo_svc, old, now);
     }
     invalidate_logo_image(id);
 

@@ -4,6 +4,7 @@
 //! User-Agent and timeout configuration.
 
 use super::api_cache::ApiCache;
+use crate::config::providers::API_RESPONSE_MAX_BYTES;
 use crate::error::{AppError, Result};
 use radiotrope::config::network::{user_agent, CONNECT_TIMEOUT_SECS, READ_TIMEOUT_SECS};
 use serde::de::DeserializeOwned;
@@ -18,8 +19,15 @@ pub struct HttpClient {
 
 impl HttpClient {
     /// Create a new client with default Radiotrope settings
+    ///
+    /// It asks for gzip, which the directory answers with: a page of 100
+    /// stations is 13 KB instead of 88 KB. The body is unpacked before
+    /// anything here sees it, so the cache holds plain JSON as before.
+    /// The clients that fetch streams, logos and updates ask for none
+    /// (`.gzip(false)`): what they fetch is compressed already.
     pub fn new() -> Result<Self> {
         let inner = reqwest::blocking::Client::builder()
+            .gzip(true)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(Duration::from_secs(READ_TIMEOUT_SECS))
@@ -52,9 +60,7 @@ impl HttpClient {
 
     /// GET a URL and deserialize the JSON response
     pub fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let resp = self.inner.get(url).send()?;
-        let data = resp.json::<T>()?;
-        Ok(data)
+        parse(&read_body(self.inner.get(url).send()?)?)
     }
 
     /// POST form-encoded data and deserialize the JSON response
@@ -63,9 +69,7 @@ impl HttpClient {
         url: &str,
         params: &[(&str, &str)],
     ) -> Result<T> {
-        let resp = self.inner.post(url).form(params).send()?;
-        let data = resp.json::<T>()?;
-        Ok(data)
+        parse(&read_body(self.inner.post(url).form(params).send()?)?)
     }
 
     /// Like [`get_json`](Self::get_json), but answered from the cache while
@@ -131,6 +135,11 @@ impl HttpClient {
         }
     }
 
+    /// The response cache, if this client has one
+    pub fn cache(&self) -> Option<&ApiCache> {
+        self.cache.as_ref()
+    }
+
     /// Access the underlying reqwest client
     pub fn inner(&self) -> &reqwest::blocking::Client {
         &self.inner
@@ -140,11 +149,46 @@ impl HttpClient {
 /// Send `request` and return the body of a successful response; an HTTP
 /// error status is an error
 pub fn body_of(request: reqwest::blocking::RequestBuilder) -> Result<Vec<u8>> {
-    Ok(request
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.bytes())?
-        .to_vec())
+    read_body(request.send()?.error_for_status()?)
+}
+
+/// The whole body of `response`, as it is once unpacked (this client asks
+/// for gzip), unless it is larger than [`API_RESPONSE_MAX_BYTES`]: then it
+/// is an [`InvalidResponse`](AppError::InvalidResponse), and reading stops
+/// there. Nothing the directory sends comes near that size, and a small
+/// gzip body can unpack to more than there is memory.
+pub fn read_body(mut response: reqwest::blocking::Response) -> Result<Vec<u8>> {
+    /// Takes what is written up to `max` bytes, and fails past that
+    struct Capped {
+        body: Vec<u8>,
+        max: usize,
+        over: bool,
+    }
+    impl std::io::Write for Capped {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.body.len() + bytes.len() > self.max {
+                self.over = true;
+                return Err(std::io::Error::other("the answer is too large"));
+            }
+            self.body.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut capped = Capped {
+        body: Vec::new(),
+        max: API_RESPONSE_MAX_BYTES,
+        over: false,
+    };
+    match response.copy_to(&mut capped) {
+        Ok(_) => Ok(capped.body),
+        Err(_) if capped.over => Err(AppError::InvalidResponse(format!(
+            "The answer is larger than {API_RESPONSE_MAX_BYTES} bytes"
+        ))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Send `request` and parse the body of a successful response as JSON,
@@ -220,6 +264,196 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         ApiCache::with_dir(dir).unwrap()
+    }
+
+    /// Serve one request with `body` gzipped, if the request asks for it;
+    /// returns the URL and whether it did
+    fn serve_gzip_once(body: &'static str) -> (String, std::sync::mpsc::Receiver<bool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/json", listener.local_addr().unwrap());
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let wants = request
+                    .lines()
+                    .any(|l| l.starts_with("accept-encoding:") && l.contains("gzip"));
+                let _ = asked_tx.send(wants);
+                let (encoding, bytes) = if wants {
+                    let mut packed =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    packed.write_all(body.as_bytes()).unwrap();
+                    ("Content-Encoding: gzip\r\n", packed.finish().unwrap())
+                } else {
+                    ("", body.as_bytes().to_vec())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn the_directory_is_asked_for_gzip_and_the_cache_holds_plain_json() {
+        let cache = temp_cache("gzip");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (url, asked) = serve_gzip_once("[1,2,3]");
+        let ttl = Duration::from_secs(60);
+        let first: Vec<u32> = client.get_json_cached(&url, ttl).unwrap();
+        assert_eq!(first, vec![1, 2, 3]);
+        assert!(asked.recv().unwrap(), "the request asks for gzip");
+        // What is stored is the unpacked body: it reads back with no server
+        assert_eq!(cache.get_any(&format!("GET {url}")).unwrap(), b"[1,2,3]");
+        let second: Vec<u32> = client.get_json_cached(&url, ttl).unwrap();
+        assert_eq!(second, first);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// A few KB of gzip that unpack to far more than any answer of the
+    /// directory's (a hostile server or proxy): reading stops at the
+    /// limit, it is an error, and nothing of it is stored
+    #[test]
+    fn an_answer_that_unpacks_past_the_limit_is_refused_and_not_stored() {
+        use std::io::{Read, Write};
+        // Valid JSON all the way, so only its size can be the reason:
+        // four times the limit, in spaces before a "1"
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let spaces = vec![b' '; 1024 * 1024];
+        for _ in 0..4 * API_RESPONSE_MAX_BYTES / spaces.len() {
+            packed.write_all(&spaces).unwrap();
+        }
+        packed.write_all(b"1").unwrap();
+        let packed = packed.finish().unwrap();
+        assert!(packed.len() < 64 * 1024, "small on the wire");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    packed.len()
+                );
+                let _ = stream.write_all(&packed);
+            }
+        });
+
+        let cache = temp_cache("bomb");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let key = format!("GET {url}");
+        let cached: Result<u32> = client.get_json_cached(&url, Duration::from_secs(60));
+        assert!(matches!(cached, Err(AppError::InvalidResponse(_))));
+        assert!(cache.get_any(&key).is_none(), "nothing was stored");
+        // Every way of reading an answer has the limit
+        let plain: Result<u32> = client.get_json(&url);
+        assert!(matches!(plain, Err(AppError::InvalidResponse(_))));
+        let body = body_of(client.inner().get(&url));
+        assert!(matches!(body, Err(AppError::InvalidResponse(_))));
+
+        // What was stored before is still what shows
+        cache.put(&key, b"7");
+        let stale: u32 = client.get_json_cached(&url, Duration::ZERO).unwrap();
+        assert_eq!(stale, 7);
+        assert_eq!(cache.get_any(&key).unwrap(), b"7");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// Serve every request with its own target (path and query) as a
+    /// JSON string; returns the base URL and the targets asked for
+    fn serve_targets() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or("").to_string();
+                let body = serde_json::to_string(&target).unwrap();
+                log.lock().unwrap().push(target);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    /// The cache is keyed by the whole URL: a list asked for with one
+    /// more parameter, another value of one, or another order of them is
+    /// another entry, and never answers for its neighbour
+    #[test]
+    fn every_query_parameter_is_part_of_the_cache_key() {
+        let cache = temp_cache("query-key");
+        let client = HttpClient::new().unwrap().with_cache(Some(cache.clone()));
+        let (base, seen) = serve_targets();
+        let day = Duration::from_secs(24 * 3600);
+        let targets = [
+            "/v1/stations?limit=100",
+            "/v1/stations?limit=100&near=GB",
+            "/v1/stations?limit=100&near=FR",
+            "/v1/stations?limit=100&near=auto",
+            "/v1/stations?near=GB&limit=100",
+            "/v1/stations?limit=100&near=GB&cursor=abc",
+            "/v1/stations?limit=100&near=gb",
+        ];
+        for round in 0..2 {
+            for target in targets {
+                let got: String = client
+                    .get_json_cached(&format!("{base}{target}"), day)
+                    .unwrap();
+                assert_eq!(got, target, "round {round}");
+            }
+        }
+        // Each was asked for once, and the second round came from disk
+        assert_eq!(*seen.lock().unwrap(), targets);
+        let stored = std::fs::read_dir(cache.dir()).unwrap().count();
+        assert_eq!(stored, targets.len());
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// An answer of exactly the largest size is taken
+    #[test]
+    fn an_answer_at_the_limit_is_read_whole() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/json", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let mut body = vec![b' '; API_RESPONSE_MAX_BYTES];
+                *body.last_mut().unwrap() = b'1';
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        let client = HttpClient::new().unwrap();
+        let body = body_of(client.inner().get(&url)).unwrap();
+        assert_eq!(body.len(), API_RESPONSE_MAX_BYTES);
+        assert_eq!(parse::<u32>(&body).unwrap(), 1);
     }
 
     #[test]

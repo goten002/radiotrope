@@ -140,6 +140,8 @@ impl LogoService {
     /// Create a logo service with a custom cache directory (for testing)
     pub fn with_cache(cache: ImageCache) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
             .user_agent(user_agent())
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .timeout(REQUEST_TIMEOUT)
