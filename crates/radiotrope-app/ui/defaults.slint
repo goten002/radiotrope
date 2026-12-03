@@ -490,6 +490,16 @@ export global Defaults {
     out property <length> station-browser-panel-width: 248px;
     out property <length> station-browser-panel-card-width: 1080px;
     out property <length> station-browser-max-height: 960px;
+    // Search as you type: the list is searched this long after the last
+    // key at the least, and on-screen taps wait longer. These are the
+    // waits of a fast typist; for a slower one the wait grows to a little
+    // more than their own gap between keys, up to 600 ms (TypingPace in
+    // text.rs), so a word is searched once and not between its letters.
+    out property <duration> search-typing-delay: 200ms;
+    out property <duration> search-typing-delay-osk: 350ms;
+    // A list on its way says so with a line over the old rows once it has
+    // taken this long; a quick answer just changes the rows
+    out property <duration> search-busy-after: 300ms;
     out property <length> dialog-width-wide: 540px;
     out property <length> statistics-width: dialog-width-wide;
     out property <length> keyboard-shortcuts-width: dialog-width-wide;

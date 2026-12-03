@@ -612,6 +612,76 @@ fn measure_typing() {
     println!("{text}");
 }
 
+/// Memory across many names searched as they are typed: 600 names, each
+/// searched once the keys pause, with the logos of the rows on screen.
+/// Nothing may grow with the number of names (lists, timers, requests
+/// waiting, the cursors remembered). Noted every 100 names in
+/// `<label>-typed-memory.json`.
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_typed_memory() {
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    search.ui.set_browse_query("".into());
+    let mut points = Vec::new();
+    let mut note = |search: &Search, names: usize| {
+        // SAFETY: gives freed memory back, so what stays is what is held
+        unsafe { libc::malloc_trim(0) };
+        let point = serde_json::json!({
+            "names": names,
+            "rss_kb": resident_kb(),
+            "heap_kb": heap_kb(),
+            "rows": search.rows(),
+        });
+        println!("{point}");
+        points.push(point);
+    };
+    // Warm: the first lists and logos bring their own buffers
+    for n in 0..20 {
+        search.ui.set_browse_query("".into());
+        search.type_slowly(&format!("warm{n}"), Duration::from_millis(5));
+        let first = format!("warm{n} 1");
+        search.frames_until("the list", |ui| {
+            let shown = ui.get_search_results().row_data(0);
+            !ui.get_search_loading() && shown.is_some_and(|row| row.name == first.as_str())
+        });
+    }
+    note(&search, 0);
+    for n in 1..=600usize {
+        search.ui.set_browse_query("".into());
+        // The filters' list in between, as when the field is emptied
+        search.type_slowly(&format!("name{n}"), Duration::from_millis(5));
+        let first = format!("name{n} 1");
+        search.frames_until("the list", |ui| {
+            let shown = ui.get_search_results().row_data(0);
+            !ui.get_search_loading() && shown.is_some_and(|row| row.name == first.as_str())
+        });
+        if n % 3 == 0 {
+            search.logos_shown();
+        }
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        search
+            .directory
+            .lists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if n % 100 == 0 {
+            note(&search, n);
+        }
+    }
+    std::fs::write(
+        out_file("typed-memory"),
+        serde_json::to_string_pretty(&points).expect("JSON"),
+    )
+    .expect("the file");
+}
+
 /// The dialog used for `UX2R_SOAK_MIN` minutes of the wall clock (60 when
 /// not set): searches, paging, scrolling, the filter lists, closing and
 /// opening again, around and around. Memory is noted every minute in

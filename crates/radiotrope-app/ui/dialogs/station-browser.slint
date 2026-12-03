@@ -486,7 +486,11 @@ export component StationBrowserDialog inherits Rectangle {
 
     // Another list is on its way while this one stays on screen (a filter
     // or the order changed, or another name is searched)
-    property <bool> reloading: root.search-loading && root.search-results.length > 0;
+    // An answer that found nothing stays the same way (was-empty), so
+    // "No stations found" doesn't blink to "Loading stations…" and back
+    // with every pause while a name is typed.
+    property <bool> was-empty;
+    property <bool> reloading: root.search-loading && (root.search-results.length > 0 || root.was-empty);
     // Said with a line over the list, once it has taken a moment: a quick
     // answer changes the rows and nothing else
     out property <bool> reload-hint;
@@ -496,7 +500,7 @@ export component StationBrowserDialog inherits Rectangle {
         }
     }
     reload-timer := Timer {
-        interval: 250ms;
+        interval: Defaults.search-busy-after;
         running: root.reloading && !root.reload-hint;
         triggered => { root.reload-hint = true; }
     }
@@ -509,6 +513,7 @@ export component StationBrowserDialog inherits Rectangle {
     // and an answer that comes at once (from the disk cache) has the
     // property back as it was before one has looked.
     public function list-answered() {
+        root.was-empty = root.search-results.length == 0 && root.search-error == "";
         if root.search-results.length == 0 {
             root.active-row = -1;
             if root.list-focused {
@@ -671,6 +676,13 @@ export component StationBrowserDialog inherits Rectangle {
     // Search by name within the filters, in an order (query, country code,
     // genre slug, order); with nothing given, the most played stations
     callback search-stations(string, string, string, string);
+    // The same for a name being typed (search as you type): a short first
+    // page, as the list shows a few rows while the keys come
+    callback search-typed(string, string, string, string);
+    // A key was typed: how long to wait for the next one before the text
+    // is searched, given the shortest wait. It follows the typist's pace,
+    // so a slow typist's word is not searched between its letters.
+    callback typing-wait(duration) -> duration;
     // A filter's list opens: fill it with the countries or genres
     // ("country", "genre")
     callback load-filter-entries(string);
@@ -822,12 +834,66 @@ export component StationBrowserDialog inherits Rectangle {
     }
 
     // Search again with the query on screen, for a filter just changed
+    // (a name too short to search as it is typed lists what the filters
+    // give, unless Enter searched it: then it stays searched)
     public function run-search() {
+        let whole = TextUtil.search-name(root.search-query, false);
+        root.search-for(whole == root.shown-query ? whole : TextUtil.search-name(root.search-query, true));
+    }
+
+    function search-for(name: string) {
+        typing-timer.running = false;
         // The list on screen stays, with its place and the focus, until
         // the new one comes
-        root.shown-query = root.search-query;
+        root.shown-query = name;
         root.search-loading = true;
-        root.search-stations(root.search-query, root.country-code, root.genre-code, root.sort-order);
+        root.search-stations(name, root.country-code, root.genre-code, root.sort-order);
+    }
+
+    // Search as you type: a key restarts the wait, and the list is searched
+    // once the keys pause (Defaults.search-typing-delay, or longer for a
+    // slow typist: see typed()). A text too short to search (one letter;
+    // one CJK character is enough) lists what the filters give, as an
+    // empty box does.
+    typing-timer := Timer {
+        interval: Defaults.search-typing-delay;
+        running: false;
+        triggered => {
+            self.running = false;
+            let name = TextUtil.search-name(root.search-query, true);
+            // Its list is on screen or on its way already (also a single
+            // letter that Enter searched)
+            if name == root.shown-query || TextUtil.search-name(root.search-query, false) == root.shown-query {
+                return;
+            }
+            root.shown-query = name;
+            root.search-loading = true;
+            root.search-typed(name, root.country-code, root.genre-code, root.sort-order);
+        }
+    }
+
+    function typed() {
+        let shortest = root.keyboard-shown ? Defaults.search-typing-delay-osk : Defaults.search-typing-delay;
+        // Never under the shortest wait (nor when nothing answers)
+        typing-timer.interval = max(shortest, root.typing-wait(shortest));
+        typing-timer.running = true;
+        typing-timer.restart();
+    }
+
+    // Enter, the Search button or the keyboard's Search key: what is
+    // typed is searched at once, unless its list is on screen already
+    // (searched while it was typed) and nothing failed
+    function search-now() {
+        let waiting = typing-timer.running;
+        typing-timer.running = false;
+        if root.search-query == "" && root.shown-query == "" {
+            return;
+        }
+        let name = TextUtil.search-name(root.search-query, false);
+        if !waiting && root.search-error == "" && name == root.shown-query {
+            return;
+        }
+        root.search-for(name);
     }
 
     if show-dialog: shell := DialogShell {
@@ -904,16 +970,12 @@ export component StationBrowserDialog inherits Rectangle {
                 text <=> root.search-query;
                 accepted(query) => {
                     root.keyboard-open = false;
-                    if root.search-query != "" || root.shown-query != "" {
-                        root.run-search();
-                    }
+                    root.search-now();
                 }
-                // Emptying the box (backspace or ✕) brings back the default list
-                edited(query) => {
-                    if query == "" && root.shown-query != "" {
-                        root.run-search();
-                    }
-                }
+                // Each key searches once the keys pause; emptying the box
+                // brings back the default list the same way
+                edited(query) => { root.typed(); }
+                // ✕ brings it back at once
                 cleared => {
                     if root.shown-query != "" {
                         root.run-search();
@@ -927,7 +989,7 @@ export component StationBrowserDialog inherits Rectangle {
                 enabled: root.named;
                 clicked => {
                     if root.search-query != "" {
-                        root.run-search();
+                        root.search-now();
                     }
                 }
             }
@@ -1400,7 +1462,7 @@ export component StationBrowserDialog inherits Rectangle {
                 border-radius: Theme.radius-sm;
                 background: Theme.surface;
 
-                if root.search-loading && root.search-results.length == 0: StatusPanel {
+                if root.search-loading && root.search-results.length == 0 && !root.was-empty: StatusPanel {
                     width: parent.width;
                     height: parent.height;
                     busy: true;
@@ -1465,7 +1527,7 @@ export component StationBrowserDialog inherits Rectangle {
 
                 // Empty state
                 if root.search-results.length == 0
-                    && !root.search-loading && root.search-error == "": StatusPanel {
+                    && (!root.search-loading || root.was-empty) && root.search-error == "": StatusPanel {
                     width: parent.width;
                     height: parent.height;
                     icon: @image-url("../icons/magnifying-glass.svg");
@@ -1922,16 +1984,13 @@ export component StationBrowserDialog inherits Rectangle {
             can-hide: true;
             submitted(query) => {
                 root.keyboard-open = false;
-                if root.search-query != "" || root.shown-query != "" {
-                    root.run-search();
-                }
+                root.search-now();
             }
+            // As in the field: each key searches once the taps pause
+            key-typed => { root.typed(); }
             backspace() => {
                 root.search-query = TextUtil.drop-last(root.search-query);
-                // As in the field: emptied, the default list comes back
-                if root.search-query == "" && root.shown-query != "" {
-                    root.run-search();
-                }
+                root.typed();
             }
             hide-requested => { root.keyboard-open = false; }
         }

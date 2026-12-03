@@ -25,6 +25,24 @@ pub enum AppError {
 
     #[error("Can't read the server's answer")]
     InvalidResponse(String),
+
+    /// The server asked us to slow down (HTTP 429), and how long to wait
+    /// when it said (`Retry-After` in seconds)
+    #[error("The server is busy")]
+    Busy {
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+impl AppError {
+    /// The server is busy (HTTP 429): how long it asked us to wait, if it
+    /// said. `None` for any other error.
+    pub fn busy_for(&self) -> Option<Option<std::time::Duration>> {
+        match self {
+            AppError::Busy { retry_after } => Some(*retry_after),
+            _ => None,
+        }
+    }
 }
 
 impl From<reqwest::Error> for AppError {
@@ -64,6 +82,9 @@ pub enum ServiceProblem {
 impl ServiceProblem {
     /// Classify an error from a request to an online service
     pub fn of(e: &AppError) -> Self {
+        if let AppError::Busy { .. } = e {
+            return Self::Busy;
+        }
         let AppError::Engine(RadioError::Network(re)) = e else {
             return Self::Other(e.to_string());
         };

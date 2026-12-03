@@ -853,6 +853,7 @@ fn setup_text_util(ui: &App) {
     let text_util = ui.global::<TextUtil>();
     text_util.on_steady_digits(|text| radiotrope_app::text::steady_digits(&text).into());
     text_util.on_drop_last(|text| radiotrope_app::text::drop_last(&text).into());
+    text_util.on_search_name(|text, typed| radiotrope_app::text::search_name(&text, typed).into());
 }
 
 /// What the window does when a phone changes the accent or the recording

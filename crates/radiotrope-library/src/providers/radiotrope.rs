@@ -216,6 +216,9 @@ pub struct RadiotropeProvider {
     base_url: String,
     /// (list, offset) -> the cursor that continues the list there
     cursors: Mutex<HashMap<(String, usize), String>>,
+    /// The directory said it is busy (429) since this was last taken, and
+    /// for how long, if it said: see [`take_busy`](Self::take_busy)
+    busy: Mutex<Option<Option<Duration>>>,
 }
 
 impl RadiotropeProvider {
@@ -228,6 +231,7 @@ impl RadiotropeProvider {
             client: HttpClient::shared()?.with_cache(ApiCache::open_default()),
             base_url: RADIOTROPE_API_URL.to_string(),
             cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
         })
     }
 
@@ -238,6 +242,7 @@ impl RadiotropeProvider {
             client: HttpClient::new()?,
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
         })
     }
 
@@ -258,8 +263,24 @@ impl RadiotropeProvider {
     fn get_cached<T: DeserializeOwned>(&self, url: reqwest::Url, ttl: Duration) -> Result<T> {
         self.client
             .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
-                fetch_json_if_changed(self.client.inner().get(url.clone()), etag)
+                let fetched = fetch_json_if_changed(self.client.inner().get(url.clone()), etag);
+                if let Some(retry_after) = fetched.as_ref().err().and_then(AppError::busy_for) {
+                    *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry_after);
+                }
+                fetched
             })
+    }
+
+    /// Whether the directory said it is busy (HTTP 429) since this was
+    /// last asked, and for how long (its `Retry-After`), if it said.
+    ///
+    /// A busy answer is an error only when nothing is stored for the
+    /// request: an entry past its time is served in its place, as when
+    /// the directory can't be reached. A caller that sends many requests
+    /// (search as you type) asks here, to leave the directory alone for
+    /// that long either way.
+    pub fn take_busy(&self) -> Option<Option<Duration>> {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// One page of a station list, `limit` long, from where `cursor` points
@@ -489,6 +510,7 @@ impl RadiotropeProvider {
             client: HttpClient::new()?.with_cache(Some(cache)),
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
         })
     }
 }
@@ -1258,6 +1280,79 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    /// How long a list takes from the disk cache (what Search Stations
+    /// waits for when its field is emptied and the filters' list comes
+    /// back). `SAYT_BODY` is a file with an answer of `/v1/stations`:
+    ///
+    /// ```sh
+    /// SAYT_BODY=<file> cargo test --release -p radiotrope-library \
+    ///     measure_a_list_from_the_disk_cache -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_list_from_the_disk_cache() {
+        let Ok(file) = std::env::var("SAYT_BODY") else {
+            return;
+        };
+        let body = std::fs::read_to_string(file).expect("the answer");
+        let (base, seen) = serve_tagged(move |_| (200, body.clone()));
+        let cache = temp_cache("measure");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let list = || {
+            let start = std::time::Instant::now();
+            let found = provider
+                .search_filtered(&StationFilter::default(), 100, 0)
+                .unwrap();
+            (start.elapsed(), found.stations.len())
+        };
+        let (asked, stations) = list();
+        let mut times: Vec<Duration> = (0..500).map(|_| list().0).collect();
+        times.sort();
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request, then the cache");
+        println!(
+            "{stations} stations: asked for in {asked:?}; from the disk cache in {:?} \
+             (middle), {:?} (95th), {:?} (longest)",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times[times.len() - 1]
+        );
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// A busy directory (429): a list stored before is served, old as it
+    /// is, and the provider still says the directory asked to be left
+    /// alone. With nothing stored, it is the error.
+    #[test]
+    fn a_busy_directory_is_told_also_when_an_old_list_is_served() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let busy = Arc::new(AtomicBool::new(false));
+        let now = busy.clone();
+        let (base, seen) = serve_tagged(move |target| {
+            if now.load(Ordering::SeqCst) {
+                (429, "{}".into())
+            } else {
+                five_stations(target)
+            }
+        });
+        let cache = temp_cache("busy");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let first = provider.search("s", 5, 0).unwrap();
+        assert_eq!(provider.take_busy(), None);
+        make_old(&cache);
+        busy.store(true, Ordering::SeqCst);
+        // The old list, and the word that the directory is busy, once
+        let old = provider.search("s", 5, 0).unwrap();
+        assert_eq!(old.stations.len(), first.stations.len());
+        assert_eq!(provider.take_busy(), Some(None));
+        assert_eq!(provider.take_busy(), None);
+        // Nothing stored for this one: the error, and the word too
+        let e = provider.search("other", 5, 0).expect_err("an error");
+        assert_eq!(e.busy_for(), Some(None));
+        assert_eq!(provider.take_busy(), Some(None));
+        assert_eq!(*seen.lock().unwrap(), vec![200, 429, 429]);
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     /// A day-old list is asked about, not downloaded again: unchanged, it

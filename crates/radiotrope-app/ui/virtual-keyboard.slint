@@ -92,6 +92,8 @@ export component VirtualKeyboard inherits Rectangle {
     callback submitted(string);
     callback backspace();
     callback hide-requested();
+    // A key added a character to the text (not Backspace)
+    callback key-typed();
     // A swipe down over the keys puts it away too, where it can hide
 
     // Set when the text changes rather than bound to it, so Done is not
@@ -117,6 +119,7 @@ export component VirtualKeyboard inherits Rectangle {
 
     function type(key: string) {
         root.text += key;
+        root.key-typed();
         // Shift is for one letter, as on a phone
         if !root.symbols {
             root.shift = false;
