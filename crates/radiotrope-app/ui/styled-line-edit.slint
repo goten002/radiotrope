@@ -1,103 +1,152 @@
 import { Theme } from "defaults.slint";
-import { Icon } from "components.slint";
+import { IconButton, FocusRing } from "components.slint";
 
 export component StyledLineEdit inherits Rectangle {
     in property <string> placeholder-text;
+    // The field's name for screen readers (the same text as its Field
+    // label). Without one the placeholder is used.
+    in property <string> label;
+    // Must be filled in: said after the name
+    in property <bool> required: false;
     in-out property <string> text;
     in property <bool> enabled: true;
     // Show an ✕ button on the right that clears the text
     in property <bool> clearable: false;
     // The text field has keyboard focus
     out property <bool> has-focus: input.has-focus;
+    // For an on-screen keyboard (the kiosk), which types at the end: a tap
+    // on the text puts the caret at its end and raises `tapped`, rather
+    // than placing the caret or selecting. Focus by Tab or from code
+    // raises nothing.
+    in property <bool> tap-to-type: false;
     callback accepted(string);
     callback edited(string);
     callback cleared();
+    callback tapped();
 
-    property <length> margin: 10px;
+    // Where the text starts: as in the dropdowns and the read-only boxes
+    // (Address, Command), so text in a column of controls lines up
+    property <length> margin: Theme.space-12;
     property <bool> show-clear: root.clearable && root.text != "" && root.enabled;
-    // Space on the right for the text: the margin, plus the ✕ button when shown
-    property <length> right-margin: root.show-clear ? 32px : root.margin;
+    // The ✕ button: its size and its gap from the field's right edge
+    property <length> clear-size: Theme.space-24;
+    property <length> clear-inset: Theme.space-6;
+    // Space on the right of the text: the margin, or when the ✕ shows, the
+    // button and a gap before it (the text stops there, never under it)
+    property <length> right-margin: root.show-clear
+        ? root.clear-size + root.clear-inset + Theme.space-4 : root.margin;
+    // The focus came by Tab (the key is released in the field it moved to):
+    // the full focus ring shows. After a click the field only gets an
+    // accent edge.
+    property <bool> key-focus: false;
 
-    height: 36px;
+    height: Theme.control-field;
     border-radius: Theme.radius-sm;
-    background: Theme.elevated;
+    background: root.enabled ? Theme.elevated : Theme.disabled-bg;
     border-width: input.has-focus ? 1.5px : 1px;
-    border-color: input.has-focus ? Theme.accent : Theme.hairline;
+    border-color: !root.enabled ? Theme.disabled-border
+        : input.has-focus ? Theme.accent-text : Theme.field-border;
     animate border-color { duration: Theme.fast; }
+    forward-focus: input;
     clip: true;
 
-    // Placeholder, until something is typed (also while the field has focus)
+    // Placeholder, until something is typed (also while the field has
+    // focus). It starts after the caret's width, so the caret never sits
+    // on its first letter.
     if input.text == "": Text {
         text: root.placeholder-text;
         color: Theme.text-tertiary;
         font-size: Theme.font-base;
         vertical-alignment: center;
+        x: root.margin + input.text-cursor-width;
+        width: root.width - self.x - root.right-margin;
+        height: root.height;
+        // The input says it
+        accessible-role: none;
+    }
+
+    // The text's viewport, inside the margins: long text scrolls with the
+    // caret there and never runs into the margins or under the ✕
+    view := Rectangle {
         x: root.margin;
-        width: root.width - root.margin - root.right-margin;
+        width: max(0px, root.width - root.margin - root.right-margin);
         height: root.height;
-    }
+        clip: true;
 
-    input := TextInput {
-        property <length> computed-x;
+        input := TextInput {
+            // How far the text is scrolled left (0 or less)
+            property <length> scroll;
 
-        x: min(root.margin, max(root.width - root.right-margin - self.width - self.text-cursor-width,
-               self.computed-x + root.margin));
-        width: max(root.width - root.margin - root.right-margin, self.preferred-width);
-        height: root.height;
-        text <=> root.text;
-        // Greyed out while the field can't be used
-        color: root.enabled ? Theme.text-primary : Theme.disabled-text;
-        font-size: Theme.font-base;
-        vertical-alignment: center;
-        single-line: true;
-        enabled: root.enabled;
-        selection-background-color: Theme.selection-bg;
-        selection-foreground-color: Theme.selection-fg;
+            x: min(0px, max(view.width - self.width - self.text-cursor-width, self.scroll));
+            width: max(view.width, self.preferred-width);
+            height: root.height;
+            text <=> root.text;
+            // Greyed out while the field can't be used
+            color: root.enabled ? Theme.text-primary : Theme.disabled-text;
+            font-size: Theme.font-base;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            selection-background-color: Theme.selection-bg;
+            selection-foreground-color: Theme.selection-fg;
+            accessible-label: (root.label != "" ? root.label : root.placeholder-text)
+                + (root.required ? ", required" : "");
+            accessible-placeholder-text: root.placeholder-text;
 
-        cursor-position-changed(cursor-position) => {
-            if cursor-position.x + self.computed-x < root.margin {
-                self.computed-x = -cursor-position.x + root.margin;
-            } else if cursor-position.x + self.computed-x > root.width - root.margin - root.right-margin - self.text-cursor-width {
-                self.computed-x = root.width - cursor-position.x - root.margin - root.right-margin - self.text-cursor-width;
+            cursor-position-changed(cursor-position) => {
+                if cursor-position.x + self.scroll < 0px {
+                    self.scroll = -cursor-position.x;
+                } else if cursor-position.x + self.scroll > view.width - self.text-cursor-width {
+                    self.scroll = view.width - cursor-position.x - self.text-cursor-width;
+                }
             }
-        }
 
-        accepted => { root.accepted(root.text); }
-        edited => { root.edited(root.text); }
+            changed has-focus => {
+                if self.has-focus {
+                    root.ensure-visible(ScrollBehavior.instant);
+                } else {
+                    root.key-focus = false;
+                }
+            }
+            key-released(event) => {
+                if event.text == Key.Tab || event.text == Key.Backtab {
+                    root.key-focus = true;
+                }
+                return reject;
+            }
+            accepted => { root.accepted(root.text); }
+            edited => { root.edited(root.text); }
+        }
     }
 
-    // Clear button
-    if root.show-clear: Rectangle {
-        x: root.width - self.width - 6px;
-        y: (root.height - self.height) / 2;
-        width: 24px;
-        height: 24px;
-        border-radius: 12px;
-        background: clear-touch.has-hover ? Theme.menu-hover : transparent;
-        animate background { duration: Theme.fast; }
+    if root.tap-to-type && root.enabled: TouchArea {
+        // Not over the ✕, which still clears
+        width: root.show-clear ? root.width - root.clear-size - root.clear-inset : root.width;
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            root.focus-input();
+            root.tapped();
+        }
+    }
 
-        accessible-role: button;
-        accessible-label: "Clear";
-        accessible-action-default => {
+    // Draw inside the field so scrolling or clipping never hides the ring.
+    if input.has-focus && root.key-focus: FocusRing {
+        radius: root.border-radius;
+        offset: 0px;
+    }
+
+    if root.show-clear: IconButton {
+        x: root.width - self.width - root.clear-inset;
+        y: (root.height - self.height) / 2;
+        width: root.clear-size;
+        height: self.width;
+        icon-size: Theme.icon-sm;
+        icon: @image-url("icons/xmark.svg");
+        label: "Clear";
+        clicked => {
             root.text = "";
             input.focus();
             root.cleared();
-        }
-
-        clear-touch := TouchArea {
-            mouse-cursor: pointer;
-            clicked => {
-                root.text = "";
-                input.focus();
-                root.cleared();
-            }
-        }
-
-        Icon {
-            width: 10px;
-            height: 10px;
-            source: @image-url("icons/xmark.svg");
-            colorize: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
         }
     }
 

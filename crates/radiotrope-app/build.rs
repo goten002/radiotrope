@@ -3,11 +3,21 @@ use std::path::Path;
 
 fn main() {
     // `@platform/...` imports resolve to the UI for this build: the WiFi
-    // settings only exist in the Raspberry Pi (`embedded`) build.
-    let platform = if std::env::var_os("CARGO_FEATURE_EMBEDDED").is_some() {
-        "ui/platform/embedded"
-    } else {
-        "ui/platform/desktop"
+    // settings only exist in the Raspberry Pi (`embedded`) build, and the
+    // menus are in the system's menu bar only on macOS.
+    // RADIOTROPE_UI_PLATFORM=macos compiles the macOS UI on another system,
+    // to check it there (its menu bar is then drawn by Slint).
+    println!("cargo:rerun-if-env-changed=RADIOTROPE_UI_PLATFORM");
+    let platform = match std::env::var("RADIOTROPE_UI_PLATFORM").ok().as_deref() {
+        Some("macos") => "ui/platform/macos",
+        Some("desktop") => "ui/platform/desktop",
+        Some("embedded") => "ui/platform/embedded",
+        Some(other) if !other.is_empty() => {
+            panic!("RADIOTROPE_UI_PLATFORM must be desktop, embedded or macos, not {other:?}")
+        }
+        _ if std::env::var_os("CARGO_FEATURE_EMBEDDED").is_some() => "ui/platform/embedded",
+        _ if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") => "ui/platform/macos",
+        _ => "ui/platform/desktop",
     };
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let config = slint_build::CompilerConfiguration::new()
@@ -20,33 +30,38 @@ fn main() {
                 .into_iter()
                 .collect(),
         );
+    // CI sets SLINT_COMPILER_DENY_WARNINGS, which makes slint-build fail on
+    // a warning. slint-build does not tell cargo that it reads it, so a
+    // cached build would not notice the setting.
+    println!("cargo:rerun-if-env-changed=SLINT_COMPILER_DENY_WARNINGS");
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
     generate_flags();
     emit_git_info();
-    embed_windows_resources();
+    emit_update_mode();
+    radiotrope_build::windows_resources(&radiotrope_build::WindowsExe {
+        binary: "radiotrope",
+        description: "Radiotrope internet radio player",
+    });
 }
 
-/// Give the Windows exe its icon and version details (name, version,
-/// description, copyright), as shown by Explorer and Task Manager. Uses the
-/// Windows SDK's `rc.exe` for MSVC builds, `windres` for GNU builds.
-fn embed_windows_resources() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+/// Set `RADIOTROPE_UPDATES_BUILD` from `RADIOTROPE_UPDATES=off|notify|self`:
+/// what this build may do about new versions at most (src/update). Packages
+/// that a package manager updates set it to `off` or `notify`. Without it,
+/// the desktop build may update itself and the embedded build does nothing.
+fn emit_update_mode() {
+    println!("cargo:rerun-if-env-changed=RADIOTROPE_UPDATES");
+    let embedded_only = std::env::var_os("CARGO_FEATURE_EMBEDDED").is_some()
+        && std::env::var_os("CARGO_FEATURE_DESKTOP").is_none();
+    let default = if embedded_only { "off" } else { "self" };
+    let mode = match std::env::var("RADIOTROPE_UPDATES") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_ascii_lowercase(),
+        _ => default.to_string(),
+    };
+    if !["off", "notify", "self"].contains(&mode.as_str()) {
+        panic!("RADIOTROPE_UPDATES must be off, notify or self, not {mode:?}");
     }
-    let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/radiotrope.ico");
-    println!("cargo:rerun-if-changed={}", icon.display());
-
-    let mut res = winresource::WindowsResource::new();
-    res.set_icon(&icon.to_string_lossy())
-        .set("ProductName", "Radiotrope")
-        .set("FileDescription", "Radiotrope internet radio player")
-        .set("LegalCopyright", "George Alexiou, GPL-3.0-or-later")
-        .set("OriginalFilename", "radiotrope.exe");
-    if let Err(e) = res.compile() {
-        // A missing resource compiler costs the icon, not the build
-        println!("cargo:warning=no Windows icon or version details: {e}");
-    }
+    println!("cargo:rustc-env=RADIOTROPE_UPDATES_BUILD={mode}");
 }
 
 /// Set `RADIOTROPE_GIT_HASH` and `RADIOTROPE_GIT_DATE` for the About dialog.

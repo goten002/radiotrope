@@ -2,8 +2,11 @@
 //!
 //! Follows the app's controller: a station is resolved on a thread of its
 //! own so the screen keeps going, a newer play makes an older resolve
-//! stale, and events about a station that was replaced are ignored.
+//! stale, and events about a station that was replaced are ignored. Like
+//! the app, a station whose default stream doesn't connect tries its
+//! backups in turn before it shows the error.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -17,17 +20,19 @@ use radiotrope::stream::{
     ResolvedStream, StreamCancel, StreamMetadata, StreamResolver, StreamType,
 };
 
+use radiotrope_library::fallback::StreamList;
+use radiotrope_library::text::{self, status};
+
 use crate::library::{RecordFormat, Settings, Station};
 use crate::recording;
 
 /// Longest wait for a station to resolve, a little over the resolver's own
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(RESOLVE_TIMEOUT_SECS + 3);
 
-/// How long a message (a saved recording, an error) stays at the bottom
-const NOTICE_TIME: Duration = Duration::from_secs(5);
-
-/// Shown while the output device hangs on opening
-const OUTPUT_NOT_RESPONDING: &str = "Audio device not responding";
+/// How long a message (an error, a favorite added) stays at the bottom
+pub const NOTICE_TIME: Duration = Duration::from_secs(5);
+/// How long "Saved to …" stays: long enough to read the folder
+const SAVED_NOTICE_TIME: Duration = Duration::from_secs(10);
 
 /// Volume step for `+` and `-`
 pub const VOLUME_STEP: f32 = 0.05;
@@ -54,6 +59,7 @@ pub struct Notice {
     pub text: String,
     pub is_error: bool,
     shown_at: Instant,
+    lasts: Duration,
 }
 
 type Resolved = (u64, Result<ResolvedStream, String>);
@@ -62,6 +68,8 @@ pub struct Player {
     engine: Option<AudioEngine>,
     /// The station playing, or the last one played
     pub station: Option<Station>,
+    /// The station's streams, and which is tried or playing
+    streams: StreamList,
     pub phase: Phase,
     pub status: String,
     pub is_error: bool,
@@ -76,6 +84,10 @@ pub struct Player {
     pub muted: bool,
     pub recording: Option<Recording>,
     pub notice: Option<Notice>,
+    /// The recordings saved this session, printed when the player closes
+    pub saved: Vec<PathBuf>,
+    /// The status is about the sound device, not the station
+    pub output_trouble: bool,
     eq_enabled: bool,
 
     stream_id: Option<StreamId>,
@@ -97,8 +109,9 @@ impl Player {
         let player = Self {
             engine: Some(engine),
             station: None,
+            streams: StreamList::default(),
             phase: Phase::Stopped,
-            status: "Stopped".to_string(),
+            status: status::READY.to_string(),
             is_error: false,
             codec: None,
             bitrate: None,
@@ -110,6 +123,8 @@ impl Player {
             muted: settings.muted,
             recording: None,
             notice: None,
+            saved: Vec::new(),
+            output_trouble: false,
             eq_enabled: settings.eq_enabled,
             stream_id: None,
             generation: 0,
@@ -159,8 +174,32 @@ impl Player {
         self.phase != Phase::Stopped
     }
 
-    /// Play `station`, replacing what plays now
+    /// Play `station`, replacing what plays now: its default stream, and
+    /// its backups in turn if that doesn't connect
     pub fn play(&mut self, station: Station) {
+        self.streams = StreamList::new(&station.url, station.backups());
+        self.start(station);
+    }
+
+    /// Start `station` again (to catch up with live): from the stream that
+    /// last played, with every stream to try once more
+    fn restart(&mut self, station: Station) {
+        if self.streams.is_station(&station.url) {
+            self.streams.restart();
+        } else {
+            self.streams = StreamList::new(&station.url, station.backups());
+        }
+        self.start(station);
+    }
+
+    /// Which backup plays or is tried, as `stream 2 of 3`: `None` while it
+    /// is the station's default
+    pub fn backup(&self) -> Option<String> {
+        self.station.as_ref()?;
+        self.streams.backup()
+    }
+
+    fn start(&mut self, station: Station) {
         // Switching station ends the recording of the old one
         self.stop_recording();
         self.cancel_stream();
@@ -168,9 +207,9 @@ impl Player {
         self.metadata_rx = None;
         self.stream_failed = false;
 
-        self.station = Some(station.clone());
+        self.station = Some(station);
         self.phase = Phase::Resolving;
-        self.status = "Connecting".to_string();
+        self.status = status::CONNECTING.to_string();
         self.is_error = false;
         self.codec = None;
         self.bitrate = None;
@@ -179,11 +218,43 @@ impl Player {
         self.artist.clear();
         self.started_at = None;
 
+        let url = self.streams.current().to_string();
+        self.connect(url);
+    }
+
+    /// The stream being tried didn't connect: try the station's next one.
+    /// False when there is none (or the stream had played already), and
+    /// the failure is the station's.
+    fn try_next_stream(&mut self, error: &str) -> bool {
+        let failed = self.streams.current().to_string();
+        let Some(next) = self.streams.next_stream().map(str::to_string) else {
+            return false;
+        };
+        log::warn!("Stream {failed} didn't connect ({error}); trying {next}");
+        let handed_over = self.stream_id.is_some();
+        self.cancel_stream();
+        // The engine lets go of a stream it was given
+        if handed_over {
+            self.engine().stop();
+        }
+        self.metadata_rx = None;
+        self.stream_failed = false;
+        self.phase = Phase::Resolving;
+        self.set_status(status::CONNECTING, false);
+        self.codec = None;
+        self.bitrate = None;
+        self.stream_type = None;
+        self.connect(next);
+        true
+    }
+
+    /// Resolve the stream at `url` on a thread of its own, which sends the
+    /// result back
+    fn connect(&mut self, url: String) {
         let generation = self.generation;
         let cancel = StreamCancel::new();
         self.cancel = Some(cancel.clone());
         let tx = self.resolved_tx.clone();
-        let url = station.url;
         std::thread::Builder::new()
             .name("stream-resolve".into())
             .spawn(move || {
@@ -201,7 +272,11 @@ impl Player {
                     .expect("Failed to spawn stream-resolve-inner thread");
                 let result = inner_rx.recv_timeout(RESOLVE_TIMEOUT).unwrap_or_else(|_| {
                     cancel.cancel();
-                    Err(format!("No answer after {}s", RESOLVE_TIMEOUT.as_secs()))
+                    // Worded so `playback_error` reads it as a timeout
+                    Err(format!(
+                        "Stream resolution timed out after {} s",
+                        RESOLVE_TIMEOUT.as_secs()
+                    ))
                 });
                 let _ = tx.send((generation, result));
             })
@@ -216,11 +291,15 @@ impl Player {
         self.metadata_rx = None;
         self.stream_failed = false;
         self.phase = Phase::Stopped;
-        self.status = "Stopped".to_string();
+        self.status = status::STOPPED.to_string();
         self.is_error = false;
         self.started_at = None;
         self.title.clear();
         self.artist.clear();
+        // The format line is about the stream that played
+        self.codec = None;
+        self.bitrate = None;
+        self.stream_type = None;
     }
 
     /// End the station resolving or playing, and make anything still on
@@ -277,7 +356,7 @@ impl Player {
         if self
             .notice
             .as_ref()
-            .is_some_and(|n| n.shown_at.elapsed() > NOTICE_TIME)
+            .is_some_and(|n| n.shown_at.elapsed() > n.lasts)
         {
             self.notice = None;
         }
@@ -305,9 +384,14 @@ impl Player {
                 self.stream_id = Some(self.engine().play_stream(stream));
             }
             Err(e) => {
+                log::warn!("Can't resolve the station: {e}");
+                // The station's next stream may still connect
+                if self.try_next_stream(&e) {
+                    return;
+                }
                 self.cancel = None;
                 self.phase = Phase::Stopped;
-                self.status = e;
+                self.status = text::playback_error(&e);
                 self.is_error = true;
             }
         }
@@ -318,7 +402,20 @@ impl Player {
         if event.stream.is_some() && event.stream != self.stream_id {
             return;
         }
+        let about_station = event.stream.is_some();
         let event = event.event;
+
+        // A stream that fails before it plays gives way to the station's
+        // next one; the failure counts only when the last has failed too
+        match &event {
+            AudioEvent::Error(e) if about_station && self.try_next_stream(e) => return,
+            AudioEvent::NoAudioTimeout
+                if about_station && self.try_next_stream(status::NO_AUDIO) =>
+            {
+                return
+            }
+            _ => {}
+        }
 
         // The stream ended or failed: keep what was recorded
         if matches!(
@@ -332,7 +429,7 @@ impl Player {
         // live: start it again, to catch up
         if matches!(event, AudioEvent::FellBehind) {
             if let Some(station) = self.station.clone() {
-                self.play(station);
+                self.restart(station);
             }
             return;
         }
@@ -356,10 +453,17 @@ impl Player {
                 }
                 self.codec = Some(info);
                 self.started_at.get_or_insert_with(Instant::now);
-                self.set_status("Playing", false);
+                self.set_status(status::PLAYING, false);
                 self.stream_failed = false;
+                // This is the stream a restart begins with
+                self.streams.played();
             }
             AudioEvent::CodecChanged(info) => {
+                // Measured as the station plays, when it gave none (or,
+                // for HLS, only a guess from its playlist)
+                if info.bitrate.is_some() {
+                    self.bitrate = info.bitrate;
+                }
                 if let Some(codec) = &mut self.codec {
                     codec.codec_name = info.codec_name;
                 }
@@ -369,35 +473,39 @@ impl Player {
                 self.started_at = None;
                 self.cancel = None;
                 if !std::mem::take(&mut self.stream_failed) {
-                    self.set_status("Stopped", false);
+                    self.set_status(status::STOPPED, false);
                 }
             }
-            AudioEvent::Paused => self.set_status("Paused", false),
-            AudioEvent::Resumed => self.set_status("Playing", false),
+            AudioEvent::Paused => self.set_status(status::PAUSED, false),
+            AudioEvent::Resumed => self.set_status(status::PLAYING, false),
             AudioEvent::Error(e) => {
-                self.status = e;
+                log::warn!("Engine error: {e}");
+                self.status = text::playback_error(&e);
                 self.is_error = true;
                 self.stream_failed = true;
             }
             AudioEvent::Buffering(pct) => {
                 if pct < 100 {
-                    self.set_status(&format!("Buffering {pct}%"), false);
+                    self.set_status(&status::buffering(pct), false);
                 } else {
-                    self.set_status("Playing", false);
+                    self.set_status(status::PLAYING, false);
                 }
             }
-            AudioEvent::StreamStalled => self.set_status("Stalled", true),
-            AudioEvent::StreamRecovered => self.set_status("Playing", false),
+            AudioEvent::StreamStalled => self.set_status(status::WAITING_FOR_DATA, true),
+            AudioEvent::StreamRecovered => self.set_status(status::PLAYING, false),
             AudioEvent::OutputLost => {
-                self.set_status("Audio output lost, waiting for a device", true)
+                self.set_status(status::OUTPUT_LOST, true);
+                self.output_trouble = true;
             }
             AudioEvent::OutputNotResponding => {
                 self.output_hang = Some((self.status.clone(), self.is_error));
-                self.set_status(OUTPUT_NOT_RESPONDING, true);
+                self.set_status(status::OUTPUT_NOT_RESPONDING, true);
+                self.output_trouble = true;
             }
             AudioEvent::OutputResponding => {
                 if let Some((status, is_error)) = self.output_hang.take() {
-                    if self.status == OUTPUT_NOT_RESPONDING {
+                    if self.status == status::OUTPUT_NOT_RESPONDING {
+                        self.output_trouble = status == status::OUTPUT_LOST;
                         self.status = status;
                         self.is_error = is_error;
                     }
@@ -405,14 +513,14 @@ impl Player {
             }
             AudioEvent::OutputRestored => {
                 let status = match self.phase {
-                    Phase::Stopped => "Stopped",
-                    _ => "Playing",
+                    Phase::Stopped => status::STOPPED,
+                    _ => status::PLAYING,
                 };
                 self.set_status(status, false);
             }
-            AudioEvent::ProbeTimeout => self.set_status("Format not recognised", true),
+            AudioEvent::ProbeTimeout => self.set_status(status::NOT_RESPONDING, true),
             AudioEvent::NoAudioTimeout => {
-                self.set_status("No audio", true);
+                self.set_status(status::NO_AUDIO, true);
                 self.stream_failed = true;
             }
             AudioEvent::FellBehind => {}
@@ -422,13 +530,26 @@ impl Player {
     fn set_status(&mut self, status: &str, is_error: bool) {
         self.status = status.to_string();
         self.is_error = is_error;
+        // Any later status means the device is back, or no longer the news
+        self.output_trouble = false;
+    }
+
+    /// The running time is worth showing: not while the sound device is
+    /// missing, when nothing is heard
+    pub fn shows_clock(&self) -> bool {
+        self.started_at.is_some() && !self.output_trouble
     }
 
     pub fn notify(&mut self, text: impl Into<String>, is_error: bool) {
+        self.notify_for(text, is_error, NOTICE_TIME);
+    }
+
+    fn notify_for(&mut self, text: impl Into<String>, is_error: bool, lasts: Duration) {
         self.notice = Some(Notice {
             text: text.into(),
             is_error,
             shown_at: Instant::now(),
+            lasts,
         });
     }
 
@@ -453,7 +574,7 @@ impl Player {
         };
         let folder = recording::folder(settings.recording_dir.as_deref());
         if let Err(e) = recording::prepare_dir(&folder) {
-            self.notify(format!("Recording folder not available. {e}"), true);
+            self.notify(e, true);
             return;
         }
         let format = match settings.recording_format {
@@ -492,7 +613,7 @@ impl Player {
                     duration: Duration::ZERO,
                 })
             }
-            Err(e) => self.notify(format!("Could not start recording: {e}"), true),
+            Err(e) => self.notify(text::cant_start_recording(&e.to_string()), true),
         }
     }
 
@@ -523,23 +644,146 @@ impl Player {
         });
     }
 
+    /// Say which folder the recording went to (a terminal can't open it,
+    /// so the path is what the user needs), and keep its path for the exit
     fn report_saved(&mut self, status: &RecordingStatus) {
-        let name = status
+        let folder = status
             .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .parent()
+            .map(recording::display_path)
             .unwrap_or_default();
+        self.saved.push(status.path.clone());
         match &status.error {
-            Some(e) => self.notify(format!("Recording stopped: {e}. Saved {name}"), true),
-            None => self.notify(format!("Saved {name}"), false),
+            Some(e) => self.notify_for(
+                format!("Recording stopped: {e}. Saved to {folder}"),
+                true,
+                SAVED_NOTICE_TIME,
+            ),
+            None => self.notify_for(format!("Saved to {folder}"), false, SAVED_NOTICE_TIME),
         }
     }
 
-    /// Save any recording and close the engine
-    pub fn shutdown(mut self) {
+    /// Save any recording and close the engine. Returns the recordings
+    /// saved this session.
+    pub fn shutdown(mut self) -> Vec<PathBuf> {
         self.stop_recording();
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
         }
+        std::mem::take(&mut self.saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radiotrope::audio::{EngineConfig, EngineOutput};
+    use radiotrope_library::data::types::Stream;
+
+    /// A player on a silent output, so it runs on a machine with no sound
+    fn player() -> Player {
+        let engine = AudioEngine::with_config(EngineConfig {
+            output: EngineOutput::Silent { speed: 20.0 },
+            ..EngineConfig::default()
+        })
+        .expect("the engine starts");
+        Player::new(engine, &Settings::default())
+    }
+
+    /// Nothing listens on port 1, so each of these fails to connect at once
+    fn dead(name: &str) -> String {
+        format!("http://127.0.0.1:1/{name}.mp3")
+    }
+
+    /// Poll `player` until it stops, keeping which backup it said it tried
+    fn until_stopped(player: &mut Player) -> Vec<Option<String>> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut said = vec![player.backup()];
+        while player.phase != Phase::Stopped {
+            assert!(Instant::now() < deadline, "the player never gave up");
+            std::thread::sleep(Duration::from_millis(5));
+            player.poll();
+            if said.last() != Some(&player.backup()) {
+                said.push(player.backup());
+            }
+        }
+        said
+    }
+
+    #[test]
+    fn a_station_whose_default_doesnt_connect_tries_its_backups_in_turn() {
+        let mut player = player();
+        let station = Station::new("Jazz", dead("a")).with_streams(vec![
+            Stream::new(dead("a")),
+            Stream::new(dead("b")),
+            Stream::new(dead("c")),
+        ]);
+        player.play(station);
+        assert_eq!(player.backup(), None, "the default first");
+
+        let said = until_stopped(&mut player);
+        assert_eq!(
+            said,
+            [
+                None,
+                Some("stream 2 of 3".into()),
+                Some("stream 3 of 3".into())
+            ]
+        );
+        // The last one failed too: the station's error shows
+        assert!(player.is_error);
+        assert_ne!(player.status, status::CONNECTING);
+        player.shutdown();
+    }
+
+    #[test]
+    fn a_station_with_one_stream_shows_its_error_at_once() {
+        let mut player = player();
+        player.play(Station::new("Jazz", dead("a")));
+        assert_eq!(until_stopped(&mut player), [None]);
+        assert!(player.is_error);
+        player.shutdown();
+    }
+
+    /// The texts the terminal shows for engine events are the app's: each
+    /// is written in the app's controller (as a literal or by name), so a
+    /// change there that isn't made here too fails
+    #[test]
+    fn status_texts_match_the_apps() {
+        let app = include_str!("../../radiotrope-app/src/app/controller.rs");
+        let source = |text: &str| format!("\"{}\"", text.replace('\u{2026}', "\\u{2026}"));
+        for (name, text) in [
+            ("CONNECTING", status::CONNECTING),
+            ("PLAYING", status::PLAYING),
+            ("STOPPED", status::STOPPED),
+            ("PAUSED", status::PAUSED),
+            ("WAITING_FOR_DATA", status::WAITING_FOR_DATA),
+            ("OUTPUT_LOST", status::OUTPUT_LOST),
+            ("OUTPUT_NOT_RESPONDING", status::OUTPUT_NOT_RESPONDING),
+            ("NOT_RESPONDING", status::NOT_RESPONDING),
+            ("NO_AUDIO", status::NO_AUDIO),
+        ] {
+            assert!(
+                app.contains(&source(text)) || app.contains(&format!("status::{name}")),
+                "the app no longer says {text:?}"
+            );
+        }
+        assert!(app.contains("\"Buffering {}%\"") || app.contains("status::buffering"));
+        assert_eq!(status::buffering(40), "Buffering 40%");
+        assert!(
+            app.contains("\"Can't start recording: {e}\"") || app.contains("cant_start_recording")
+        );
+        assert_eq!(
+            text::cant_start_recording("disk full"),
+            "Can't start recording: disk full"
+        );
+        // The resolve timeout reads as one
+        assert_eq!(
+            text::playback_error(&format!(
+                "Stream resolution timed out after {} s",
+                RESOLVE_TIMEOUT.as_secs()
+            )),
+            "Station not responding. Try again later."
+        );
     }
 }

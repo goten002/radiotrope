@@ -1,21 +1,28 @@
 [package]
 name = "radiotrope"
-version = "0.1.0-dev"
-edition = "2021"
-rust-version = "1.92"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Internet radio engine - stream resolution, audio playback, and format probing"
-license = "GPL-3.0-or-later"
-authors = ["George Alexiou <goten002@gmail.com>"]
-repository = "https://github.com/goten002/radiotrope"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 readme = "../../README.md"
 keywords = ["radio", "audio", "streaming", "internet-radio"]
 categories = ["multimedia::audio"]
+
+[features]
+default = ["system-fdk"]
+# AAC+ (HE-AAC) by the system's libfdk-aac, loaded at run time if it is
+# installed. Without this feature there is no FDK code in the build at all,
+# and AAC plays with the built-in AAC-LC decoder.
+system-fdk = ["dep:libloading"]
 
 [dependencies]
 rodio = { workspace = true }
 symphonia = { workspace = true }
 symphonia-adapter-libopus = { workspace = true }
-symphonia-adapter-fdk-aac = { workspace = true }
 rustfft = { workspace = true }
 biquad = { workspace = true }
 mp3lame-encoder = { workspace = true }
@@ -29,13 +36,19 @@ log = { workspace = true }
 chardetng = { workspace = true }
 encoding_rs = { workspace = true }
 sys-locale = { workspace = true }
+libloading = { workspace = true, optional = true }
 
-# The proxy set in Windows' settings (elsewhere the HTTP_PROXY / HTTPS_PROXY
-# variables, which reqwest reads anyway)
-[target.'cfg(windows)'.dependencies]
+# The proxy set in Windows' settings and in macOS's System Settings
+# (elsewhere the HTTP_PROXY / HTTPS_PROXY variables, which reqwest reads
+# anyway)
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 reqwest = { workspace = true, features = ["system-proxy"] }
 
 [dev-dependencies]
 mpeg2ts = { workspace = true }
 proptest = { workspace = true }
+
+# The AAC+ tests encode their samples with FDK. Not on Windows ARM64: FDK's
+# header doesn't know MSVC's ARM64 macro and stops the build there.
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dev-dependencies]
 fdk-aac = { workspace = true }

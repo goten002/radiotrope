@@ -15,7 +15,7 @@
 //! and drops it, so the engine plays the same way (tests, headless use).
 
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ use rodio::mixer::{self, Mixer};
 use rodio::{
     CpalError, CpalErrorKind, DeviceSinkBuilder, DeviceSinkError, DeviceTrait, MixerDeviceSink,
 };
+
+use super::owner::WriteOwner;
 
 /// How often a [`SilentOutput`] takes its next buffer of audio
 const SILENT_PULL_INTERVAL: Duration = Duration::from_millis(10);
@@ -65,6 +67,38 @@ impl Output {
     }
 }
 
+/// The loudest sample a [`SilentOutput`] took since it was last asked: what
+/// a device would have played, for tests of what is heard. And how many
+/// times it has taken audio, so a test can tell silence that was played
+/// from a reading in which the output (on a busy machine) took nothing.
+#[derive(Debug, Default)]
+pub(crate) struct OutputPeak {
+    peak: AtomicU32,
+    pulls: AtomicU64,
+}
+
+impl OutputPeak {
+    /// The output took audio, `peak` its loudest sample. The peak first:
+    /// whoever sees the pull counted finds its peak here.
+    fn pulled(&self, peak: f32) {
+        if peak > 0.0 {
+            // Bits of non-negative floats are in the floats' order
+            self.peak.fetch_max(peak.to_bits(), Ordering::SeqCst);
+        }
+        self.pulls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The loudest sample since the last call, from 0
+    pub(crate) fn take(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::SeqCst))
+    }
+
+    /// How many times the output has taken audio
+    pub(crate) fn pulls(&self) -> u64 {
+        self.pulls.load(Ordering::SeqCst)
+    }
+}
+
 /// An output with no device: a thread takes the mixed audio every
 /// `SILENT_PULL_INTERVAL`, `speed` times as fast as it would play, and
 /// drops it
@@ -78,7 +112,8 @@ pub(crate) struct SilentOutput {
 }
 
 impl SilentOutput {
-    pub(crate) fn open(speed: f32) -> Result<Self, String> {
+    /// `peak` is told how loud the audio it takes is
+    pub(crate) fn open(speed: f32, peak: Arc<OutputPeak>) -> Result<Self, String> {
         let channels = NonZero::new(2).expect("non-zero");
         let sample_rate = NonZero::new(44_100).expect("non-zero");
         let (mixer, mut source) = mixer::mixer(channels, sample_rate);
@@ -91,22 +126,18 @@ impl SilentOutput {
         let thread = thread::Builder::new()
             .name("silent-output".to_string())
             .spawn(move || {
-                // Each pull on a schedule of its own, so the time spent
-                // pulling doesn't add up into lag behind real time
-                let mut next = Instant::now();
+                let mut pace = Pace::new(Instant::now());
                 while !stopped.load(Ordering::Relaxed) {
                     // An empty mixer returns None until a player joins it
+                    let mut loudest = 0.0f32;
                     for _ in 0..samples {
-                        source.next();
+                        if let Some(sample) = source.next() {
+                            loudest = loudest.max(sample.abs());
+                        }
                     }
-                    next += SILENT_PULL_INTERVAL;
-                    let now = Instant::now();
-                    match next.checked_duration_since(now) {
-                        Some(wait) => thread::sleep(wait),
-                        // Far behind (the machine was busy, or asleep):
-                        // carry on from now rather than race to catch up
-                        None if now - next > SILENT_PULL_INTERVAL * 10 => next = now,
-                        None => {}
+                    peak.pulled(loudest);
+                    if let Some(wait) = pace.pulled(Instant::now()) {
+                        thread::sleep(wait);
                     }
                 }
             })
@@ -118,6 +149,33 @@ impl SilentOutput {
             stop,
             thread: Some(thread),
         })
+    }
+}
+
+/// When a [`SilentOutput`] pulls: each pull on a schedule of its own, so
+/// the time spent pulling doesn't add up into lag behind real time
+struct Pace {
+    next: Instant,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self { next: now }
+    }
+
+    /// A pull is done at `now`: how long to wait before the next one
+    fn pulled(&mut self, now: Instant) -> Option<Duration> {
+        self.next += SILENT_PULL_INTERVAL;
+        match self.next.checked_duration_since(now) {
+            Some(wait) => Some(wait),
+            // Far behind (the machine was busy, or asleep): carry on from
+            // now rather than race to catch up
+            None if now - self.next > SILENT_PULL_INTERVAL * 10 => {
+                self.next = now;
+                None
+            }
+            None => None,
+        }
     }
 }
 
@@ -140,7 +198,8 @@ const BACKEND_ERROR_BURST: u32 = 20;
 #[derive(Clone)]
 pub(crate) struct OutputErrors {
     lost: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
+    /// The device generation that may raise `lost`: the current device's
+    generation: Arc<WriteOwner>,
     /// The device generation this stream belongs to
     mine: u64,
     /// Raised when this stream finds its device gone, current or not yet:
@@ -153,7 +212,7 @@ pub(crate) struct OutputErrors {
 }
 
 impl OutputErrors {
-    pub(crate) fn new(lost: Arc<AtomicBool>, generation: Arc<AtomicU64>, mine: u64) -> Self {
+    pub(crate) fn new(lost: Arc<AtomicBool>, generation: Arc<WriteOwner>, mine: u64) -> Self {
         Self {
             lost,
             generation,
@@ -176,14 +235,36 @@ impl OutputErrors {
     /// The stream opened: it is the current device from now on. `lost`
     /// starts as whether it has already found its device gone, so a loss
     /// reported before now isn't wiped.
+    ///
+    /// The order matters, against [`OutputErrors::report`] on the audio
+    /// thread: `lost` is cleared before `gone` is read, never written from
+    /// a `gone` read earlier. A loss reported in between was otherwise
+    /// wiped by the write (`gone` read as false, the report raising `lost`,
+    /// then false written over it), and nothing would reopen the output.
+    ///
+    /// The last device can raise `lost` no more from here on, and a raise
+    /// it is in the middle of lands before `lost` is cleared, not after:
+    /// that would have this device, just opened, taken for lost and opened
+    /// again.
     fn opened(&self) {
-        self.generation.store(self.mine, Ordering::SeqCst);
-        self.lost
-            .store(self.gone.load(Ordering::SeqCst), Ordering::SeqCst);
+        let generation = self.generation.claim();
+        debug_assert_eq!(generation, self.mine, "one open at a time");
+        self.lost.store(false, Ordering::SeqCst);
+        if self.gone.load(Ordering::SeqCst) {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 
-    /// Called by cpal on the audio thread
+    /// Called by cpal on the audio thread. Never waits.
     pub(crate) fn report(&mut self, err: CpalError) {
+        self.report_with(err, || {});
+    }
+
+    /// [`report`](Self::report), with `between` run after the check that
+    /// this is the current device and before `lost` is raised: the tests
+    /// put the engine's next open there. Nothing is left of it in `report`.
+    #[inline(always)]
+    fn report_with(&mut self, err: CpalError, between: impl FnOnce()) {
         let gone = self.is_gone(&err, Instant::now());
         if err.kind() != CpalErrorKind::Xrun
             && self
@@ -198,9 +279,10 @@ impl OutputErrors {
             // An old device's stream can still report after it was
             // replaced; a new one's, before the open has finished, is
             // taken in by `opened`
-            if self.generation.load(Ordering::SeqCst) == self.mine {
+            self.generation.write_if(self.mine, || {
+                between();
                 self.lost.store(true, Ordering::SeqCst);
-            }
+            });
         }
     }
 
@@ -260,7 +342,7 @@ fn worth_trying(devices: Devices, device: &DeviceId, last: Option<&DeviceId>) ->
 /// Opens the engine's output devices
 pub(crate) struct DeviceOutputs {
     /// Raised by each device's errors only while it is the current one
-    generation: Arc<AtomicU64>,
+    generation: Arc<WriteOwner>,
     /// The device opened last
     last: Option<DeviceId>,
 }
@@ -268,7 +350,7 @@ pub(crate) struct DeviceOutputs {
 impl DeviceOutputs {
     pub(crate) fn new() -> Self {
         Self {
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::default(),
             last: None,
         }
     }
@@ -283,7 +365,7 @@ impl DeviceOutputs {
         lost: &Arc<AtomicBool>,
         devices: Devices,
     ) -> Result<(MixerDeviceSink, Option<String>), String> {
-        let mine = self.generation.load(Ordering::SeqCst) + 1;
+        let mine = self.generation.next();
         let errors = OutputErrors::new(lost.clone(), self.generation.clone(), mine);
         let open = |device: rodio::cpal::Device| {
             let id = device.id().ok();
@@ -453,15 +535,15 @@ impl DefaultWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::owner::engine_during_write;
 
-    fn new_errors() -> (OutputErrors, Arc<AtomicBool>, Arc<AtomicU64>) {
+    /// The errors of the current device, generation 1
+    fn new_errors() -> (OutputErrors, Arc<AtomicBool>, Arc<WriteOwner>) {
         let lost = Arc::new(AtomicBool::new(false));
-        let generation = Arc::new(AtomicU64::new(1));
-        (
-            OutputErrors::new(lost.clone(), generation.clone(), 1),
-            lost,
-            generation,
-        )
+        let generation = Arc::new(WriteOwner::default());
+        let errors = OutputErrors::new(lost.clone(), generation.clone(), generation.next());
+        errors.opened();
+        (errors, lost, generation)
     }
 
     fn backend(msg: &str) -> CpalError {
@@ -527,15 +609,15 @@ mod tests {
     #[test]
     fn a_loss_in_the_first_moments_of_an_open_is_kept() {
         // The old device is generation 1, the stream being opened 2
-        let lost = Arc::new(AtomicBool::new(true));
-        let generation = Arc::new(AtomicU64::new(1));
+        let (_, lost, generation) = new_errors();
+        lost.store(true, Ordering::SeqCst);
         let errors = OutputErrors::new(lost.clone(), generation.clone(), 2).for_stream();
         let mut reporter = errors.clone();
         // The new stream reports its device gone before the open returns
         reporter.report(error(CpalErrorKind::DeviceNotAvailable));
-        assert_eq!(generation.load(Ordering::SeqCst), 1);
+        assert_eq!(generation.next(), 2);
         errors.opened();
-        assert_eq!(generation.load(Ordering::SeqCst), 2);
+        assert_eq!(generation.next(), 3);
         assert!(lost.load(Ordering::SeqCst), "the early loss was wiped");
 
         // A stream that opened fine starts with no loss, and an old
@@ -546,6 +628,29 @@ mod tests {
         assert!(!lost.load(Ordering::SeqCst));
         old.report(error(CpalErrorKind::DeviceNotAvailable));
         assert!(!lost.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn an_old_devices_loss_never_lands_on_the_device_opened_next() {
+        // The old device's stream finds it gone and checks that it is still
+        // the current one; the engine opens the next device; then the old
+        // stream raises `lost`. That used to land after the open had
+        // cleared it: the new device, which works, taken for lost and
+        // opened again.
+        let (mut old, lost, generation) = new_errors();
+        let new = OutputErrors::new(lost.clone(), generation.clone(), 2).for_stream();
+        thread::scope(|s| {
+            old.report_with(error(CpalErrorKind::DeviceNotAvailable), || {
+                engine_during_write(s, &generation, 1, || new.opened());
+            });
+        });
+        assert!(!lost.load(Ordering::SeqCst), "the new device isn't lost");
+        // And the old one can't raise it any more
+        old.report(error(CpalErrorKind::DeviceNotAvailable));
+        assert!(!lost.load(Ordering::SeqCst));
+        // The new one can
+        new.clone().report(error(CpalErrorKind::DeviceNotAvailable));
+        assert!(lost.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -574,8 +679,13 @@ mod tests {
             }
         }
 
-        let output = SilentOutput::open(1.0).unwrap();
-        // Count what it takes over half a second
+        let output = SilentOutput::open(1.0, Arc::default()).unwrap();
+        // One pull's worth at a time, 100 times a second
+        assert_eq!(output.frames, 441);
+        // Count what it takes over half a second. How close to real time
+        // it stays depends on how busy the machine is: `the_silent_outputs
+        // _pace_*` check the schedule exactly. Here, only that it isn't
+        // ahead of real time by more than the pull under way, nor far behind.
         let pulled = Arc::new(AtomicU64::new(0));
         let rate = output.sample_rate;
         output.mixer.add(Counted(pulled.clone(), rate));
@@ -585,9 +695,42 @@ mod tests {
         let secs = frames / f64::from(rate.get());
         let elapsed = start.elapsed().as_secs_f64();
         assert!(
-            (secs - elapsed).abs() < 0.05,
+            secs <= elapsed + 2.0 * SILENT_PULL_INTERVAL.as_secs_f64() && secs > elapsed / 2.0,
             "took {secs:.3} s of audio in {elapsed:.3} s"
         );
+    }
+
+    #[test]
+    fn the_silent_outputs_pace_doesnt_drift_with_the_time_spent_pulling() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut pace = Pace::new(start);
+        // Each pull takes 3 ms: the waits make up the rest of the 10 ms
+        let mut now = start;
+        for pull in 1..=100u64 {
+            now += Duration::from_millis(3);
+            let wait = pace.pulled(now).expect("on time");
+            assert_eq!(wait, Duration::from_millis(7));
+            now += wait;
+            assert_eq!(now, at(pull * 10));
+        }
+        // A pull that ran 5 ms over is made up by the next waits, not lost
+        assert_eq!(pace.pulled(at(1015)), None);
+        assert_eq!(pace.pulled(at(1016)), Some(Duration::from_millis(4)));
+    }
+
+    #[test]
+    fn the_silent_outputs_pace_starts_again_after_a_long_pause() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut pace = Pace::new(start);
+        // 100 ms behind is caught up: no waits until back on schedule
+        assert_eq!(pace.pulled(at(105)), None);
+        assert_eq!(pace.pulled(at(106)), None);
+        // More than that (asleep): carries on from now, a pull every 10 ms
+        let mut pace = Pace::new(start);
+        assert_eq!(pace.pulled(at(500)), None);
+        assert_eq!(pace.pulled(at(501)), Some(Duration::from_millis(9)));
     }
 
     /// A watch on a default the test sets
@@ -728,7 +871,7 @@ mod tests {
     #[test]
     fn a_replaced_device_can_no_longer_raise_the_flag() {
         let (mut errors, lost, generation) = new_errors();
-        generation.store(2, Ordering::SeqCst);
+        assert_eq!(generation.claim(), 2);
         errors.report(error(CpalErrorKind::DeviceNotAvailable));
         assert!(!lost.load(Ordering::SeqCst));
     }

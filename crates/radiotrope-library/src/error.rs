@@ -6,22 +6,43 @@ use radiotrope::error::RadioError;
 use thiserror::Error;
 
 /// Application error type
+///
+/// The `Display` text is what a user may read, with no "… error:" prefix.
+/// `Debug` keeps the variant and its details for the logs.
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error(transparent)]
     Engine(#[from] RadioError),
 
-    #[error("Configuration error: {0}")]
+    #[error("{0}")]
     Config(String),
 
-    #[error("Not found: {0}")]
+    #[error("{0}")]
     NotFound(String),
 
-    #[error("Image error: {0}")]
+    #[error("{0}")]
     Image(String),
 
-    #[error("Invalid response: {0}")]
+    #[error("Can't read the server's answer")]
     InvalidResponse(String),
+
+    /// The server asked us to slow down (HTTP 429), and how long to wait
+    /// when it said (`Retry-After` in seconds)
+    #[error("The server is busy")]
+    Busy {
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+impl AppError {
+    /// The server is busy (HTTP 429): how long it asked us to wait, if it
+    /// said. `None` for any other error.
+    pub fn busy_for(&self) -> Option<Option<std::time::Duration>> {
+        match self {
+            AppError::Busy { retry_after } => Some(*retry_after),
+            _ => None,
+        }
+    }
 }
 
 impl From<reqwest::Error> for AppError {
@@ -61,16 +82,13 @@ pub enum ServiceProblem {
 impl ServiceProblem {
     /// Classify an error from a request to an online service
     pub fn of(e: &AppError) -> Self {
+        if let AppError::Busy { .. } = e {
+            return Self::Busy;
+        }
         let AppError::Engine(RadioError::Network(re)) = e else {
             return Self::Other(e.to_string());
         };
-        let mut chain = String::new();
-        let mut source: Option<&dyn std::error::Error> = Some(re);
-        while let Some(s) = source {
-            chain.push_str(&s.to_string().to_lowercase());
-            chain.push('\n');
-            source = s.source();
-        }
+        let chain = radiotrope::error::error_chain(re);
         Self::classify(
             re.is_timeout(),
             re.is_connect(),
@@ -81,14 +99,6 @@ impl ServiceProblem {
     }
 
     fn classify(timeout: bool, connect: bool, status: Option<u16>, chain: &str) -> Option<Self> {
-        // Name lookup failures read differently on each system
-        const LOOKUP_FAILED: [&str; 5] = [
-            "dns error",
-            "failed to lookup address",
-            "name or service not known",
-            "temporary failure in name resolution",
-            "no such host is known",
-        ];
         if let Some(code) = status {
             return Some(match code {
                 429 => Self::Busy,
@@ -100,7 +110,7 @@ impl ServiceProblem {
         if timeout {
             return Some(Self::TimedOut);
         }
-        if LOOKUP_FAILED.iter().any(|m| chain.contains(m)) {
+        if radiotrope::error::is_lookup_failure(chain) {
             return Some(Self::Offline);
         }
         connect.then_some(Self::Unreachable)
@@ -186,9 +196,16 @@ mod tests {
     }
 
     #[test]
+    fn test_config_error_has_no_prefix() {
+        let e = super::AppError::Config("Can't read the file: x".into());
+        assert_eq!(e.to_string(), "Can't read the file: x");
+        assert!(format!("{e:?}").starts_with("Config("));
+    }
+
+    #[test]
     fn test_other_error_keeps_its_words() {
         let e = super::AppError::InvalidResponse("bad json".into());
-        assert_eq!(P::of(&e).message(), "Invalid response: bad json");
+        assert_eq!(P::of(&e).message(), "Can't read the server's answer");
     }
 
     #[test]

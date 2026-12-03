@@ -8,38 +8,138 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
-/// Get the application cache directory path
-///
-/// Uses the system cache directory:
-/// - Linux: `~/.cache/radiotrope/`
-/// - macOS: `~/Library/Caches/radiotrope/`
-/// - Windows: `C:\Users\<User>\AppData\Local\radiotrope\cache\`
+/// Files that, next to the program, turn on portable mode. Explorer hides
+/// file extensions by default, so a "portable" made from a new text file is
+/// really `portable.txt`: both count.
+pub const PORTABLE_MARKERS: [&str; 2] = ["portable", "portable.txt"];
+
+/// The folder beside the program that holds everything in portable mode
+pub const PORTABLE_DATA: &str = "data";
+
+/// Where the app keeps its files. Every place that saves something takes
+/// its folder from here, so portable mode moves all of it at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirs {
+    /// Settings, favorites, stats, schedules: what to back up
+    pub config: Option<PathBuf>,
+    /// Logos and directory answers: safe to delete
+    pub cache: Option<PathBuf>,
+    /// Files that stay on this computer: the log, the instance lock, the
+    /// agent token, paired phones. The local (not roaming) app data folder
+    /// on Windows; the config folder elsewhere.
+    pub local: Option<PathBuf>,
+    /// In portable mode, the `data` folder beside the program
+    pub portable: Option<PathBuf>,
+}
+
+/// The system's folders, before portable mode is considered
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemDirs {
+    pub config: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
+    pub local: Option<PathBuf>,
+}
+
+impl SystemDirs {
+    /// This user's folders, each with our own subfolder:
+    /// - Linux: `~/.config/radiotrope`, `~/.cache/radiotrope`, local = config
+    /// - macOS: `~/Library/Application Support/radiotrope`,
+    ///   `~/Library/Caches/radiotrope`, local = config
+    /// - Windows: `%APPDATA%\radiotrope`, `%LOCALAPPDATA%\radiotrope` for
+    ///   both the caches and the local files
+    pub fn current() -> Self {
+        let config = dirs::config_dir().map(|p| p.join(NAME));
+        #[cfg(windows)]
+        let local = dirs::data_local_dir().map(|p| p.join(NAME));
+        #[cfg(not(windows))]
+        let local = config.clone();
+        Self {
+            config,
+            cache: dirs::cache_dir().map(|p| p.join(NAME)),
+            local,
+        }
+    }
+}
+
+impl DataDirs {
+    /// The folders to use: all inside `portable` when given, the system's
+    /// otherwise
+    pub fn choose(portable: Option<&Path>, system: SystemDirs) -> Self {
+        match portable {
+            Some(root) => Self {
+                config: Some(root.join("config")),
+                cache: Some(root.join("cache")),
+                local: Some(root.join("local")),
+                portable: Some(root.to_path_buf()),
+            },
+            None => Self {
+                config: system.config,
+                cache: system.cache,
+                local: system.local,
+                portable: None,
+            },
+        }
+    }
+}
+
+/// The portable data folder for a program in `program_dir`: its `data`
+/// subfolder when a marker file sits next to the program
+pub fn portable_root_in(program_dir: &Path) -> Option<PathBuf> {
+    PORTABLE_MARKERS
+        .iter()
+        .any(|marker| program_dir.join(marker).is_file())
+        .then(|| program_dir.join(PORTABLE_DATA))
+}
+
+/// The portable data folder, when this program runs in portable mode.
+/// Only the Windows build has one: elsewhere the program sits in a shared
+/// system folder such as `/usr/bin`.
+fn portable_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let program = std::env::current_exe().ok()?;
+        portable_root_in(program.parent()?)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// This process's folders, worked out once
+pub fn data_dirs() -> &'static DataDirs {
+    static DIRS: OnceLock<DataDirs> = OnceLock::new();
+    DIRS.get_or_init(|| DataDirs::choose(portable_root().as_deref(), SystemDirs::current()))
+}
+
+/// Get the application cache directory path (see [`data_dirs`])
 pub fn cache_dir() -> Result<PathBuf> {
-    dirs::cache_dir().map(|p| p.join(NAME)).ok_or_else(|| {
-        AppError::Config(
-            "Could not determine cache directory. HOME environment variable may not be set."
-                .to_string(),
-        )
+    data_dirs().cache.clone().ok_or_else(|| {
+        AppError::Config("Can't find the cache folder. Check that HOME is set.".to_string())
     })
 }
 
 /// Ensure the cache directory exists
 pub fn ensure_cache_dir() -> Result<PathBuf> {
     let dir = cache_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| {
-        AppError::Config(format!("Failed to create cache directory {:?}: {}", dir, e))
-    })?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| AppError::Config(format!("Can't create cache directory {:?}: {}", dir, e)))?;
     Ok(dir)
 }
 
-/// Get the application config directory path
+/// Get the application config directory path (see [`data_dirs`])
 pub fn config_dir() -> Result<PathBuf> {
-    dirs::config_dir().map(|p| p.join(NAME)).ok_or_else(|| {
+    data_dirs().config.clone().ok_or_else(|| {
+        AppError::Config("Can't find the settings folder. Check that HOME is set.".to_string())
+    })
+}
+
+/// The folder for files that stay on this computer (see [`DataDirs::local`])
+pub fn local_dir() -> Result<PathBuf> {
+    data_dirs().local.clone().ok_or_else(|| {
         AppError::Config(
-            "Could not determine config directory. HOME environment variable may not be set."
-                .to_string(),
+            "Can't find the local app data folder. Check that HOME is set.".to_string(),
         )
     })
 }
@@ -67,16 +167,16 @@ pub(super) fn create_dir_if_needed(path: &Path) -> Result<()> {
         Err(e) => {
             let msg = match e.kind() {
                 ErrorKind::PermissionDenied => {
-                    format!("Permission denied: cannot create directory {:?}", path)
+                    format!("Can't create directory {:?}: permission denied", path)
                 }
                 ErrorKind::NotFound => {
                     format!(
-                        "Cannot create directory {:?}: parent path does not exist",
+                        "Can't create directory {:?}: parent path does not exist",
                         path
                     )
                 }
                 _ => {
-                    format!("Failed to create directory {:?}: {}", path, e)
+                    format!("Can't create directory {:?}: {}", path, e)
                 }
             };
             Err(AppError::Config(msg))
@@ -122,13 +222,10 @@ fn read_file(path: &Path) -> Result<Option<String>> {
         Err(e) => match e.kind() {
             ErrorKind::NotFound => Ok(None),
             ErrorKind::PermissionDenied => Err(AppError::Config(format!(
-                "Permission denied: cannot read {:?}",
+                "Can't read {:?}: permission denied",
                 path
             ))),
-            _ => Err(AppError::Config(format!(
-                "Failed to read {:?}: {}",
-                path, e
-            ))),
+            _ => Err(AppError::Config(format!("Can't read {:?}: {}", path, e))),
         },
     }
 }
@@ -197,19 +294,16 @@ fn write_file(path: &Path, content: &str) -> Result<FileStamp> {
     result.map_err(|e| {
         let msg = match e.kind() {
             ErrorKind::PermissionDenied => {
-                format!("Permission denied: cannot write to {:?}", path)
+                format!("Can't write to {:?}: permission denied", path)
             }
             ErrorKind::NotFound => {
-                format!(
-                    "Cannot write to {:?}: parent directory does not exist",
-                    path
-                )
+                format!("Can't write to {:?}: parent directory does not exist", path)
             }
             ErrorKind::ReadOnlyFilesystem => {
-                format!("Cannot write to {:?}: filesystem is read-only", path)
+                format!("Can't write to {:?}: filesystem is read-only", path)
             }
             _ => {
-                format!("Failed to write to {:?}: {}", path, e)
+                format!("Can't write to {:?}: {}", path, e)
             }
         };
         AppError::Config(msg)
@@ -278,8 +372,8 @@ fn damaged_path(path: &Path) -> PathBuf {
 fn set_aside(path: &Path) {
     let aside = damaged_path(path);
     match fs::rename(path, &aside) {
-        Ok(()) => eprintln!("{path:?} could not be read and was moved to {aside:?}"),
-        Err(e) => eprintln!("{path:?} could not be read or moved aside: {e}"),
+        Ok(()) => eprintln!("{path:?} can't be read and was moved to {aside:?}"),
+        Err(e) => eprintln!("{path:?} can't be read or moved aside: {e}"),
     }
 }
 
@@ -289,7 +383,7 @@ pub fn keep_copy(path: &Path) {
     let copy = damaged_path(path);
     match fs::copy(path, &copy) {
         Ok(_) => eprintln!("{path:?} was only partly readable; the original is kept as {copy:?}"),
-        Err(e) => eprintln!("{path:?} was only partly readable and could not be copied: {e}"),
+        Err(e) => eprintln!("{path:?} was only partly readable and can't be copied: {e}"),
     }
 }
 
@@ -307,7 +401,7 @@ pub fn parse_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 
     let data = serde_json::from_str(&content)
-        .map_err(|e| AppError::Config(format!("Failed to parse {:?}: {}", path, e)))?;
+        .map_err(|e| AppError::Config(format!("Can't parse {:?}: {}", path, e)))?;
 
     Ok(Some(data))
 }
@@ -327,10 +421,7 @@ pub fn load_from<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Some(content) if content.trim().is_empty() => None,
         Some(content) => match serde_json::from_str(&content) {
             Ok(data) => return Ok(Some(data)),
-            Err(e) => Some(AppError::Config(format!(
-                "Failed to parse {:?}: {}",
-                path, e
-            ))),
+            Err(e) => Some(AppError::Config(format!("Can't parse {:?}: {}", path, e))),
         },
     };
 
@@ -368,7 +459,7 @@ pub fn save_to_stamped<T: Serialize>(path: &Path, data: &T) -> Result<FileStamp>
     }
 
     let content = serde_json::to_string_pretty(data)
-        .map_err(|e| AppError::Config(format!("Failed to serialize data: {}", e)))?;
+        .map_err(|e| AppError::Config(format!("Can't serialize data: {}", e)))?;
 
     write_file(path, &content)
 }
@@ -381,13 +472,10 @@ pub fn delete_at(path: &Path) -> Result<()> {
             match e.kind() {
                 ErrorKind::NotFound => Ok(()), // Already gone, that's fine
                 ErrorKind::PermissionDenied => Err(AppError::Config(format!(
-                    "Permission denied: cannot delete {:?}",
+                    "Can't delete {:?}: permission denied",
                     path
                 ))),
-                _ => Err(AppError::Config(format!(
-                    "Failed to delete {:?}: {}",
-                    path, e
-                ))),
+                _ => Err(AppError::Config(format!("Can't delete {:?}: {}", path, e))),
             }
         }
     }
@@ -396,6 +484,94 @@ pub fn delete_at(path: &Path) -> Result<()> {
 /// Check if a file exists at a specific path
 pub fn exists_at(path: &Path) -> bool {
     path.exists()
+}
+
+// =============================================================================
+// Clean-up of the settings folder
+// =============================================================================
+
+/// A save's new file older than this was left by a crash between the write
+/// and the move (see [`write_file`]); no save takes this long
+const STALE_TEMP: Duration = Duration::from_secs(10 * 60);
+
+/// How many damaged copies (`<file>.bad-<time>`) are kept per file
+const DAMAGED_KEPT: usize = 3;
+
+/// Damaged copies older than this are dropped even when fewer are kept
+const DAMAGED_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Whether `name` is a save's new file: `<file>.<pid>-<n>.tmp`
+fn is_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((_, tag)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((pid, n)) = tag.split_once('-') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid) && digits(n)
+}
+
+/// `(file, unix time)` for a damaged copy named `<file>.bad-<unix time>`
+fn damaged_name(name: &str) -> Option<(&str, u64)> {
+    let (file, secs) = name.rsplit_once(".bad-")?;
+    Some((file, secs.parse().ok()?))
+}
+
+/// Remove what saves leave behind in `dir` and nobody reads again:
+/// - new files of a save that never finished (a crash between the write and
+///   the move), once older than 10 minutes
+/// - damaged copies (`<file>.bad-<time>`) beyond the three newest of each
+///   file, and any older than 90 days
+///
+/// `now` is the current time. Returns how many files were removed.
+pub fn tidy_folder(dir: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    let mut remove = |path: &Path| match fs::remove_file(path) {
+        Ok(()) => removed += 1,
+        Err(e) => eprintln!("Can't remove {path:?}: {e}"),
+    };
+    let mut damaged: std::collections::HashMap<String, Vec<(u64, PathBuf)>> =
+        std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if !is_file {
+            continue;
+        }
+        if is_temp_name(&name) {
+            let modified = entry.metadata().and_then(|m| m.modified());
+            let age = modified.map(|m| now.duration_since(m).unwrap_or_default());
+            if age.is_ok_and(|age| age > STALE_TEMP) {
+                remove(&entry.path());
+            }
+        } else if let Some((file, secs)) = damaged_name(&name) {
+            damaged
+                .entry(file.to_string())
+                .or_default()
+                .push((secs, entry.path()));
+        }
+    }
+    let now_secs = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for mut copies in damaged.into_values() {
+        copies.sort_by_key(|c| std::cmp::Reverse(c.0));
+        for (i, (secs, path)) in copies.iter().enumerate() {
+            let too_old = now_secs.saturating_sub(*secs) > DAMAGED_MAX_AGE.as_secs();
+            if i >= DAMAGED_KEPT || too_old {
+                remove(path);
+            }
+        }
+    }
+    removed
 }
 
 // =============================================================================
@@ -437,9 +613,98 @@ mod tests {
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    /// A name no other test has, in this run of the tests or in another
+    /// one going on at the same time (another checkout's, say): the
+    /// counter alone is the same in both
+    fn unique() -> String {
+        format!(
+            "{}_{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
+        )
+    }
+
     fn temp_path(name: &str) -> PathBuf {
+        temp_dir().join(format!("radiotrope_test_{}_{}.json", unique(), name))
+    }
+
+    fn system() -> SystemDirs {
+        SystemDirs {
+            config: Some(PathBuf::from("/home/u/AppData/Roaming/radiotrope")),
+            cache: Some(PathBuf::from("/home/u/AppData/Local/radiotrope")),
+            local: Some(PathBuf::from("/home/u/AppData/Local/radiotrope")),
+        }
+    }
+
+    #[test]
+    fn without_a_marker_the_system_folders_are_used() {
+        let dirs = DataDirs::choose(None, system());
+        assert_eq!(dirs.config, system().config);
+        assert_eq!(dirs.cache, system().cache);
+        assert_eq!(dirs.local, system().local);
+        assert_eq!(dirs.portable, None);
+    }
+
+    #[test]
+    fn portable_mode_keeps_everything_beside_the_program() {
+        let root = PathBuf::from("/media/stick/Radiotrope/data");
+        let dirs = DataDirs::choose(Some(&root), system());
+        assert_eq!(dirs.portable.as_deref(), Some(root.as_path()));
+        // No folder of the user's profile is left
+        for dir in [&dirs.config, &dirs.cache, &dirs.local] {
+            let dir = dir.as_ref().unwrap();
+            assert!(dir.starts_with(&root), "{dir:?}");
+            assert!(!dir.to_string_lossy().contains("AppData"), "{dir:?}");
+        }
+        // Settings, cache and local files stay apart
+        assert_ne!(dirs.config, dirs.cache);
+        assert_ne!(dirs.cache, dirs.local);
+        assert_ne!(dirs.config, dirs.local);
+    }
+
+    #[test]
+    fn portable_mode_works_without_a_home_folder() {
+        let root = PathBuf::from("/opt/radiotrope/data");
+        let dirs = DataDirs::choose(Some(&root), SystemDirs::default());
+        assert_eq!(dirs.config, Some(root.join("config")));
+        assert_eq!(dirs.cache, Some(root.join("cache")));
+        assert_eq!(dirs.local, Some(root.join("local")));
+    }
+
+    #[test]
+    fn a_marker_file_next_to_the_program_turns_on_portable_mode() {
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        temp_dir().join(format!("radiotrope_test_{}_{}.json", id, name))
+        let program_dir =
+            temp_dir().join(format!("radiotrope_portable_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&program_dir);
+        fs::create_dir_all(&program_dir).unwrap();
+
+        assert_eq!(portable_root_in(&program_dir), None);
+        // A folder of that name is not a marker
+        fs::create_dir(program_dir.join("portable")).unwrap();
+        assert_eq!(portable_root_in(&program_dir), None);
+        fs::remove_dir(program_dir.join("portable")).unwrap();
+
+        for marker in PORTABLE_MARKERS {
+            fs::write(program_dir.join(marker), b"").unwrap();
+            assert_eq!(
+                portable_root_in(&program_dir),
+                Some(program_dir.join(PORTABLE_DATA)),
+                "{marker}"
+            );
+            fs::remove_file(program_dir.join(marker)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&program_dir);
+    }
+
+    #[test]
+    fn the_paths_used_everywhere_come_from_data_dirs() {
+        let dirs = data_dirs();
+        assert_eq!(config_dir().ok(), dirs.config);
+        assert_eq!(cache_dir().ok(), dirs.cache);
+        assert_eq!(local_dir().ok(), dirs.local);
+        // The test program has no marker beside it
+        assert_eq!(dirs.portable, None);
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -529,10 +794,7 @@ mod tests {
     #[test]
     fn test_creates_parent_dirs() {
         let path = temp_dir()
-            .join(format!(
-                "radiotrope_test_{}",
-                TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
-            ))
+            .join(format!("radiotrope_test_{}", unique()))
             .join("subdir")
             .join("data.json");
 
@@ -621,10 +883,7 @@ mod tests {
 
     #[test]
     fn a_save_leaves_no_temp_files() {
-        let dir = temp_dir().join(format!(
-            "radiotrope_test_{}_tmp",
-            TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = temp_dir().join(format!("radiotrope_test_{}_tmp", unique()));
         let path = dir.join("data.json");
         save_to(&path, &data(1)).unwrap();
         save_to(&path, &data(2)).unwrap();
@@ -690,5 +949,110 @@ mod tests {
         assert_eq!(damaged_copies(&path), 1);
         assert_eq!(load_from::<TestData>(&path).unwrap(), Some(data(5)));
         cleanup(&path);
+    }
+
+    fn tidy_dir(name: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = temp_dir().join(format!(
+            "radiotrope_tidy_{}_{}_{name}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn temp_files_of_a_save_are_recognized() {
+        assert!(is_temp_name("favorites.json.1234-0.tmp"));
+        assert!(is_temp_name("settings.json.7-12.tmp"));
+        assert!(!is_temp_name("favorites.json"));
+        assert!(!is_temp_name("notes.tmp"));
+        assert!(!is_temp_name("favorites.json.x-1.tmp"));
+        assert!(!is_temp_name("favorites.json.12.tmp"));
+    }
+
+    #[test]
+    fn tidying_removes_temp_files_only_once_they_are_stale() {
+        let dir = tidy_dir("temp");
+        fs::write(dir.join("favorites.json.99-0.tmp"), "{").unwrap();
+        fs::write(dir.join("favorites.json"), "{}").unwrap();
+        fs::write(dir.join("mine.tmp"), "x").unwrap();
+
+        // A save may be writing it right now
+        assert_eq!(tidy_folder(&dir, SystemTime::now()), 0);
+        assert_eq!(names(&dir).len(), 3);
+
+        let later = SystemTime::now() + Duration::from_secs(11 * 60);
+        assert_eq!(tidy_folder(&dir, later), 1);
+        assert_eq!(names(&dir), ["favorites.json", "mine.tmp"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidying_keeps_the_three_newest_damaged_copies_of_each_file() {
+        let dir = tidy_dir("damaged");
+        let now = SystemTime::now();
+        let now_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for age_days in [1, 2, 3, 4, 5] {
+            let secs = now_secs - age_days * 24 * 60 * 60;
+            fs::write(dir.join(format!("favorites.json.bad-{secs}")), "x").unwrap();
+        }
+        let settings_secs = now_secs - 10;
+        fs::write(dir.join(format!("settings.json.bad-{settings_secs}")), "x").unwrap();
+
+        assert_eq!(tidy_folder(&dir, now), 2);
+        let day = 24 * 60 * 60;
+        let mut expected = vec![
+            format!("favorites.json.bad-{}", now_secs - day),
+            format!("favorites.json.bad-{}", now_secs - 2 * day),
+            format!("favorites.json.bad-{}", now_secs - 3 * day),
+            format!("settings.json.bad-{settings_secs}"),
+        ];
+        expected.sort();
+        assert_eq!(names(&dir), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidying_drops_damaged_copies_older_than_90_days() {
+        let dir = tidy_dir("old");
+        let now = SystemTime::now();
+        let now_secs = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let day = 24 * 60 * 60;
+        let recent = format!("stats.json.bad-{}", now_secs - 89 * day);
+        fs::write(dir.join(&recent), "x").unwrap();
+        fs::write(
+            dir.join(format!("stats.json.bad-{}", now_secs - 91 * day)),
+            "x",
+        )
+        .unwrap();
+
+        assert_eq!(tidy_folder(&dir, now), 1);
+        assert_eq!(names(&dir), [recent]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidying_a_missing_folder_does_nothing() {
+        let dir = temp_dir().join("radiotrope_tidy_no_such_folder");
+        assert_eq!(tidy_folder(&dir, SystemTime::now()), 0);
     }
 }

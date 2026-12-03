@@ -13,6 +13,7 @@ pub fn minimize(window: &slint::Window) {
 /// only flag the window as wanting attention, since they give focus only
 /// to what the user starts.
 pub fn bring_to_front(window: &slint::Window) {
+    MINIMIZED.set(false);
     window.with_winit_window(|w| {
         w.set_minimized(false);
         w.focus_window();
@@ -28,6 +29,50 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static ALT_GRAPH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONTROL_ALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the window manager had the window minimized when last asked
+    static MINIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When the window manager was last asked
+    static MINIMIZED_ASKED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    /// When the window's focus or cover last changed: it may be on its
+    /// way to or from the taskbar
+    static WINDOW_CHANGED: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+    /// Called when the user does something in the window
+    static ON_ACTIVITY: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Called when a mouse button or a finger goes down in the window
+    static ON_POINTER_PRESS: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Call `active` whenever the user does something in the window (a key, a
+/// click, the wheel, a touch) or it gets the focus: what rests while
+/// nothing happens wakes up on it. One listener; a second call replaces it.
+pub fn on_activity(active: impl Fn() + 'static) {
+    ON_ACTIVITY.with(|a| *a.borrow_mut() = Some(std::rc::Rc::new(active)));
+}
+
+/// Call `pressed` at every press of a mouse button or a finger in the
+/// window, before Slint acts on it: the focus rings are for the keyboard
+/// (`FocusMode` in component-primitives.slint), and no element sees every
+/// press. One listener; a second call replaces it.
+pub fn on_pointer_press(pressed: impl Fn() + 'static) {
+    ON_POINTER_PRESS.with(|p| *p.borrow_mut() = Some(std::rc::Rc::new(pressed)));
+}
+
+fn note_pointer_press() {
+    let pressed = ON_POINTER_PRESS.with(|p| p.borrow().clone());
+    if let Some(pressed) = pressed {
+        pressed();
+    }
+}
+
+fn note_activity() {
+    let active = ON_ACTIVITY.with(|a| a.borrow().clone());
+    if let Some(active) = active {
+        active();
+    }
 }
 
 /// Slint's public key event has no AltGr flag and can strip Ctrl+Alt from
@@ -44,6 +89,30 @@ pub fn watch_window(window: &slint::Window, new_window: impl Fn() + 'static) {
     let new_window = std::rc::Rc::new(new_window);
     window.on_winit_window_event(move |window, event| {
         use winit::event::WindowEvent;
+        match event {
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_) => note_activity(),
+            // Minimized to the taskbar or restored from it, among others:
+            // the minimized flag is read again over the next moments, not
+            // only at the next sample
+            WindowEvent::Focused(_) | WindowEvent::Occluded(_) => {
+                WINDOW_CHANGED.set(Some(std::time::Instant::now()));
+                note_activity();
+            }
+            _ => {}
+        }
+        match event {
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                ..
+            } => note_pointer_press(),
+            WindowEvent::Touch(touch) if touch.phase == winit::event::TouchPhase::Started => {
+                note_pointer_press();
+            }
+            _ => {}
+        }
         match event {
             WindowEvent::Focused(false) => {
                 FOCUS_LOST.set(Some(std::time::Instant::now()));
@@ -110,12 +179,56 @@ pub fn raise(window: &slint::Window) {
 }
 
 /// Whether the window manager has the window minimized. Windows and X11
-/// say so; Wayland never does, which counts as no.
+/// say so; Wayland never does, which counts as no. On X11 this asks the X
+/// server and waits for the answer: what runs often reads [`minimized`].
 pub fn is_minimized(window: &slint::Window) -> bool {
     window
         .with_winit_window(|w| w.is_minimized())
         .flatten()
         .unwrap_or(false)
+}
+
+/// How often the window manager is asked whether the window is minimized
+const MINIMIZED_SAMPLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ask the window manager whether the window is minimized and keep the
+/// answer for [`minimized`]
+pub fn sample_minimized(window: &slint::Window) -> bool {
+    let minimized = is_minimized(window);
+    MINIMIZED.set(minimized);
+    MINIMIZED_ASKED.set(Some(std::time::Instant::now()));
+    minimized
+}
+
+/// Keep [`minimized`] current. Called by the poll on every round; the
+/// window manager is asked once a second, and on each round for a moment
+/// after the window's focus or cover changed (minimizing and restoring
+/// both do that).
+pub fn refresh_minimized(window: &slint::Window) {
+    let now = std::time::Instant::now();
+    let recent = |at: Option<std::time::Instant>| {
+        at.is_some_and(|at| now.duration_since(at) < MINIMIZED_SAMPLE)
+    };
+    if recent(WINDOW_CHANGED.get()) || !recent(MINIMIZED_ASKED.get()) {
+        sample_minimized(window);
+    }
+}
+
+/// Whether the window was minimized when last sampled (see
+/// [`sample_minimized`]): costs nothing, for what asks every frame
+pub fn minimized() -> bool {
+    MINIMIZED.get()
+}
+
+/// A window on screen comes to the front (see [`raise`]), for a second
+/// launch or an agent. Returns false for a hidden or minimized one, which
+/// is shown the usual way instead.
+pub fn raise_shown(window: &slint::Window) -> bool {
+    if !window.is_visible() || sample_minimized(window) {
+        return false;
+    }
+    raise(window);
+    true
 }
 
 /// Hide a window the window manager has minimized. On X11 a minimized
@@ -126,6 +239,8 @@ pub fn hide_minimized(window: &slint::Window) {
     #[cfg(target_os = "linux")]
     let x11_id = x11_window(window);
     let _ = window.hide();
+    // Shown again, it isn't minimized: not hidden once more on a stale flag
+    MINIMIZED.set(false);
     #[cfg(target_os = "linux")]
     if let Some(id) = x11_id {
         withdraw_x11(id);
@@ -296,6 +411,8 @@ pub struct Corners {
 ///   see-through. That needs a compositor: every Wayland desktop has one,
 ///   on X11 one may be missing (the corners would show black), so it is
 ///   asked again on every call.
+/// - macOS rounds a window that has the system's title bar, which is the
+///   only kind the player has there; one without it would be ours to draw.
 pub fn set_corners(window: &slint::Window, custom_frame: bool, rounded: bool) -> Corners {
     #[cfg(target_os = "windows")]
     {
@@ -332,12 +449,18 @@ pub fn set_corners(window: &slint::Window, custom_frame: bool, rounded: bool) ->
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (window, custom_frame, rounded);
-        Corners {
-            available: true,
-            drawn: true,
-            hint: "",
-        }
+        let _ = (window, rounded);
+        mac_corners(custom_frame)
+    }
+}
+
+/// [`set_corners`] on macOS: the system rounds a window with its title bar
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+fn mac_corners(custom_frame: bool) -> Corners {
+    Corners {
+        available: true,
+        drawn: custom_frame,
+        hint: "",
     }
 }
 
@@ -482,4 +605,19 @@ fn platform_menu(
     _pressed: bool,
 ) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_rounds_a_window_with_its_title_bar() {
+        // The system's title bar (the only one there): nothing for us to
+        // draw, and menus and dialogs are round with the window
+        let framed = mac_corners(false);
+        assert!(framed.available && !framed.drawn);
+        // A window without it would be ours to round
+        assert!(mac_corners(true).drawn);
+    }
 }

@@ -4,6 +4,44 @@
 //
 // Components use these instead of literal values, so both themes (and the
 // accent color) apply everywhere.
+//
+// ── Colour roles ──
+// One meaning, one token, the same rule in the dark and the light theme.
+// The accent is the user's colour (any colour, white and black too), so
+// only the fill shows it as picked; graphics and text move it toward white
+// (dark theme) or black (light theme) just far enough to be seen.
+//
+//   Neutral layers
+//   surface            the list area behind the rows
+//   panel              header and bottom bar
+//   card               dialogs, menus and bubbles
+//   elevated           wells inside a layer: inputs, tracks, inset boxes
+//   logo-tile          behind a station logo or the radio in its place
+//   hairline           1px separators and the edge of every tile
+//
+//   Accent
+//   accent-fill        filled controls: Play, primary buttons, a picked
+//   (-hover, -pressed) option. The colour as picked, unless it would vanish
+//                      into the layers (white on white).
+//   on-accent          text and icons on those fills (black or white, 4.5:1)
+//   (-hover, -pressed)
+//   accent-graphic     marks that carry meaning on a layer: stars, checks,
+//                      the playing bars and row rail, spinners, the radio
+//                      in a logo tile, slider and progress fills, switches,
+//                      the visualizer, active edges. 3:1.
+//   on-accent-graphic  what is drawn on an accent-graphic fill (a knob)
+//   accent-text        accent-coloured text, and an icon that is part of
+//                      that text (a chip's dot, "Copied"). 4.5:1.
+//   accent-tint        background of the current or selected row and of
+//                      accent chips
+//   accent-tint-strong the same, hovered or highlighted
+//   accent-glow        decoration only: the glow on panels and dialogs
+//
+// accent-graphic and accent-text keep their ratio on every neutral layer,
+// hovered and pressed rows included, and on both tints over them. The
+// tints are a wash of accent-graphic, so they show for any accent.
+// `tests/theme_contrast.rs` checks that for every preset and for white and
+// near-black accents.
 
 import { Palette } from "std-widgets.slint";
 
@@ -31,6 +69,11 @@ export global Theme {
     out property <color> card: dark-mode ? #25272b : #ffffff;
     // Inputs, tracks and wells inside a card
     out property <color> elevated: dark-mode ? #1b1c1f : #f0f0f4;
+    // Behind a station logo, and behind the radio drawn where there is
+    // none: a well, like the visualizer tile at the other end of the header.
+    // Every logo tile has a hairline edge, so a logo with a white or a
+    // black background keeps its outline in either theme.
+    out property <color> logo-tile: elevated;
     // 1px borders and separators
     out property <color> hairline: dark-mode ? #ffffff14 : #00000014;
     // Backdrop behind dialogs
@@ -48,7 +91,7 @@ export global Theme {
     // ── Accent ──
     // Default accent, also what "Restore Default" goes back to
     out property <color> accent-default: #f7931e;
-    // Colours offered in the Accent Color dialog, two rows of five
+    // Colours offered in the Accent Color dialog, in one row
     out property <[color]> accent-swatches: [
         #f7931e, #ed5b00, #e62d42, #d56199, #9141ac,
         #3584e4, #2190a4, #3a944a, #c88800, #6f8396,
@@ -60,74 +103,155 @@ export global Theme {
     ];
     // The accent in use (the user's choice, saved in settings)
     in-out property <color> accent-base: accent-default;
-    out property <color> accent: accent-base;
-    out property <color> accent-hover: accent-base.darker(0.15);
-    // Accent for text and icons on surfaces: the accent itself in the dark
-    // theme and a darker one in the light theme, moved toward white (dark)
-    // or black (light) only as far as it takes to reach 4.5:1 there
-    out property <color> accent-text: readable(dark-mode ? accent-base : accent-base.darker(0.5),
-        dark-mode ? #ffffff : #000000);
-    // Text and icons on an accent fill (buttons): black or white, whichever
-    // reads better on the accent
-    out property <color> on-accent: text-on(accent-base);
-    // The play/stop icon: black on every accent and in both themes, so the
-    // button looks the same everywhere
-    out property <color> play-icon: #000000;
-    // Tints for badges, selected rows and header glows
-    out property <color> accent-soft: accent-base.with-alpha(dark-mode ? 0.16 : 0.12);
+
+    // Fill of a filled control (Play, primary buttons, a picked option):
+    // the colour as picked, a little darker under the pointer and pressed.
+    // Only a colour that would vanish into the layers (white in the light
+    // theme, black in the dark one) is moved, until its shape can be seen.
+    out property <color> accent-fill: findable(accent-base);
+    out property <color> accent-fill-hover: accent-fill.darker(0.15);
+    out property <color> accent-fill-pressed: accent-fill-hover.darker(0.1);
+    // Text and icons on those fills
+    out property <color> on-accent: text-on(accent-fill);
+    out property <color> on-accent-hover: text-on(accent-fill-hover);
+    out property <color> on-accent-pressed: text-on(accent-fill-pressed);
+    // Marks that carry meaning (stars, checks, the playing bars, the radio
+    // in a logo tile, slider fills, switches, the visualizer): the accent
+    // itself where it shows at 3:1, else moved toward white (dark theme)
+    // or black (light theme) only as far as it takes
+    out property <color> accent-graphic: showing(accent-base);
+    out property <color> on-accent-graphic: text-on(accent-graphic);
+    // Accent-coloured text, and an icon that is part of it: the same, to
+    // 4.5:1
+    out property <color> accent-text: reading(accent-base);
+    // Background of the current or selected row and of accent chips, and
+    // the stronger one while that is hovered or highlighted. A wash of
+    // accent-graphic, so it shows for a white or a black accent too.
+    out property <color> accent-tint: accent-graphic.with-alpha(dark-mode ? 0.16 : 0.12);
+    out property <color> accent-tint-strong: accent-graphic.with-alpha(dark-mode ? 0.24 : 0.18);
+    // Drawn over accent-tint it gives accent-tint-strong: for a highlight
+    // that fades in over a tint that doesn't (1 - 0.76 / 0.84, 1 - 0.82 / 0.88)
+    out property <color> accent-tint-raise: accent-graphic.with-alpha(dark-mode ? 0.095 : 0.068);
+    // Decoration: the glow on the header, the controls and dialogs
     out property <color> accent-glow: accent-base.with-alpha(dark-mode ? 0.18 : 0.14);
+
+    // Earlier names of the roles above, for the files that still use them
+    out property <color> accent: accent-fill;
+    out property <color> accent-hover: accent-fill-hover;
+    out property <color> accent-pressed: accent-fill-pressed;
+    out property <color> accent-soft: accent-tint;
 
     // ── Status ──
     out property <color> danger: dark-mode ? #ef5b5b : #d33b3b;
-    out property <color> danger-hover: danger.darker(0.15);
     out property <color> success: dark-mode ? #4cc38a : #1f9d5a;
-    // The Timer's label
-    out property <color> info: dark-mode ? #5aa9e6 : #2b78c2;
+    out property <color> warning: dark-mode ? #e6ae59 : #a16812;
+    out property <color> danger-text: dark-mode ? #ff9c9c : #8c1616;
+    out property <color> success-text: dark-mode ? #82e1ad : #11552f;
+    out property <color> warning-text: dark-mode ? #ffcf83 : #684000;
+    out property <color> neutral-text: dark-mode ? #c1c3c8 : #4d5057;
+    out property <color> danger-tint: danger.with-alpha(0.14);
+    out property <color> success-tint: success.with-alpha(0.14);
+    out property <color> warning-tint: warning.with-alpha(0.14);
+    out property <color> neutral-tint: text-secondary.with-alpha(0.14);
+    // A stronger tint for a destructive action awaiting a second press.
+    out property <color> danger-armed: danger.with-alpha(0.22);
+    out property <color> danger-pressed: danger.with-alpha(0.30);
 
     // ── Buttons ──
-    out property <color> disabled-bg: dark-mode ? #3a3c40 : #e1e2e6;
+    // Unavailable controls are quieter than enabled ones: the card's own
+    // colour in the dark theme, a faint grey in the light one, with a
+    // border at half the hairline's strength
+    out property <color> disabled-bg: dark-mode ? #25272b : #f5f5f7;
+    out property <color> disabled-border: dark-mode ? #ffffff0a : #0000000a;
     out property <color> disabled-text: dark-mode ? #7a7d83 : #a3a6ac;
 
     // ── Keyboard focus ──
-    // Ring around the control that has keyboard focus
-    out property <color> focus-ring: text-primary;
+    // Ring around the control that has keyboard focus: the accent as its
+    // marks have it, so it shows at 3:1 on every layer for any accent
+    out property <color> focus-ring: accent-graphic;
     out property <length> focus-ring-width: 2px;
-    // How far the ring sits outside the control's edge
-    out property <length> focus-ring-offset: 3px;
+    // How far the ring's outer edge sits outside the control's edge: the
+    // ring's width and a gap as wide, so it reads as a ring around the
+    // control and not as a thicker edge (a filled accent button too)
+    out property <length> focus-ring-offset: 4px;
 
     // ── Menus and hover states ──
-    out property <color> popup-bg: card;
-    out property <color> menu-hover: dark-mode ? #33363b : #ebebef;
-    out property <color> menu-bar-hover: dark-mode ? #2d3034 : #f0f0f4;
+    out property <color> popup-surface: card;
+    out property <color> popup-border: dark-mode ? #ffffff29 : #00000029;
+    out property <color> popup-shadow: dark-mode ? #00000099 : #1a1b2040;
+    out property <length> popup-shadow-blur: 12px;
+    out property <length> popup-shadow-offset: 3px;
+    out property <color> hover-bg: dark-mode ? #2d3034 : elevated;
+    out property <color> pressed-bg: dark-mode ? #33363b : #ebebef;
+    // Earlier names of accent-tint and accent-graphic
+    out property <color> selected-bg: accent-tint;
+    out property <color> selection-mark: accent-graphic;
+    // Edge of a text field or dropdown: 3:1 against the card, so the
+    // control can be found without relying on its fill
+    out property <color> field-border: dark-mode ? #75777c : #8e9096;
     out property <color> menu-text: dark-mode ? #c8c9cc : #3a3c41;
 
     // ── Visualizer ──
     // Selected text in inputs: an accent tint, not the style's own colour
-    out property <color> selection-bg: accent.with-alpha(dark-mode ? 0.4 : 0.3);
+    out property <color> selection-bg: accent-base.with-alpha(dark-mode ? 0.4 : 0.3);
     out property <color> selection-fg: text-primary;
-    out property <color> viz-bg: dark-mode ? #141517 : #f0f0f4;
+    out property <color> viz-bg: dark-mode ? #141517 : elevated;
     out property <color> viz-track: dark-mode ? #ffffff0d : #0000000d;
 
     // ── Text sizes ──
-    out property <length> font-2xs: 9px;       // equalizer scale, signal bars
-    out property <length> font-xs: 10px;       // captions and badges
-    out property <length> font-sm: 11px;       // second lines, stats, hints
+    out property <length> font-2xs: 10px;      // equalizer scale, signal bars
+    out property <length> font-xs: 11px;       // captions and badges
+    out property <length> font-sm: 12px;       // second lines, stats, hints
     out property <length> font-md: 12px;       // labels, list details
     out property <length> font-base: 13px;     // body text, menus, inputs
     out property <length> font-lg: 14px;       // buttons, section headings
     out property <length> font-xl: 15px;       // stats bubble total
-    out property <length> font-2xl: 16px;      // on-screen keyboard keys
     out property <length> font-title: 17px;    // dialog titles, stats tiles
     out property <length> font-station: 18px;  // station name in the header
     out property <length> font-hero: 22px;     // app name in About
+
+    out property <int> weight-regular: 400;
+    out property <int> weight-semibold: 600;
+    out property <length> font-timer: 34px;
+    out property <length> font-code: 44px;
+
+    // ── Layout ──
+    out property <length> space-2: 2px;
+    out property <length> space-4: 4px;
+    out property <length> space-6: 6px;
+    out property <length> space-8: 8px;
+    out property <length> space-12: 12px;
+    out property <length> space-16: 16px;
+    out property <length> space-20: 20px;
+    out property <length> space-24: 24px;
+    out property <length> icon-sm: 12px;
+    out property <length> icon-compact: 14px;
+    out property <length> icon-md: 16px;
+    out property <length> icon-lg: 20px;
+    out property <length> control-button: 34px;
+    out property <length> control-field: 36px;
+    out property <length> control-pill: 30px;
+    out property <length> control-touch: 44px;
+    out property <length> row-menu: 28px;
+    out property <length> row-dense: 48px;
+    out property <length> row-media: 56px;
+    out property <length> row-touch: 64px;
+    out property <length> dialog-padding: space-20;
+    out property <length> dialog-gap: icon-compact;
+    out property <length> viewport-inset: space-12;
 
     // ── Shape ──
     out property <length> radius-sm: 4px;
     out property <length> radius-md: 6px;
     out property <length> radius-lg: 8px;
-    // View > Rounded Corners: dialogs follow the window, square when it's off
+    // View > Window > Rounded Corners (the saved choice)
     in-out property <bool> rounded-corners: true;
-    out property <length> dialog-radius: rounded-corners ? radius-lg : 0px;
+    // The window's corners are round (set by the window from the choice,
+    // the title bar and the platform): menus, popups and dialogs follow
+    // it, square when the window is square
+    in-out property <bool> round-surfaces: true;
+    out property <length> popup-radius: round-surfaces ? radius-md : 0px;
+    out property <length> dialog-radius: round-surfaces ? radius-lg : 0px;
 
     // ── Motion ──
     out property <duration> fast: 120ms;
@@ -167,41 +291,144 @@ export global Theme {
         return contrast(#000000, fill) >= contrast(#ffffff, fill) ? #000000 : #ffffff;
     }
 
-    // Accent text reads at 4.5:1 on the lightest (dark theme) or darkest
-    // (light theme) background it sits on: an accent-tinted card or list
-    // (selected rows, dialog glow), and its own 14% tint on the panel (chips)
-    pure function reads-well(c: color) -> bool {
-        return contrast(c, accent-base.mix(dark-mode ? card : surface, dark-mode ? 0.18 : 0.14)) >= 4.5
-            && contrast(c, c.mix(panel, 0.14)) >= 4.5;
+    // `c` has `ratio`:1 where it is hardest to see, from the readable side
+    // (lighter than the layer in the dark theme, darker in the light
+    // theme). That is a pressed row, or a tint (`share` of `wash`) over
+    // the layer under tints that is closest to `c`: the card in the dark
+    // theme, a well in the light one.
+    pure function stands-out(c: color, wash: color, share: float, ratio: float) -> bool {
+        let washed = wash.mix(dark-mode ? card : elevated, share);
+        let limit = (dark-mode ? luminance(washed) >= luminance(pressed-bg)
+                               : luminance(washed) <= luminance(pressed-bg))
+            ? washed : pressed-bg;
+        return contrast(c, limit) >= ratio
+            && (dark-mode ? luminance(c) > luminance(limit) : luminance(c) < luminance(limit));
     }
 
-    // `c` if it reads well, else `c` moved toward `to` just far enough
-    // (to within 1/64 of the way, by halving the step six times)
-    pure function readable(c: color, to: color) -> color {
-        if reads-well(c) {
+    // A mark shows at 3:1, also on the strong tint (a highlighted current
+    // row), which is a wash of the mark's own colour
+    pure function shows(c: color) -> bool {
+        return stands-out(c, c, dark-mode ? 0.24 : 0.18, 3.0);
+    }
+
+    // Text reads at 4.5:1, also on the strongest tint it is on: a pressed
+    // accent chip, 26% of accent-graphic
+    pure function reads(c: color) -> bool {
+        return stands-out(c, accent-graphic, 0.26, 4.5);
+    }
+
+    // `c` if it shows, else `c` moved toward white (dark theme) or black
+    // (light theme) just far enough (to within 1/64 of the way, by halving
+    // the step six times)
+    pure function showing(c: color) -> color {
+        if shows(c) {
             return c;
         }
+        let to = dark-mode ? #ffffff : #000000;
         // `lo`: a share of `to` that is not enough; lo + step is
-        let lo1 = reads-well(c.mix(to, 0.5)) ? 0.0 : 0.5;
-        let lo2 = reads-well(c.mix(to, 1 - lo1 - 0.25)) ? lo1 : lo1 + 0.25;
-        let lo3 = reads-well(c.mix(to, 1 - lo2 - 0.125)) ? lo2 : lo2 + 0.125;
-        let lo4 = reads-well(c.mix(to, 1 - lo3 - 0.0625)) ? lo3 : lo3 + 0.0625;
-        let lo5 = reads-well(c.mix(to, 1 - lo4 - 0.03125)) ? lo4 : lo4 + 0.03125;
-        let lo6 = reads-well(c.mix(to, 1 - lo5 - 0.015625)) ? lo5 : lo5 + 0.015625;
+        let lo1 = shows(c.mix(to, 0.5)) ? 0.0 : 0.5;
+        let lo2 = shows(c.mix(to, 1 - lo1 - 0.25)) ? lo1 : lo1 + 0.25;
+        let lo3 = shows(c.mix(to, 1 - lo2 - 0.125)) ? lo2 : lo2 + 0.125;
+        let lo4 = shows(c.mix(to, 1 - lo3 - 0.0625)) ? lo3 : lo3 + 0.0625;
+        let lo5 = shows(c.mix(to, 1 - lo4 - 0.03125)) ? lo4 : lo4 + 0.03125;
+        let lo6 = shows(c.mix(to, 1 - lo5 - 0.015625)) ? lo5 : lo5 + 0.015625;
         return c.mix(to, 1 - lo6 - 0.015625);
     }
+
+    // The same search for text
+    pure function reading(c: color) -> color {
+        if reads(c) {
+            return c;
+        }
+        let to = dark-mode ? #ffffff : #000000;
+        let lo1 = reads(c.mix(to, 0.5)) ? 0.0 : 0.5;
+        let lo2 = reads(c.mix(to, 1 - lo1 - 0.25)) ? lo1 : lo1 + 0.25;
+        let lo3 = reads(c.mix(to, 1 - lo2 - 0.125)) ? lo2 : lo2 + 0.125;
+        let lo4 = reads(c.mix(to, 1 - lo3 - 0.0625)) ? lo3 : lo3 + 0.0625;
+        let lo5 = reads(c.mix(to, 1 - lo4 - 0.03125)) ? lo4 : lo4 + 0.03125;
+        let lo6 = reads(c.mix(to, 1 - lo5 - 0.015625)) ? lo5 : lo5 + 0.015625;
+        return c.mix(to, 1 - lo6 - 0.015625);
+    }
+
+    // A fill can be told from the layers it sits on at 1.5:1, lighter or
+    // darker: enough for its shape, since what is on it has its own 4.5:1
+    pure function found(c: color) -> bool {
+        return contrast(c, surface) >= 1.5 && contrast(c, card) >= 1.5 && contrast(c, elevated) >= 1.5;
+    }
+
+    // The same from the readable side only, which is where `findable` moves to
+    pure function found-ahead(c: color) -> bool {
+        let limit = dark-mode ? card : elevated;
+        return contrast(c, limit) >= 1.5
+            && (dark-mode ? luminance(c) > luminance(limit) : luminance(c) < luminance(limit));
+    }
+
+    // `c` if it can be found, else `c` moved toward white (dark theme) or
+    // black (light theme) just far enough (the same search as `showing`)
+    pure function findable(c: color) -> color {
+        if found(c) {
+            return c;
+        }
+        let to = dark-mode ? #ffffff : #000000;
+        let lo1 = found-ahead(c.mix(to, 0.5)) ? 0.0 : 0.5;
+        let lo2 = found-ahead(c.mix(to, 1 - lo1 - 0.25)) ? lo1 : lo1 + 0.25;
+        let lo3 = found-ahead(c.mix(to, 1 - lo2 - 0.125)) ? lo2 : lo2 + 0.125;
+        let lo4 = found-ahead(c.mix(to, 1 - lo3 - 0.0625)) ? lo3 : lo3 + 0.0625;
+        let lo5 = found-ahead(c.mix(to, 1 - lo4 - 0.03125)) ? lo4 : lo4 + 0.03125;
+        let lo6 = found-ahead(c.mix(to, 1 - lo5 - 0.015625)) ? lo5 : lo5 + 0.015625;
+        return c.mix(to, 1 - lo6 - 0.015625);
+    }
+
+    // WCAG foreground for a custom status color over the strongest
+    // supported status tint. Opaque color math mirrors alpha compositing.
+    public pure function status-text(tone: color) -> color {
+        let base = dark-mode ? pressed-bg : surface;
+        let opaque = tone.with-alpha(1);
+        let tint = opaque.mix(base, 0.30);
+        let limit = (dark-mode ? luminance(tint) > luminance(base) : luminance(tint) < luminance(base))
+            ? tint : base;
+        if contrast(opaque, limit) >= 4.5
+            && (dark-mode ? luminance(opaque) > luminance(limit) : luminance(opaque) < luminance(limit)) {
+            return opaque;
+        }
+        return dark-mode ? text-on(limit) : #000000;
+    }
+}
+
+// Options of the View and Tools menus that the Rust side shows, saves and
+// follows (src/view_options.rs)
+export global ViewOptions {
+    // View > Zoom, in percent: the choice, which applies at the next
+    // start, and the zoom this run started with
+    in-out property <int> zoom: 100;
+    in property <int> zoom-in-use: 100;
+    // Under the choices while another zoom than the window's is picked
+    out property <string> zoom-note: root.zoom != root.zoom-in-use
+        ? "Restart Radiotrope to apply \{root.zoom}%" : "";
+    // The percentages offered
+    out property <[int]> zoom-choices: [90, 100, 115, 130, 150];
+    // The largest of them whose smallest window fits the screen the
+    // window is on; the larger ones are greyed
+    in property <int> zoom-fits: 150;
+    // Stations > Report Play Count: off until the user allows it in its dialog
+    // (dialogs/report-plays.slint), which switching it on opens
+    in-out property <bool> report-plays: false;
+    in-out property <bool> report-plays-asking: false;
+    callback report-plays-changed(bool);
 }
 
 export global Defaults {
     // ── Main window ──
     out property <length> window-width: 800px;
     out property <length> window-height: 600px;
+    // 4:3. View > Zoom multiplies it: the zooms it would make larger than
+    // the screen are greyed (960 x 720 at 150% needs more than 1280 x 720)
     out property <length> window-min-width: 640px;
     out property <length> window-min-height: 480px;
     // Edges to grab for resizing with the app's own title bar
     out property <length> resize-border: 8px;
     // Rounded corners with the app's own title bar (Windows 11 uses its own)
-    out property <length> window-radius: 8px;
+    out property <length> window-radius: Theme.radius-lg;
 
     // ── Dialogs: card width, and height where it doesn't follow the content ──
     out property <length> dialog-width: 440px;
@@ -210,37 +437,39 @@ export global Defaults {
     out property <length> agents-width: station-browser-width;
     // Width of an ⓘ help bubble
     out property <length> info-tip-width: 280px;
-    out property <length> accent-color-width: 400px;
+    // Ten swatches side by side
+    out property <length> accent-color-width: 440px;
     // Height of the custom colour square in the Accent Color dialog
     out property <length> accent-picker-height: 120px;
-    out property <length> filter-picker-width: 360px;
+    out property <length> dialog-width-compact: 360px;
+    out property <length> filter-picker-width: dialog-width-compact;
     out property <length> filter-picker-height: 640px;
-    out property <length> edit-favorite-width: 460px;
+    out property <length> dialog-width-form: 460px;
+    // As wide as Search Stations, shrinking with the window like every
+    // dialog: its streams show codec, bitrate and a URL beside Move Up,
+    // Move Down and Remove, and its fields hold long URLs
+    out property <length> edit-favorite-width: station-browser-width;
     out property <length> equalizer-width: 580px;
-    out property <length> network-stream-width: 460px;
+    out property <length> network-stream-width: dialog-width-form;
+    out property <length> import-favorites-width: dialog-width-form;
     out property <length> recording-width: 480px;
     out property <length> remote-control-width: 520px;
-    // A paired phone's row, and the Remote Control dialog's height without
-    // its list of phones (window margin, padding, title, settings), so the
-    // list scrolls once the window is too short for all of them
-    out property <length> remote-device-height: 48px;
+    // The Remote Control dialog's height without its list of phones
+    // (window margin, padding, title, settings), so the list scrolls once
+    // the window is too short for all of them
     out property <length> remote-devices-chrome: 360px;
-    out property <length> pairing-code-width: 360px;
+    out property <length> pairing-code-width: dialog-width-compact;
     // The pairing QR code (on a white tile in the dark theme); fits the Pi's 480 px height
     out property <length> pairing-qr-size: 220px;
     out property <length> schedule-width: 560px;
     // The Scheduler's list is at least this tall (the empty box too) and
     // grows with its entries while the window has room, then scrolls
     out property <length> schedule-empty-height: 200px;
-    // The Scheduler's card around the list: title, footer, padding and
-    // the gap kept to the window's edges
-    out property <length> schedule-list-chrome: 160px;
     out property <length> sleep-timer-width: 520px;
-    // A dropdown's list rows, and how tall its list grows before it
-    // scrolls: 12 rows (the Scheduler's volumes all show), short enough
-    // for the Pi's 480 px window
-    out property <length> dropdown-row-height: 28px;
-    out property <length> dropdown-max-height: 344px;
+    // Dropdowns show at most eight rows before scrolling. Give short
+    // triggers room to show an option label and its check side by side.
+    out property <length> dropdown-max-height: 8 * Theme.row-menu + 2 * Theme.space-4;
+    out property <length> dropdown-min-popup-width: 136px;
     // The Sleep Timer's length in the middle, wide enough for "12 h 55 min"
     out property <length> sleep-readout-width: 190px;
     // The Sleep Timer's − and + step by the big step, and by the small
@@ -249,9 +478,32 @@ export global Defaults {
     out property <int> sleep-step-minutes: 5;
     out property <int> sleep-big-step-minutes: 15;
     out property <int> sleep-max-minutes: 1440;
+    // Search Stations grows with the window: 700px wide and at least
+    // 640px high (less in a smaller window), up to 960px high. A window
+    // 1100px wide or more has the side panel (248px) beside the results,
+    // in a card up to 1080px wide; with finger sizes there is no panel,
+    // and the card is 820px wide instead
     out property <length> station-browser-width: 700px;
     out property <length> station-browser-height: 640px;
-    out property <length> statistics-width: 540px;
+    out property <length> station-browser-wide-from: 1100px;
+    out property <length> station-browser-wide-width: 820px;
+    out property <length> station-browser-panel-width: 248px;
+    out property <length> station-browser-panel-card-width: 1080px;
+    out property <length> station-browser-max-height: 960px;
+    // Search as you type: the list is searched this long after the last
+    // key at the least, and on-screen taps wait longer. These are the
+    // waits of a fast typist; for a slower one the wait grows to a little
+    // more than their own gap between keys, up to 600 ms (TypingPace in
+    // text.rs), so a word is searched once and not between its letters.
+    out property <duration> search-typing-delay: 200ms;
+    out property <duration> search-typing-delay-osk: 350ms;
+    // A list on its way says so with a line over the old rows once it has
+    // taken this long; a quick answer just changes the rows
+    out property <duration> search-busy-after: 300ms;
+    out property <length> dialog-width-wide: 540px;
+    out property <length> statistics-width: dialog-width-wide;
+    out property <length> keyboard-shortcuts-width: dialog-width-wide;
+    out property <length> keyboard-shortcuts-height: 480px;
     // The volume slider in the controls bar: its track and knob (bigger
     // while hovered or dragged). Clicks and drags land anywhere in the
     // bar's height and this far past each end of the track.

@@ -34,6 +34,17 @@ const WINDOWS_RESERVED: &[&str] = &[
 /// none configured (minimal Linux images such as the Pi), then the app's
 /// data folder.
 pub fn default_dir() -> PathBuf {
+    // A snap's HOME is its own folder (~/snap/radiotrope/<revision>):
+    // recordings go to the real Music folder, which the `home` interface
+    // reaches, unless the desktop's Music folder is known and outside it
+    if let Some(home) = crate::snap::current().and_then(|snap| snap.real_home) {
+        let snap_home = dirs::home_dir();
+        return match dirs::audio_dir() {
+            Some(music) if snap_home.is_none_or(|h| !music.starts_with(h)) => music,
+            _ => home.join("Music"),
+        }
+        .join(FOLDER_NAME);
+    }
     if let Some(music) = dirs::audio_dir() {
         return music.join(FOLDER_NAME);
     }
@@ -54,11 +65,22 @@ pub fn folder(custom: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Create `dir` if needed and check that files can be written in it.
+/// Create `dir` if needed and check that files can be written in it. The
+/// error is a sentence for the user (the folder is shown beside it).
 pub fn prepare_dir(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "Can't create the recording folder: {}",
+            crate::text::io_reason(&e)
+        )
+    })?;
     let probe = dir.join(format!(".{NAME}-write-test-{}", std::process::id()));
-    fs::write(&probe, b"").map_err(|e| format!("Cannot write to {}: {e}", dir.display()))?;
+    fs::write(&probe, b"").map_err(|e| {
+        format!(
+            "Can't save files in the recording folder: {}",
+            crate::text::io_reason(&e)
+        )
+    })?;
     let _ = fs::remove_file(&probe);
     Ok(())
 }

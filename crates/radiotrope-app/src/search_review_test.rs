@@ -1,0 +1,1882 @@
+//! Search Stations end to end, in the real `App`, headless: the window's own
+//! handlers (`browse_ui`), a station directory on a local port, and the
+//! software renderer. The tests guard what the dialog does with answers
+//! that come late and with memory once it closes; the `#[ignore]`d ones at
+//! the end measure memory, speed and frame times (see `measure`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write as _};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use radiotrope_app::data::cache::ImageCache;
+use radiotrope_app::data::favorites::FavoritesManager;
+use radiotrope_app::network::browse_logos::BrowseLogos;
+use radiotrope_app::network::LogoService;
+use radiotrope_app::providers::RadiotropeProvider;
+
+use super::*;
+use crate::ui_thread::testing::Jobs;
+
+/// The directory `browse_ui` lists and the held jobs are the process's:
+/// one of these tests at a time
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// How long a test waits for the directory before it gives up
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A station directory on a local port. A search for a name finds
+/// `stations` stations called "<name> <n>"; a name that starts with "none"
+/// finds nothing.
+struct Directory {
+    base: String,
+    /// Every request seen, as "GET /v1/…"
+    requests: Arc<Mutex<Vec<String>>>,
+    /// Requests whose path and query contain the key wait this long
+    delays: Arc<Mutex<HashMap<String, Duration>>>,
+    /// Requests whose path and query contain one of these wait until it is
+    /// let go
+    held: Arc<Mutex<Vec<String>>>,
+    /// Answer 503 to everything
+    failing: Arc<AtomicBool>,
+    /// How many stations every list has
+    stations: Arc<AtomicUsize>,
+    /// Station lists answered 429 ("busy", Retry-After: 1 s) before the
+    /// directory answers again
+    busy: Arc<Mutex<usize>>,
+    /// When each station list was asked for, with its request
+    lists: Arc<Mutex<Vec<(Instant, String)>>>,
+}
+
+/// ISO codes the directory lists stations for
+const COUNTRIES: [&str; 46] = [
+    "AE", "AR", "AT", "AU", "BE", "BG", "BR", "CA", "CH", "CL", "CO", "CZ", "DE", "DK", "ES", "FI",
+    "FR", "GB", "GR", "HR", "HU", "IE", "IL", "IN", "IT", "JP", "KR", "MX", "NL", "NO", "NZ", "PL",
+    "PT", "RO", "RS", "RU", "SE", "SI", "SK", "TN", "TR", "UA", "US", "UY", "VE", "ZA",
+];
+
+/// As many genres as the real directory has
+const GENRES: usize = 273;
+
+impl Directory {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let origin = format!("http://{}", listener.local_addr().expect("its address"));
+        let directory = Self {
+            base: format!("{origin}/v1"),
+            requests: Default::default(),
+            delays: Default::default(),
+            held: Default::default(),
+            failing: Default::default(),
+            stations: Arc::new(AtomicUsize::new(2500)),
+            busy: Default::default(),
+            lists: Default::default(),
+        };
+        let (requests, delays, held, failing, stations) = (
+            directory.requests.clone(),
+            directory.delays.clone(),
+            directory.held.clone(),
+            directory.failing.clone(),
+            directory.stations.clone(),
+        );
+        let (busy, lists) = (directory.busy.clone(), directory.lists.clone());
+        let logo = Arc::new(logo_png());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (busy, lists) = (busy.clone(), lists.clone());
+                let (requests, delays, held, failing, stations, origin, logo) = (
+                    requests.clone(),
+                    delays.clone(),
+                    held.clone(),
+                    failing.clone(),
+                    stations.clone(),
+                    origin.clone(),
+                    logo.clone(),
+                );
+                // Each on its own thread: a slow answer holds up no other
+                std::thread::spawn(move || {
+                    let Ok(read) = stream.try_clone() else { return };
+                    let mut reader = BufReader::new(read);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let mut header = String::new();
+                    while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                        header.clear();
+                    }
+                    let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                    requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!("GET {target}"));
+                    let list = target.starts_with("/v1/stations");
+                    if list {
+                        lists
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((Instant::now(), target.clone()));
+                    }
+                    let too_many = list && {
+                        let mut left = busy.lock().unwrap_or_else(|e| e.into_inner());
+                        let busy = *left > 0;
+                        *left = left.saturating_sub(1);
+                        busy
+                    };
+                    if too_many {
+                        let body = r#"{"error":"rate_limited"}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n\
+                             Content-Type: application/json\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
+                    }
+                    let delay = delays
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|(key, _)| target.contains(key.as_str()))
+                        .map(|(_, delay)| *delay);
+                    if let Some(delay) = delay {
+                        std::thread::sleep(delay);
+                    }
+                    let waiting = Instant::now();
+                    while waiting.elapsed() < PATIENCE
+                        && held
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .any(|key| target.contains(key.as_str()))
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    let (status, kind, body) = if failing.load(Ordering::Relaxed) {
+                        (503, "application/json", b"{}".to_vec())
+                    } else if target.starts_with("/logo/") {
+                        (200, "image/png", logo.to_vec())
+                    } else {
+                        let total = stations.load(Ordering::Relaxed);
+                        let (status, body) = answer(&origin, &target, total);
+                        (status, "application/json", body.into_bytes())
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        directory
+    }
+
+    fn delay(&self, part: &str, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(part.to_string(), delay);
+    }
+
+    /// Requests with `part` in their path and query get no answer until
+    /// [`Self::let_go`]: a wait that no slow machine can outlast
+    fn hold(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(part.to_string());
+    }
+
+    fn let_go(&self, part: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key| key != part);
+    }
+
+    /// Answer the next `lists` station lists 429
+    fn set_busy(&self, lists: usize) {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = lists;
+    }
+
+    /// The station lists asked for since `since`, with when
+    fn lists_since(&self, since: Instant) -> Vec<(Instant, String)> {
+        self.lists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(at, _)| *at >= since)
+            .cloned()
+            .collect()
+    }
+
+    /// How many requests had `part` in their path and query
+    fn asked(&self, part: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|request| request.contains(part))
+            .count()
+    }
+}
+
+/// A logo as stations have them: bigger than a row shows it
+fn logo_png() -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(256, 256, |x, y| {
+        image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+    });
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("a PNG");
+    out
+}
+
+/// The directory's answer to a request: (status, JSON)
+fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
+    let url = reqwest::Url::parse(&format!("http://x{target}")).expect("a request target");
+    let get = |key: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+    };
+    match url.path() {
+        "/v1/stations" => {
+            let name = get("q").unwrap_or_default();
+            let total = match name.as_str() {
+                name if name.starts_with("none") => 0,
+                "few" => 3,
+                _ => total,
+            };
+            let limit: usize = get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
+            let start: usize = get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+            let end = (start + limit).min(total);
+            let label = match name.as_str() {
+                "" => "Station".to_string(),
+                // A name no row has room for
+                "long" => "The Extraordinarily Long-Named Community Radio Station \
+                           of the Northern Coastal Districts and Surrounding Islands"
+                    .to_string(),
+                _ => name.clone(),
+            };
+            let stations: Vec<String> = (start..end)
+                .map(|i| station_json(origin, &label, i))
+                .collect();
+            let next = if end < total {
+                format!("\"{end}\"")
+            } else {
+                "null".into()
+            };
+            (
+                200,
+                format!(
+                    r#"{{"stations":[{}],"total":{total},"next_cursor":{next},"snapshot":1}}"#,
+                    stations.join(",")
+                ),
+            )
+        }
+        "/v1/genres" => {
+            let items: Vec<String> = (0..GENRES)
+                .map(|i| {
+                    format!(
+                        r#"{{"slug":"genre-{i}","name":"Genre {i}","stations":{}}}"#,
+                        1000 - i
+                    )
+                })
+                .collect();
+            (200, format!(r#"{{"items":[{}]}}"#, items.join(",")))
+        }
+        "/v1/countries" => {
+            let items: Vec<String> = COUNTRIES
+                .iter()
+                .enumerate()
+                .map(|(i, code)| format!(r#"{{"code":"{code}","stations":{}}}"#, 5000 - 100 * i))
+                .collect();
+            (200, format!(r#"{{"items":[{}]}}"#, items.join(",")))
+        }
+        "/v1/languages" => (
+            200,
+            r#"{"items":[{"code":"eng","stations":9}]}"#.to_string(),
+        ),
+        "/v1/categories" => (200, r#"{"items":[]}"#.to_string()),
+        _ => (404, "{}".to_string()),
+    }
+}
+
+/// One station as the directory sends it: a logo of its own, three genres
+/// and two streams
+fn station_json(origin: &str, label: &str, i: usize) -> String {
+    let n = i + 1;
+    format!(
+        r#"{{"id":"st_{i:013}","name":"{label} {n}","country":"{country}","region":"Region {r}",
+           "city":null,"languages":["eng","deu"],"homepage":"https://station{n}.example/",
+           "geo":null,"category":{{"code":10,"name":"Pop music"}},
+           "genres":[{{"slug":"jazz","name":"Jazz"}},{{"slug":"soul","name":"Soul"}},
+                     {{"slug":"blues","name":"Blues"}}],
+           "status":"online","logo":"{origin}/logo/{n}.png","logo_source":"official",
+           "streams":[{{"url":"https://stream{n}.example/live.mp3","codec":"mp3",
+                        "bitrate_kbps":128,"hls":false,"status":"online"}},
+                      {{"url":"https://stream{n}.example/live.aac","codec":"aac",
+                        "bitrate_kbps":64,"hls":false,"status":"online"}}]}}"#,
+        country = COUNTRIES[i % COUNTRIES.len()],
+        r = i % 7,
+    )
+}
+
+/// The window with Search Stations wired as in the app, on a directory of
+/// the test's own
+struct Search {
+    ui: App,
+    window: Rc<MinimalSoftwareWindow>,
+    pixels: SharedPixelBuffer<Rgb8Pixel>,
+    time: Rc<Cell<Duration>>,
+    jobs: Jobs,
+    directory: Directory,
+    /// What the last frame drew again: the box around it, in pixels.
+    /// `None` when nothing was drawn.
+    drawn: Option<Drawn>,
+    /// The logo caches' folder, removed at the end
+    folder: std::path::PathBuf,
+    _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+/// The part of the window a frame drew again
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drawn {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    /// Pixels drawn (the parts of the box that changed)
+    pixels: u32,
+}
+
+/// What one frame cost the window's thread
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    /// The directory's answers and logos put on screen (our code)
+    jobs: Duration,
+    /// Timers, animations and change handlers
+    update: Duration,
+    /// The software renderer
+    draw: Duration,
+}
+
+impl Frame {
+    fn total(&self) -> Duration {
+        self.jobs + self.update + self.draw
+    }
+}
+
+static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The theme the window opens in ("dark" or "light")
+    static SHOT_THEME: Cell<&'static str> = const { Cell::new("dark") };
+}
+
+impl Search {
+    /// The window showing `shot` (one of the snapshot tool's), then wired
+    /// to the directory. `keep_buffer`: draw only what changed.
+    fn open(shot: &str, options: Options, keep_buffer: bool) -> Self {
+        Self::open_with(shot, options, keep_buffer, &Default::default())
+    }
+
+    /// The same, with the settings the app was started with
+    fn open_with(
+        shot: &str,
+        options: Options,
+        keep_buffer: bool,
+        settings: &radiotrope_app::data::settings::Settings,
+    ) -> Self {
+        let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let platform = HeadlessPlatform {
+            keep_buffer,
+            ..Default::default()
+        };
+        let made = platform.window.clone();
+        let time = platform.time.clone();
+        slint::platform::set_platform(Box::new(platform)).expect("no other Slint platform yet");
+        let shot = SHOTS
+            .iter()
+            .find(|candidate| candidate.name == shot)
+            .expect("the shot exists");
+        let theme = SHOT_THEME.get();
+        let Staged { ui, window, pixels } =
+            stage(&made, shot, theme, &options).expect("the screen opens");
+
+        let directory = Directory::start();
+        crate::browse_ui::use_directory(
+            RadiotropeProvider::with_base_url(&directory.base).expect("a directory client"),
+        );
+        let jobs = crate::ui_thread::testing::hold();
+        let folder = std::env::temp_dir().join(format!(
+            "radiotrope_search_review_{}_{}",
+            std::process::id(),
+            FOLDERS.fetch_add(1, Ordering::SeqCst)
+        ));
+        let cache = |name: &str| ImageCache::with_dir(folder.join(name)).expect("a cache folder");
+        let (tx, _rx) = crossbeam_channel::bounded(8);
+        let ctx = crate::context::AppContext {
+            ui: ui.as_weak(),
+            tx: crate::app::ui_sender::UiSender::new(tx),
+            state: Default::default(),
+            favorites: Arc::new(Mutex::new(FavoritesManager::new())),
+            logos: Arc::new(LogoService::with_cache(cache("favorites")).expect("a logo service")),
+        };
+        crate::browse_ui::setup(
+            &ui,
+            &ctx,
+            Arc::new(BrowseLogos::with_cache(cache("browse"))),
+            settings,
+        );
+        // The directory's own lists, not the snapshot tool's
+        crate::browse_ui::forget_filter_entries();
+        ui.set_top_countries(ModelRc::default());
+        ui.set_top_genres(ModelRc::default());
+        // Nothing of the test reaches the settings or the favorites on disk
+        ui.on_search_order_changed(|_| {});
+        ui.on_toggle_browse_favorite(|_| {});
+        ui.on_play_station(|_| {});
+        let mut search = Self {
+            ui,
+            window,
+            pixels,
+            time,
+            jobs,
+            directory,
+            drawn: None,
+            folder,
+            _one_at_a_time: one_at_a_time,
+        };
+        search.frame();
+        search
+    }
+
+    /// The default window with the dialog as it opens
+    fn open_default() -> Self {
+        let mut search = Self::open("search-popular", Options::default(), false);
+        search.search("");
+        search
+    }
+
+    /// One frame: the clock moves on, the answers waiting are shown, the
+    /// window draws what changed
+    fn frame(&mut self) -> Frame {
+        let jobs: Duration = self.jobs.run().iter().sum();
+        let after_jobs = Instant::now();
+        self.time.set(self.time.get() + Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+        let after_update = Instant::now();
+        let stride = self.pixels.width() as usize;
+        let pixels = &mut self.pixels;
+        let mut drawn = None;
+        self.window.draw_if_needed(|renderer| {
+            let region = renderer.render(pixels.make_mut_slice(), stride);
+            let (at, size) = (region.bounding_box_origin(), region.bounding_box_size());
+            drawn = Some(Drawn {
+                x: at.x,
+                y: at.y,
+                width: size.width,
+                height: size.height,
+                pixels: region
+                    .iter()
+                    .map(|(_, part)| part.width * part.height)
+                    .sum(),
+            });
+        });
+        self.drawn = drawn;
+        Frame {
+            jobs,
+            update: after_update - after_jobs,
+            draw: after_update.elapsed(),
+        }
+    }
+
+    /// Frames until `done`, waiting for the directory in between. The
+    /// frames drawn.
+    fn frames_until(&mut self, what: &str, done: impl Fn(&App) -> bool) -> Vec<Frame> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut frames = vec![self.frame()];
+        while !done(&self.ui) {
+            assert!(Instant::now() < deadline, "waited too long for {what}");
+            let job = self.jobs.run_next(Duration::from_millis(5));
+            let mut frame = self.frame();
+            frame.jobs += job.unwrap_or_default();
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// Frames for `time` of the wall clock, with what comes meanwhile
+    fn frames_for(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            self.jobs.run_next(Duration::from_millis(5));
+            self.frame();
+        }
+    }
+
+    /// Frames for `time`, with the window's clock moving as the wall
+    /// clock does (the dialog's waits and the search thread's agree)
+    fn frames_in_real_time(&mut self, time: Duration) {
+        let until = Instant::now() + time;
+        let mut last = Instant::now();
+        loop {
+            self.jobs.run_next(Duration::from_millis(4));
+            let now = Instant::now();
+            self.time.set(self.time.get() + (now - last));
+            last = now;
+            slint::platform::update_timers_and_animations();
+            if now >= until {
+                break;
+            }
+        }
+    }
+
+    /// Type `text` into the search field, a key at a time
+    fn type_slowly(&mut self, text: &str, gap: Duration) {
+        for c in text.chars() {
+            type_text(&self.ui, &c.to_string());
+            self.frames_in_real_time(gap);
+        }
+    }
+
+    /// Search for `name` as the dialog does, and wait for the first page
+    fn search(&mut self, name: &str) -> Vec<Frame> {
+        self.ui
+            .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
+        self.frames_until("the first page", |ui| !ui.get_search_loading())
+    }
+
+    /// Ask for the next page as the list does near its end, and wait for it
+    fn next_page(&mut self) -> Vec<Frame> {
+        assert!(self.ui.get_has_more(), "the list has a next page");
+        self.ui.set_search_loading_more(true);
+        self.ui.invoke_load_more_stations();
+        self.frames_until("the next page", |ui| !ui.get_search_loading_more())
+    }
+
+    /// Wait until the rows on screen have their logos
+    fn logos_shown(&mut self) {
+        self.frames_until("the logos", |ui| {
+            let first = ui.get_browse_visible_first().max(0) as usize;
+            let count = ui.get_browse_visible_count().max(0) as usize;
+            let logos = ui.get_browse_logos();
+            (first..first + count)
+                .all(|row| logos.row_data(row).is_none_or(|logo| logo.size().width > 0))
+        });
+    }
+
+    fn rows(&self) -> usize {
+        self.ui.get_search_results().row_count()
+    }
+
+    fn first_name(&self) -> String {
+        self.ui
+            .get_search_results()
+            .row_data(0)
+            .map(|row| row.name.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Rows of the list that hold a decoded logo
+    fn logos_held(&self) -> usize {
+        self.ui
+            .get_browse_logos()
+            .iter()
+            .filter(|logo| logo.size().width > 0)
+            .count()
+    }
+
+    /// Esc, and the frames of the fade-out
+    fn close(&mut self) {
+        press(&self.ui, Key::Escape);
+        for _ in 0..12 {
+            self.frame();
+        }
+        assert!(!self.ui.get_dialog_open(), "Esc closed the dialog");
+    }
+
+    /// Open it again, as the menu and the shortcut do
+    fn reopen(&mut self) {
+        self.ui.invoke_open_search();
+        self.frame();
+    }
+
+    /// Turn the wheel over the results
+    fn wheel(&mut self, delta: f32) {
+        let size = self
+            .ui
+            .window()
+            .size()
+            .to_logical(self.ui.window().scale_factor());
+        let position = slint::LogicalPosition::new(size.width * 0.6, size.height * 0.62);
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        self.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y: delta,
+            });
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+#[test]
+fn a_new_search_wins_over_an_older_one_that_answers_later() {
+    let mut search = Search::open_default();
+    assert_eq!(search.first_name(), "Station 1");
+    search.directory.delay("q=slow", Duration::from_millis(400));
+
+    // The slow one is asked first and answers last
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    assert_eq!(search.first_name(), "Station 1", "the old list stays");
+    assert!(search.ui.get_search_loading());
+    // Sent once the search thread may (its requests are spaced out)
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("q=slow") == 0 {
+        assert!(Instant::now() < deadline, "waited too long for the request");
+        search.frames_in_real_time(Duration::from_millis(10));
+    }
+    search.search("fast");
+    assert_eq!(search.first_name(), "fast 1");
+    assert_eq!(search.directory.asked("q=slow"), 1);
+
+    search.frames_for(Duration::from_millis(700));
+    assert_eq!(search.first_name(), "fast 1", "the late answer is dropped");
+    assert_eq!(search.rows(), 100);
+    assert!(!search.ui.get_search_loading());
+    assert_eq!(search.ui.get_search_error(), "");
+}
+
+#[test]
+fn a_new_search_drops_the_next_page_of_the_old_list() {
+    let mut search = Search::open_default();
+    search
+        .directory
+        .delay("cursor=100", Duration::from_millis(400));
+    // The old list's second page is on its way
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.frame();
+
+    search.search("fast");
+    search.frames_for(Duration::from_millis(700));
+    assert_eq!(search.rows(), 100, "the old list's page is not added");
+    assert!((0..100).all(|row| {
+        search
+            .ui
+            .get_search_results()
+            .row_data(row)
+            .is_some_and(|station| station.name.starts_with("fast "))
+    }));
+    assert!(!search.ui.get_search_loading_more());
+
+    // And the new list pages on from its own first page
+    search.directory.delay("cursor=100", Duration::ZERO);
+    search.next_page();
+    assert_eq!(search.rows(), 200);
+    let last = search.ui.get_search_results().row_data(199);
+    assert_eq!(last.map(|station| station.name), Some("fast 200".into()));
+}
+
+#[test]
+fn the_next_page_is_added_to_the_list_on_screen() {
+    let mut search = Search::open_default();
+    let (list, logos) = (search.ui.get_search_results(), search.ui.get_browse_logos());
+    search.logos_shown();
+    let held = search.logos_held();
+    assert!(held > 0, "the rows on screen have their logos");
+
+    search.next_page();
+    assert_eq!(search.rows(), 200);
+    // The same lists, longer: the rows on screen are not made again
+    assert!(search.ui.get_search_results() == list);
+    assert!(search.ui.get_browse_logos() == logos);
+    assert_eq!(search.ui.get_browse_logos().row_count(), 200);
+    assert!(search.logos_held() >= held, "and keep their logos");
+}
+
+#[test]
+fn closing_lets_go_of_the_logos_and_of_a_long_list() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+
+    // A list of a few pages is there again when the dialog opens
+    search.close();
+    assert_eq!(search.logos_held(), 0, "no logo is held while closed");
+    assert_eq!(search.rows(), 200);
+    search.reopen();
+    search.logos_shown();
+
+    // Of a long one the first three pages stay, with the rest to ask for
+    for _ in 0..3 {
+        search.next_page();
+    }
+    assert_eq!(search.rows(), 500);
+    // Its next page is on its way as the dialog closes
+    search
+        .directory
+        .delay("cursor=500", Duration::from_millis(300));
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    assert_eq!(search.rows(), 300);
+    assert_eq!(search.ui.get_browse_logos().row_count(), 300);
+    assert!(search.ui.get_has_more());
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.ui.get_browse_scroll(), 0.0);
+    search.frames_for(Duration::from_millis(600));
+    assert_eq!(search.rows(), 300, "the late page is not added to it");
+    assert_eq!(search.logos_held(), 0, "and no logo is loaded for it");
+
+    search.reopen();
+    assert_eq!(search.first_name(), "Station 1");
+    search.next_page();
+    assert_eq!(search.rows(), 400);
+    let last = search.ui.get_search_results().row_data(399);
+    assert_eq!(last.map(|station| station.name), Some("Station 400".into()));
+}
+
+#[test]
+fn the_countries_and_genres_are_asked_for_once() {
+    let mut search = Search::open_default();
+    // A list opens while the side panel asks for its picks
+    search.ui.set_filter_kind("country".into());
+    search.ui.invoke_load_filter_entries("country".into());
+    search.ui.invoke_load_top_filters();
+    assert!(search.ui.get_filter_entries_loading());
+    assert!(search.ui.get_top_filters_loading());
+    search.frames_until("the lists", |ui| {
+        !ui.get_filter_entries_loading() && !ui.get_top_filters_loading()
+    });
+    assert_eq!(search.ui.get_filter_entries().row_count(), COUNTRIES.len());
+    assert_eq!(search.ui.get_top_countries().row_count(), 5);
+    assert_eq!(search.ui.get_top_genres().row_count(), 5);
+    assert_eq!(search.directory.asked("/v1/genres"), 1);
+    assert_eq!(search.directory.asked("/v1/countries"), 1);
+
+    // Opened again: they show at once, and nothing is asked
+    for kind in ["genre", "country", "genre"] {
+        search.ui.set_filter_kind(kind.into());
+        search.ui.invoke_load_filter_entries(kind.into());
+        assert!(!search.ui.get_filter_entries_loading());
+        search.frames_for(Duration::from_millis(50));
+    }
+    assert_eq!(search.ui.get_filter_entries().row_count(), GENRES);
+    search.ui.invoke_load_top_filters();
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(search.directory.asked("/v1/genres"), 1);
+    assert_eq!(search.directory.asked("/v1/countries"), 1);
+}
+
+#[test]
+fn esc_closes_the_dialog_while_the_directory_is_slow() {
+    let mut search = Search::open_default();
+    search.directory.delay("q=slow", Duration::from_millis(300));
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    assert!(search.ui.get_search_loading());
+    search.close();
+
+    // The answer comes to a closed dialog, which stays closed
+    search.frames_for(Duration::from_millis(600));
+    assert!(!search.ui.get_dialog_open());
+    assert!(!search.ui.get_search_loading());
+    assert_eq!(search.first_name(), "slow 1");
+}
+
+#[test]
+fn a_directory_that_fails_says_so_and_a_retry_recovers() {
+    let mut search = Search::open_default();
+    search.directory.failing.store(true, Ordering::Relaxed);
+    search.ui.set_browse_query("jazz".into());
+    search.search("jazz");
+    assert_eq!(search.rows(), 0);
+    assert_ne!(search.ui.get_search_error(), "");
+    assert!(
+        search.ui.get_search_retry_in() > 0,
+        "it is tried again by itself"
+    );
+    // Esc still closes it
+    search.close();
+    // Opened again with nothing listed, it asks again, and fails again
+    search.reopen();
+    search.frames_until("the next failure", |ui| !ui.get_search_loading());
+    assert_ne!(search.ui.get_search_error(), "");
+
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.ui.invoke_retry_browse();
+    search.frames_until("the retry", |ui| !ui.get_search_loading());
+    assert_eq!(search.ui.get_search_error(), "");
+    assert_eq!(search.first_name(), "jazz 1");
+
+    // A next page that fails keeps the list, and the retry adds the page
+    search.directory.failing.store(true, Ordering::Relaxed);
+    search.next_page();
+    assert_eq!(search.rows(), 100);
+    assert_ne!(search.ui.get_search_error(), "");
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.ui.invoke_retry_browse();
+    search.frames_until("the page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.ui.get_search_error(), "");
+}
+
+#[test]
+fn nothing_found_and_a_short_list_end_the_list() {
+    let mut search = Search::open_default();
+    search.search("none");
+    assert_eq!(search.rows(), 0);
+    assert!(!search.ui.get_has_more());
+    assert_eq!(search.ui.get_search_error(), "");
+    search.search("few");
+    assert_eq!(search.rows(), 3);
+    assert!(!search.ui.get_has_more());
+}
+
+#[test]
+fn the_list_stays_with_its_focus_until_the_new_one_comes() {
+    let mut search = Search::open_default();
+    search.directory.hold("q=slow");
+    // Into the list with the keyboard, and down it
+    for _ in 0..4 {
+        press(&search.ui, Key::DownArrow);
+        search.frame();
+    }
+    assert!(search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), 3);
+
+    search
+        .ui
+        .invoke_search_stations("slow".into(), "".into(), "".into(), "popular".into());
+    for _ in 0..5 {
+        search.frame();
+    }
+    assert_eq!(search.rows(), 100, "the rows stay while it loads");
+    assert_eq!(search.first_name(), "Station 1");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
+    assert!(search.ui.get_browse_list_focused(), "and so does the focus");
+    assert_eq!(search.ui.get_browse_active_row(), 3);
+    assert!(!search.ui.get_browse_reload_hint(), "no line yet");
+    // The end of the old list asks for no page of the new one
+    press(&search.ui, Key::End);
+    search.frame();
+    assert_eq!(search.ui.get_browse_active_row(), 99);
+    assert!(!search.ui.get_search_loading_more());
+    // It takes a while: the line shows
+    for _ in 0..20 {
+        search.frame();
+    }
+    assert!(search.ui.get_search_loading(), "still on its way");
+    assert!(search.ui.get_browse_reload_hint());
+
+    search.directory.let_go("q=slow");
+    search.frames_until("the new list", |ui| !ui.get_search_loading());
+    search.frame();
+    assert_eq!(search.first_name(), "slow 1");
+    assert_eq!(search.directory.asked("cursor="), 0);
+    assert_eq!(search.ui.get_browse_scroll(), 0.0, "from its top");
+    assert!(search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), 0);
+    assert!(!search.ui.get_browse_reload_hint());
+    // The keys still move in it
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    assert_eq!(search.ui.get_browse_active_row(), 1);
+    search.close();
+}
+
+#[test]
+fn a_list_that_goes_gives_its_focus_to_the_search_field() {
+    let mut search = Search::open_default();
+    for query in ["none", "failing"] {
+        search.search("");
+        assert_eq!(search.rows(), 100);
+        press(&search.ui, Key::DownArrow);
+        search.frame();
+        assert!(search.ui.get_browse_list_focused());
+
+        search
+            .directory
+            .failing
+            .store(query == "failing", Ordering::Relaxed);
+        search.search(query);
+        search.frame();
+        assert_eq!(search.rows(), 0, "{query}: nothing to list");
+        assert_eq!(search.ui.get_browse_count(), "");
+        assert!(!search.ui.get_browse_list_focused());
+        assert_eq!(search.ui.get_browse_active_row(), -1);
+        // The search field has it: what is typed there is searched for,
+        // and Esc closes
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: "z".into() });
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: "z".into() });
+        search.frame();
+        search.directory.failing.store(false, Ordering::Relaxed);
+        let before = search.directory.asked("q=z");
+        press(&search.ui, Key::Return);
+        search.frames_until("its search", |ui| !ui.get_search_loading());
+        assert_eq!(search.directory.asked("q=z"), before + 1, "{query}");
+    }
+    search.close();
+}
+
+/// An answer that comes at once (as one from the disk cache does), before
+/// the window has had a turn: the focus is handed over all the same
+#[test]
+fn an_answer_that_comes_at_once_still_hands_the_focus_over() {
+    let mut search = Search::open_default();
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    assert!(search.ui.get_browse_list_focused());
+
+    search
+        .ui
+        .invoke_search_stations("none".into(), "".into(), "".into(), "popular".into());
+    // The answer is shown with no frame between the asking and it
+    let deadline = Instant::now() + PATIENCE;
+    while search.ui.get_search_loading() {
+        assert!(Instant::now() < deadline, "waited too long for the answer");
+        search.jobs.run_next(Duration::from_millis(5));
+    }
+    search.frame();
+    search.frame();
+    assert_eq!(search.rows(), 0);
+    assert!(!search.ui.get_browse_list_focused());
+    assert_eq!(search.ui.get_browse_active_row(), -1);
+    // The search field has the focus: Esc closes the dialog
+    search.close();
+}
+
+#[test]
+fn the_count_says_how_many_the_directory_has() {
+    let mut search = Search::open_default();
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
+    search.next_page();
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
+    // All of them listed
+    search.search("few");
+    assert_eq!(search.ui.get_browse_count(), "3 stations");
+    search.directory.stations.store(1, Ordering::Relaxed);
+    search.search("one");
+    assert_eq!(search.ui.get_browse_count(), "1 station");
+    search
+        .directory
+        .stations
+        .store(1_234_567, Ordering::Relaxed);
+    search.search("many");
+    assert_eq!(search.ui.get_browse_count(), "100 of 1234567 stations");
+    search.directory.stations.store(2005, Ordering::Relaxed);
+    search.search("some");
+    assert_eq!(search.ui.get_browse_count(), "100 of 2005 stations");
+    // A directory that doesn't say: as before
+    search.ui.set_search_total(-1);
+    assert_eq!(search.ui.get_browse_count(), "100+ stations");
+}
+
+#[test]
+fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
+    let mut search = Search::open_default();
+    search.directory.hold("q=hang");
+    // Five filters changed in a row while the first request hangs
+    for name in ["hang-a", "hang-b", "hang-c", "hang-d", "hang-e"] {
+        search
+            .ui
+            .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
+        search.frames_for(Duration::from_millis(80));
+    }
+    assert_eq!(
+        search.directory.asked("q=hang"),
+        1,
+        "one request waits on the directory, not five"
+    );
+    assert_eq!(search.first_name(), "Station 1", "the list stays meanwhile");
+    assert!(search.ui.get_search_loading());
+
+    search.directory.let_go("q=hang");
+    search.frames_until("the newest", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "hang-e 1");
+    assert_eq!(search.directory.asked("q=hang-a"), 1);
+    assert_eq!(search.directory.asked("q=hang-e"), 1);
+    assert_eq!(
+        search.directory.asked("q=hang"),
+        2,
+        "the ones between were never sent"
+    );
+    // Esc worked all along
+    search.close();
+}
+
+/// A key typed in the search field draws the field again and nothing
+/// else. (Drawing only what changed, as the kiosk's software renderer
+/// does.) The box each key drew.
+fn keys_draw(shot: &str) -> Vec<Drawn> {
+    let mut search = Search::open(shot, Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    for _ in 0..80 {
+        search.frame();
+    }
+    let mut drawn = Vec::new();
+    for c in "smooth jazz".chars() {
+        type_text(&search.ui, &c.to_string());
+        search.frame();
+        drawn.push(search.drawn.expect("a key draws something"));
+        // The frames between two keys
+        for _ in 0..3 {
+            search.frame();
+        }
+    }
+    let window = search.ui.window().size();
+    eprintln!("{shot}: of {window:?}, the keys drew {drawn:?}");
+    // The first key also lights the Search button and the ✕ of the field,
+    // in the field's row; the others change the text alone
+    assert!(
+        drawn.iter().all(|key| key.height <= 64),
+        "{shot}: more than the field's row: {drawn:?}"
+    );
+    assert!(
+        drawn[1..].iter().all(|key| *key == drawn[1]),
+        "{shot}: every key draws the same box: {drawn:?}"
+    );
+    // The field alone, not the Search button beside it (the two together
+    // are four fifths of the window's width)
+    assert!(
+        drawn[1].width * 10 < window.width * 7,
+        "{shot}: wider than the field: {drawn:?}"
+    );
+    answer_draws(&mut search, shot);
+    drawn
+}
+
+/// Search as you type: after the keys, the name is searched once they
+/// pause, and its answer draws the list in one frame. Until then nothing
+/// but the field's row (or the thin busy line) is drawn. What the frames
+/// drew, from the last key to the answer.
+fn answer_draws(search: &mut Search, shot: &str) -> Vec<Option<Drawn>> {
+    let before = search.first_name();
+    let deadline = Instant::now() + PATIENCE;
+    let mut frames = Vec::new();
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "{shot}: waited too long for the answer"
+        );
+        let answered = !search.ui.get_search_loading() && search.first_name() != before;
+        if answered {
+            break;
+        }
+        search.jobs.run_next(Duration::from_millis(5));
+        search.frame();
+        frames.push(search.drawn);
+    }
+    let window = search.ui.window().size();
+    let (answer, waiting) = frames.split_last().expect("frames");
+    eprintln!(
+        "{shot}: {} frames waiting drew {:?}; the answer drew {answer:?}",
+        waiting.len(),
+        waiting.iter().flatten().collect::<Vec<_>>()
+    );
+    // Waiting: the field's row at most (its caret), or the busy line
+    assert!(
+        waiting.iter().flatten().all(|drawn| drawn.height <= 64),
+        "{shot}: drawn while waiting: {waiting:?}"
+    );
+    // The answer: the list, once, in one frame
+    let answer = answer.expect("the answer draws");
+    assert!(
+        answer.height > 100 && answer.height < window.height,
+        "{shot}: the answer drew {answer:?}"
+    );
+    frames
+}
+
+/// The same with the kiosk's on-screen keyboard: a key tapped draws the
+/// key and the search field, not the results between them
+#[test]
+fn a_key_of_the_on_screen_keyboard_draws_the_key_and_the_field() {
+    let mut search = Search::open("search-osk-touch", Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    for _ in 0..80 {
+        search.frame();
+    }
+    let size = search.ui.window().size();
+    // The keyboard's "e", the third key of its top row
+    let position = slint::LogicalPosition::new(180.0, size.height as f32 - 160.0);
+    let button = slint::platform::PointerEventButton::Left;
+    let mut most = 0;
+    for _ in 0..5 {
+        let window = search.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        search.frame();
+        most = most.max(search.drawn.map_or(0, |drawn| drawn.pixels));
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        // The key typed, and the key's colour fading back
+        for _ in 0..12 {
+            search.frame();
+            most = most.max(search.drawn.map_or(0, |drawn| drawn.pixels));
+        }
+    }
+    assert!(search.ui.get_browse_query().ends_with("eeeee"));
+    eprintln!("search-osk-touch: of {size:?}, a key drew at most {most} pixels");
+    // The field's row (about 650 x 50) and a key (about 75 x 44)
+    assert!(most <= 40_000, "a key drew {most} pixels");
+    // Then the answer, above the keyboard
+    let frames = answer_draws(&mut search, "search-osk-touch");
+    let answer = frames.last().copied().flatten().expect("the answer draws");
+    assert!(
+        (answer.y + answer.height as i32) as u32 <= size.height - 188,
+        "the rows above the keyboard only: {answer:?}"
+    );
+}
+
+#[test]
+fn a_key_in_the_search_field_draws_the_field_only_on_the_kiosk() {
+    keys_draw("search-filtered-touch");
+}
+
+#[test]
+fn a_key_in_the_search_field_draws_the_field_only_on_the_desktop() {
+    keys_draw("search-results");
+}
+
+/// A search for jazz in the United Kingdom, two pages, scrolled down
+fn jazz_in_gb_scrolled(search: &mut Search) -> f32 {
+    search.ui.set_browse_query("jazz".into());
+    search.ui.set_browse_country("GB".into());
+    search.ui.set_browse_genre("jazz".into());
+    search
+        .ui
+        .invoke_search_stations("jazz".into(), "GB".into(), "jazz".into(), "popular".into());
+    search.frames_until("the list", |ui| !ui.get_search_loading());
+    search.next_page();
+    for _ in 0..6 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < -1000.0, "scrolled down: {scroll}");
+    scroll
+}
+
+#[test]
+fn closed_and_opened_again_it_is_as_it_was_left() {
+    let mut search = Search::open_default();
+    let scroll = jazz_in_gb_scrolled(&mut search);
+    let first_in_view = search.ui.get_browse_visible_first();
+    search.logos_shown();
+    let asked = search.directory.asked("/v1/stations");
+
+    search.close();
+    assert_eq!(search.logos_held(), 0, "the logos are let go");
+    search.reopen();
+    assert!(search.ui.get_dialog_open());
+    assert_eq!(search.ui.get_browse_query(), "jazz");
+    assert_eq!(search.ui.get_browse_country(), "GB");
+    assert_eq!(search.ui.get_browse_genre(), "jazz");
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.first_name(), "jazz 1");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_visible_first(), first_in_view);
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
+    assert!(!search.ui.get_search_loading());
+    // From the disk cache: the directory's stations are not asked for
+    search.logos_shown();
+    assert!(search.logos_held() > 0, "the logos are back");
+    assert_eq!(search.directory.asked("/v1/stations"), asked);
+
+    // A list paged far down, left at a place beyond what is kept: the
+    // first three pages, from the top
+    for _ in 0..3 {
+        search.next_page();
+    }
+    assert_eq!(search.rows(), 500);
+    search.ui.set_browse_scroll(-56.0 * 450.0);
+    search.frame();
+    assert!(search.ui.get_browse_visible_first() > 300);
+    search.close();
+    search.reopen();
+    assert_eq!(search.rows(), 300);
+    assert_eq!(search.ui.get_browse_scroll(), 0.0);
+    assert_eq!(search.ui.get_browse_query(), "jazz");
+    search.close();
+}
+
+#[test]
+fn a_list_kept_for_a_day_shows_at_once_and_is_asked_for_again() {
+    let mut search = Search::open_default();
+    for _ in 0..3 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < 0.0);
+    search.close();
+
+    // Opened again the same day: nothing is asked
+    crate::browse_ui::age_list(Duration::from_secs(23 * 60 * 60));
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.directory.asked("/v1/stations"), asked);
+    assert!(!search.ui.get_search_loading());
+    search.close();
+
+    // The day after: the list as it was, and its stations asked for again
+    crate::browse_ui::age_list(Duration::from_secs(2 * 60 * 60));
+    search
+        .directory
+        .delay("/v1/stations", Duration::from_millis(300));
+    search.directory.stations.store(2600, Ordering::Relaxed);
+    search.reopen();
+    assert_eq!(search.rows(), 100, "the old list shows at once");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_count(), "100 of 2500 stations");
+    assert!(search.ui.get_search_loading());
+    search.frames_until("the list again", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.ui.get_browse_count(), "100 of 2600 stations");
+    assert_eq!(search.ui.get_browse_scroll(), scroll, "at the place it was");
+
+    // It is new now
+    search.close();
+    search.reopen();
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+}
+
+#[test]
+fn a_new_session_starts_fresh_but_for_the_order() {
+    // A session leaves a search behind
+    std::thread::spawn(|| {
+        let mut search = Search::open_default();
+        jazz_in_gb_scrolled(&mut search);
+        search.close();
+    })
+    .join()
+    .expect("the first session");
+
+    // The next one (the app started again) knows the order and no more
+    std::thread::spawn(|| {
+        let settings = radiotrope_app::data::settings::Settings {
+            search_order: "name".into(),
+            ..Default::default()
+        };
+        let mut search = Search::open_with("main-stopped", Options::default(), false, &settings);
+        assert_eq!(search.ui.get_browse_query(), "");
+        assert_eq!(search.ui.get_browse_country(), "");
+        assert_eq!(search.ui.get_browse_genre(), "");
+        assert_eq!(search.rows(), 0);
+        assert_eq!(search.ui.get_search_order(), "name");
+
+        search.reopen();
+        search.frames_until("the first list", |ui| !ui.get_search_loading());
+        assert_eq!(search.first_name(), "Station 1");
+        assert_eq!(search.ui.get_browse_scroll(), 0.0);
+        let requests = search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stations: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.contains("/v1/stations"))
+            .collect();
+        assert_eq!(stations.len(), 1);
+        assert!(
+            !stations[0].contains("jazz") && !stations[0].contains("GB"),
+            "{}",
+            stations[0]
+        );
+    })
+    .join()
+    .expect("the second session");
+
+    // Nothing of a search is in the settings file but the order
+    let saved = serde_json::to_value(radiotrope_app::data::settings::Settings::default())
+        .expect("the settings as JSON");
+    let kept: Vec<&String> = saved
+        .as_object()
+        .expect("an object")
+        .keys()
+        .filter(|key| {
+            ["search", "browse", "query", "filter_country", "genre"]
+                .iter()
+                .any(|word| key.contains(word))
+        })
+        .collect();
+    assert_eq!(kept, ["search_order"]);
+}
+
+#[test]
+fn an_answer_that_comes_after_closing_loads_no_logos() {
+    let mut search = Search::open_default();
+    search.logos_shown();
+    // Another list is asked for, and the dialog closes before it comes
+    search.directory.hold("q=late");
+    search
+        .ui
+        .invoke_search_stations("late".into(), "".into(), "".into(), "popular".into());
+    search.frame();
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    search.directory.let_go("q=late");
+    search.frames_until("the late list", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "late 1", "the list is kept for later");
+    search.frames_for(Duration::from_millis(300));
+    assert_eq!(search.logos_held(), 0, "with no logo while it is closed");
+
+    // Opened, its rows get theirs
+    search.reopen();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+}
+
+#[test]
+fn a_logo_on_its_way_when_the_dialog_closes_is_not_kept() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    // The first logos are asked for and the directory takes its time
+    search.directory.hold("/logo/");
+    search.search("");
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("/logo/") == 0 {
+        assert!(Instant::now() < deadline, "waited too long for a logo");
+        search.frame();
+    }
+    search.close();
+    assert_eq!(search.logos_held(), 0);
+    search.directory.let_go("/logo/");
+    search.frames_for(Duration::from_millis(400));
+    assert_eq!(
+        search.logos_held(),
+        0,
+        "a late logo is not put on a closed list"
+    );
+
+    search.reopen();
+    search.logos_shown();
+    assert!(search.logos_held() > 0);
+    search.close();
+}
+
+#[test]
+fn a_page_that_comes_after_closing_does_not_grow_the_kept_list() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    // The fourth page is on its way when the dialog closes
+    search.directory.hold("cursor=300");
+    search.ui.set_search_loading_more(true);
+    search.ui.invoke_load_more_stations();
+    search.frame();
+    search.close();
+    assert_eq!(search.rows(), 300);
+    search.directory.let_go("cursor=300");
+    search.frames_until("the late page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 300, "three pages are kept, no more");
+    assert_eq!(search.ui.get_browse_logos().row_count(), 300);
+    assert!(search.ui.get_has_more());
+    assert_eq!(search.logos_held(), 0);
+
+    // Opened again, the list goes on from there
+    search.reopen();
+    search.next_page();
+    assert_eq!(search.rows(), 400);
+    let last = search.ui.get_search_results().row_data(399);
+    assert_eq!(last.map(|station| station.name), Some("Station 400".into()));
+    search.close();
+}
+
+#[test]
+fn a_kept_list_stays_when_it_cant_be_brought_up_to_date() {
+    let mut search = Search::open_default();
+    search.next_page();
+    for _ in 0..3 {
+        search.wheel(-400.0);
+        search.frame();
+    }
+    let scroll = search.ui.get_browse_scroll();
+    assert!(scroll < 0.0);
+    search.close();
+
+    // The day after, with no directory to ask: the list shows and stays
+    crate::browse_ui::age_list(Duration::from_secs(25 * 60 * 60));
+    search.directory.failing.store(true, Ordering::Relaxed);
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    assert!(search.ui.get_search_loading(), "it is asked for again");
+    search.frames_until("the answer", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.rows(), 200, "the list stays");
+    assert_eq!(search.ui.get_search_error(), "", "and nothing is said");
+    assert_eq!(search.ui.get_browse_scroll(), scroll);
+    assert_eq!(search.ui.get_browse_count(), "200 of 2500 stations");
+
+    // The directory is back: the next page follows the rows kept
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    let last = search.ui.get_search_results().row_data(299);
+    assert_eq!(last.map(|station| station.name), Some("Station 300".into()));
+
+    // And the next opening asks for the list again
+    search.close();
+    let asked = search.directory.asked("/v1/stations");
+    search.reopen();
+    search.frames_until("the list again", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("/v1/stations"), asked + 1);
+    assert_eq!(search.first_name(), "Station 1");
+    search.close();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "search_review_measure.rs"]
+mod measure;
+
+/// Search as you type, end to end: a name typed is searched once the keys
+/// pause, with a short first page, and the next pages come as before
+#[test]
+fn a_name_typed_is_searched_once_the_keys_pause() {
+    let mut search = Search::open_default();
+    let since = Instant::now();
+    search.ui.set_browse_query("".into());
+    search.type_slowly("jazz", Duration::from_millis(60));
+    assert!(
+        search.directory.lists_since(since).is_empty(),
+        "not while typing"
+    );
+    search.frames_until("the typed search", |ui| {
+        !ui.get_search_loading() && ui.get_browse_count().starts_with("20 ")
+    });
+    let asked = search.directory.lists_since(since);
+    assert_eq!(asked.len(), 1, "one request for the word: {asked:?}");
+    assert!(asked[0].1.contains("q=jazz&limit=20"), "{asked:?}");
+    assert_eq!(search.first_name(), "jazz 1");
+    assert_eq!(search.ui.get_browse_count(), "20 of 2500 stations");
+    // The next page is a long one, from the 21st station
+    search.next_page();
+    assert_eq!(search.rows(), 120);
+    assert_eq!(search.ui.get_browse_count(), "120 of 2500 stations");
+    let last = search.ui.get_search_results().row_data(119);
+    assert_eq!(last.map(|station| station.name), Some("jazz 120".into()));
+    // Back under two letters: the filters' list
+    for _ in 0..3 {
+        press(&search.ui, Key::Backspace);
+        search.frames_in_real_time(Duration::from_millis(60));
+    }
+    search.frames_until("the filters' list", |ui| {
+        !ui.get_search_loading() && ui.get_browse_count().starts_with("100 ")
+    });
+    assert_eq!(search.first_name(), "Station 1");
+}
+
+/// An answer to an older name is never shown: one that comes after a newer
+/// name was asked for is dropped, whatever the order the answers come in
+#[test]
+fn a_stale_answer_is_never_shown_while_typing() {
+    let mut search = Search::open_default();
+    search.ui.set_browse_query("".into());
+    search.directory.hold("q=slow&");
+    search.type_slowly("slow", Duration::from_millis(60));
+    search.frames_in_real_time(Duration::from_millis(300));
+    assert_eq!(search.directory.asked("q=slow&"), 1, "asked, and held");
+    // More keys while it hangs: the newer name waits for the thread
+    search.type_slowly("er", Duration::from_millis(60));
+    search.frames_in_real_time(Duration::from_millis(300));
+    // The old answer comes now, after the newer name was asked for
+    search.directory.let_go("q=slow&");
+    let deadline = Instant::now() + PATIENCE;
+    while search.ui.get_search_loading() {
+        assert!(Instant::now() < deadline, "waited too long for the answer");
+        search.jobs.run_next(Duration::from_millis(5));
+        search.frame();
+        assert_ne!(search.first_name(), "slow 1", "the stale answer showed");
+    }
+    assert_eq!(search.first_name(), "slower 1");
+    search.frames_in_real_time(Duration::from_millis(300));
+    assert_eq!(search.first_name(), "slower 1");
+    assert_eq!(search.directory.asked("q=slower&"), 1);
+}
+
+/// A busy directory (429): the newest search waits for as long as it asks
+/// (Retry-After) and is sent again; the rows stay meanwhile. When it stays
+/// busy, that is said under the rows, which still stay.
+#[test]
+fn a_busy_directory_is_waited_for_and_the_rows_stay() {
+    let mut search = Search::open_default();
+    search.ui.set_browse_query("".into());
+    search.directory.set_busy(2);
+    let since = Instant::now();
+    search.type_slowly("busy", Duration::from_millis(60));
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("q=busy&") < 3 {
+        assert!(Instant::now() < deadline, "waited too long for the retries");
+        assert_eq!(search.first_name(), "Station 1", "the rows stay");
+        assert_eq!(search.ui.get_search_error(), "", "nothing is said yet");
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
+    search.frames_until("the answer", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "busy 1");
+    let asked = search.directory.lists_since(since);
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    for pair in asked.windows(2) {
+        let waited = pair[1].0 - pair[0].0;
+        assert!(
+            waited >= Duration::from_millis(950),
+            "Retry-After kept: {waited:?}"
+        );
+    }
+
+    // Busy every time: four tries, then it is said, and the rows stay
+    search.directory.set_busy(100);
+    search.type_slowly("x", Duration::from_millis(60));
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("q=busyx&") < 4 || search.ui.get_search_loading() {
+        assert!(
+            Instant::now() < deadline,
+            "waited too long for the last try"
+        );
+        assert_eq!(search.first_name(), "busy 1", "the rows stay");
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
+    assert_eq!(search.directory.asked("q=busyx&"), 4);
+    assert_eq!(search.first_name(), "busy 1", "the rows stay");
+    assert_eq!(
+        search.ui.get_search_error(),
+        "The station directory is busy"
+    );
+    // No next page is asked for on the rows of the search before
+    search.ui.invoke_load_more_stations();
+    search.frames_in_real_time(Duration::from_millis(400));
+    assert_eq!(search.directory.asked("cursor="), 0);
+    // Try Again asks for the newest name's first page
+    search.directory.set_busy(0);
+    search.ui.invoke_retry_browse();
+    search.frames_until("the retry", |ui| !ui.get_search_loading());
+    assert_eq!(search.first_name(), "busyx 1");
+    assert_eq!(search.ui.get_search_error(), "");
+}
+
+/// "No stations found" stays while the next name is on its way, as rows
+/// do: it doesn't blink to "Loading stations…" and back with every pause
+/// of a name being typed. Nothing but the field and the thin busy line is
+/// drawn until the answer, and an answer that finds nothing again draws
+/// nothing more.
+#[test]
+fn nothing_found_stays_while_the_next_name_is_on_its_way() {
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    search.ui.set_browse_query("".into());
+    search.type_slowly("none", Duration::from_millis(60));
+    search.frames_until("nothing found", |ui| {
+        !ui.get_search_loading() && ui.get_search_results().row_count() == 0
+    });
+    for _ in 0..10 {
+        search.frame();
+    }
+    // Three more letters, and a directory that takes its time
+    search.directory.hold("q=nonesuch&");
+    search.type_slowly("such", Duration::from_millis(60));
+    search.frame();
+    let deadline = Instant::now() + PATIENCE;
+    while search.directory.asked("q=nonesuch&") == 0 {
+        assert!(Instant::now() < deadline, "waited too long for the request");
+        search.frames_in_real_time(Duration::from_millis(10));
+    }
+    search.frame();
+    // Long enough for the busy line to show
+    let mut waiting = Vec::new();
+    for _ in 0..40 {
+        search.frame();
+        waiting.push(search.drawn);
+    }
+    assert!(search.ui.get_search_loading());
+    eprintln!(
+        "waiting on nothing found drew {:?}",
+        waiting.iter().flatten().collect::<Vec<_>>()
+    );
+    // The busy line runs along the top of the results: nothing under it
+    // is drawn (the words in the middle of the results stay as they are)
+    let line = waiting
+        .iter()
+        .flatten()
+        .find(|drawn| drawn.height == 2 && drawn.pixels > 0)
+        .expect("the busy line shows");
+    let under = line.y + line.height as i32;
+    assert!(
+        waiting
+            .iter()
+            .flatten()
+            .all(|drawn| drawn.y + drawn.height as i32 <= under),
+        "the field and the busy line at most: {waiting:?}"
+    );
+    search.directory.let_go("q=nonesuch&");
+    let frames = search.frames_until("the answer", |ui| !ui.get_search_loading());
+    assert_eq!(search.rows(), 0);
+    assert_eq!(search.ui.get_search_error(), "");
+    search.frame();
+    eprintln!(
+        "{} frames to the answer; the last drew {:?}",
+        frames.len(),
+        search.drawn
+    );
+    // A first page that fails still says so
+    search.directory.failing.store(true, Ordering::Relaxed);
+    search.type_slowly("x", Duration::from_millis(60));
+    search.frames_until("the failure", |ui| ui.get_search_error() != "");
+    assert!(!search.ui.get_search_loading());
+}
+
+/// A busy directory left the rows of the search before on screen. Once
+/// the list is brought up to date (the dialog opened a day later), the
+/// rows are the new search's own and its next pages come again.
+#[test]
+fn a_list_shown_after_a_busy_directory_pages_again() {
+    let mut search = Search::open_default();
+    search.ui.set_browse_query("".into());
+    search.directory.set_busy(100);
+    search.type_slowly("busy", Duration::from_millis(60));
+    let deadline = Instant::now() + PATIENCE;
+    while search.ui.get_search_error().is_empty() {
+        assert!(Instant::now() < deadline, "waited too long for the tries");
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
+    assert_eq!(search.first_name(), "Station 1", "the rows stay");
+    search.close();
+    crate::browse_ui::age_list(Duration::from_secs(25 * 60 * 60));
+    search.directory.set_busy(0);
+    search.reopen();
+    assert!(search.ui.get_search_loading(), "it is asked for again");
+    let deadline = Instant::now() + PATIENCE;
+    while search.ui.get_search_loading() {
+        assert!(Instant::now() < deadline, "waited too long for the list");
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
+    assert_eq!(search.first_name(), "busy 1");
+    assert_eq!(search.rows(), 20);
+    search.next_page();
+    assert_eq!(search.rows(), 120, "its next page comes");
+    search.close();
+}
+
+/// Requests while a 10-letter word is typed, at a speed (ms between keys),
+/// on the desktop or the on-screen keyboard: (requests, most in any 1 s)
+fn requests_typing(shot: &str, gap_ms: u64) -> (usize, usize) {
+    let mut search = Search::open(shot, Options::default(), false);
+    search.search("");
+    search.ui.set_browse_query("".into());
+    let since = Instant::now();
+    if shot.contains("osk") {
+        let size = search.ui.window().size();
+        let position = slint::LogicalPosition::new(180.0, size.height as f32 - 160.0);
+        let button = slint::platform::PointerEventButton::Left;
+        for _ in 0..10 {
+            let window = search.ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            search.frames_in_real_time(Duration::from_millis(40));
+            search
+                .ui
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            search.frames_in_real_time(Duration::from_millis(gap_ms - 40));
+        }
+    } else {
+        search.type_slowly("smoothjazz", Duration::from_millis(gap_ms));
+    }
+    search.frames_in_real_time(Duration::from_millis(800));
+    search.frames_until("the last answer", |ui| !ui.get_search_loading());
+    let asked = search.directory.lists_since(since);
+    let most = asked
+        .iter()
+        .map(|(at, _)| {
+            asked
+                .iter()
+                .filter(|(other, _)| *other >= *at && *other - *at < Duration::from_secs(1))
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    (asked.len(), most)
+}
+
+/// [`requests_typing`] on a thread of its own (a window, and Slint's
+/// platform, per thread)
+fn typing_requests(shot: &'static str, gap_ms: u64) -> (usize, usize) {
+    std::thread::spawn(move || requests_typing(shot, gap_ms))
+        .join()
+        .expect("the typing ran")
+}
+
+/// The search thread sends at most four requests a second, however fast
+/// the keys come; a fast typist's word is one request
+#[test]
+fn typing_a_word_asks_a_few_times_a_second_at_most() {
+    let (fast, _) = typing_requests("search-popular", 80);
+    assert_eq!(fast, 1, "a fast typist's word is one request");
+    // A slow typist's word too, as the wait follows their pace (a few
+    // more only if this machine stalls between two keys)
+    let (slow, most) = typing_requests("search-popular", 400);
+    eprintln!("10 letters, 400 ms apart: {slow} requests, at most {most} in a second");
+    assert!(
+        slow <= 4 && most <= 4,
+        "{slow} requests, {most} in a second"
+    );
+    // Slower than the longest wait: a search after every key, and never
+    // more than four a second
+    let (slowest, most) = typing_requests("search-popular", 700);
+    eprintln!("10 letters, 700 ms apart: {slowest} requests, at most {most} in a second");
+    assert!(
+        (1..=10).contains(&slowest) && most <= 4,
+        "{slowest} requests, {most} in a second"
+    );
+}
+
+/// Requests per 10-letter word at several speeds, for the report:
+/// `cargo test … measure_typing_requests -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn measure_typing_requests() {
+    let mut rows = Vec::new();
+    for (shot, how, gaps) in [
+        ("search-popular", "keys", [80u64, 150, 250, 400, 700]),
+        ("search-osk-touch", "taps", [250u64, 300, 450, 600, 800]),
+    ] {
+        for gap in gaps {
+            let (requests, most) = typing_requests(shot, gap);
+            eprintln!("{how} {gap} ms apart: {requests} requests, at most {most} in 1 s");
+            rows.push(serde_json::json!({
+                "input": how, "gap_ms": gap, "requests": requests, "most_in_1s": most,
+            }));
+        }
+    }
+    if let Ok(out) = std::env::var("SAYT_OUT") {
+        let _ = std::fs::write(out, serde_json::to_string_pretty(&rows).unwrap_or_default());
+    }
+}
+
+/// Pictures of search as you type, both themes, desktop and the kiosk's
+/// 800 x 480 with the keyboard up:
+/// `SAYT_SHOTS=<folder> cargo test … pictures_of_search_as_you_type -- --ignored`
+#[test]
+#[ignore]
+fn pictures_of_search_as_you_type() {
+    let Ok(folder) = std::env::var("SAYT_SHOTS") else {
+        return;
+    };
+    // `SAYT_SHOTS_MORE`: more sizes too (the review's pictures)
+    let mut shots = vec![
+        ("search-popular", "desktop"),
+        ("search-osk-touch", "kiosk-osk"),
+    ];
+    if std::env::var("SAYT_SHOTS_MORE").is_ok() {
+        shots.extend([
+            ("search-osk-touch-min", "kiosk-640-osk"),
+            ("search-filtered-touch", "kiosk-filtered"),
+            ("search-long-filters-touch-min", "kiosk-640-filtered"),
+            ("search-results-min", "desktop-min"),
+            ("search-results-wide", "desktop-wide"),
+            ("search-results-w1100", "desktop-1100"),
+        ]);
+    }
+    for theme in ["dark", "light"] {
+        for (shot, name) in shots.clone() {
+            let folder = folder.clone();
+            std::thread::spawn(move || {
+                SHOT_THEME.set(theme);
+                let mut search = Search::open(shot, Options::default(), false);
+                search.search("");
+                search.ui.set_browse_query("".into());
+                let save = |search: &Search, what: &str| {
+                    let _ = image::save_buffer(
+                        std::path::Path::new(&folder).join(format!("{name}-{what}-{theme}.png")),
+                        search.pixels.as_bytes(),
+                        search.pixels.width(),
+                        search.pixels.height(),
+                        image::ColorType::Rgb8,
+                    );
+                };
+                // "jaz" typed and searched: 20 rows, the count
+                search.type_slowly("jaz", Duration::from_millis(60));
+                search.frames_until("jaz", |ui| {
+                    !ui.get_search_loading() && ui.get_browse_count().starts_with("20 ")
+                });
+                search.logos_shown();
+                for _ in 0..30 {
+                    search.frame();
+                }
+                save(&search, "1-typed");
+                // One more key, and a directory taking its time: the rows
+                // stay with the busy line
+                search.directory.hold("q=jazz&");
+                search.type_slowly("z", Duration::from_millis(60));
+                for _ in 0..50 {
+                    search.frame();
+                }
+                assert!(search.ui.get_search_loading());
+                save(&search, "2-busy");
+                search.directory.let_go("q=jazz&");
+                search.frames_until("jazz", |ui| !ui.get_search_loading());
+                search.logos_shown();
+                for _ in 0..30 {
+                    search.frame();
+                }
+                save(&search, "3-answered");
+                // A name that finds nothing, and the next one on its way
+                search.ui.set_browse_query("".into());
+                search.type_slowly("none", Duration::from_millis(60));
+                search.frames_until("none", |ui| {
+                    !ui.get_search_loading() && ui.get_search_results().row_count() == 0
+                });
+                search.directory.hold("q=nones&");
+                search.type_slowly("s", Duration::from_millis(60));
+                for _ in 0..50 {
+                    search.frame();
+                }
+                assert!(search.ui.get_search_loading());
+                save(&search, "4-nothing-busy");
+                search.directory.let_go("q=nones&");
+            })
+            .join()
+            .expect("the pictures");
+        }
+    }
+}

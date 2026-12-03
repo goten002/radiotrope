@@ -1,16 +1,23 @@
 [package]
 name = "radiotrope-library"
-version = "0.1.0-dev"
-edition = "2021"
-rust-version = "1.92"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Radiotrope station directory and favorites persistence"
-license = "GPL-3.0-or-later"
-repository = "https://github.com/goten002/radiotrope"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+readme = "../../README.md"
 
 [dependencies]
-radiotrope = { path = "../radiotrope" }
+radiotrope = { path = "../radiotrope", default-features = false }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs = "7.0"
+
+[dev-dependencies]
+# A test's server packs its answer the way the directory does
+flate2 = "1"

@@ -93,10 +93,13 @@ pub fn start(options: &Options, tools: RadioTools) -> Result<Server, String> {
     let addr = resolve(&options.address)?;
     let listener = StdListener::bind(addr).map_err(|e| match e.kind() {
         std::io::ErrorKind::AddrInUse => {
-            format!("Port {} is in use by another program", addr.port())
+            format!(
+                "Can't start: port {} is in use by another program. Close that program and try again.",
+                addr.port()
+            )
         }
         std::io::ErrorKind::AddrNotAvailable => {
-            format!("{} is not an address of this computer", addr.ip())
+            format!("Can't start: {} is not an address of this computer", addr.ip())
         }
         _ => format!("Can't listen on {addr}: {e}"),
     })?;
@@ -427,7 +430,9 @@ async fn handle(
         return response;
     }
     // Which agent this is, for the menu bar's agents chip: its session, or
-    // without one the computer it calls from. The tools learn its name.
+    // without one the computer it calls from. The tools learn its name, and
+    // for a client without a session they count the request, since the
+    // name is what tells two such clients on one computer apart.
     let session = session_id(request.headers());
     let id = match &session {
         Some(session) => NetworkId::Session(session.clone()),
@@ -456,12 +461,13 @@ async fn handle(
     let presence = &from.presence;
     match method {
         http::Method::POST => {
-            // An initialize answer starts a session
-            let id = match session_id(response.headers()) {
-                Some(new) if session.is_none() => NetworkId::Session(new),
-                _ => id,
-            };
-            presence.network_seen(id, from.ip);
+            match (session_id(response.headers()), &session) {
+                // An initialize answer starts a session
+                (Some(new), None) => presence.network_seen(NetworkId::Session(new), from.ip),
+                (_, Some(_)) => presence.network_seen(id, from.ip),
+                // No session: the tools counted it (`note_request`)
+                (None, None) => {}
+            }
             response
         }
         // The agent's event stream: connected while it stays open. The
@@ -646,7 +652,20 @@ fn is_usable(name: &str, ip: IpAddr, point_to_point: bool) -> bool {
             .join("device")
             .exists();
     }
+    if cfg!(target_os = "macos") {
+        return !is_mac_virtual_name(name);
+    }
     !is_virtual_name(name)
+}
+
+/// macOS's names for the interfaces that virtual machines (`bridge100`,
+/// `vmenet0`, `vmnet1`), AirDrop and its kin (`awdl0`, `llw0`), the
+/// built-in hotspot (`ap1`) and Apple's own links (`anpi0`) add: a kind
+/// and a number. Ethernet and Wi-Fi are `en0`, `en1`...
+fn is_mac_virtual_name(name: &str) -> bool {
+    let kind = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    kind.len() < name.len()
+        && ["bridge", "vmenet", "vmnet", "anpi", "ap", "awdl", "llw"].contains(&kind)
 }
 
 fn is_vpn_name(name: &str) -> bool {
@@ -1107,6 +1126,431 @@ mod tests {
         assert_eq!(presence.agents().len(), 1);
     }
 
+    // ---- MCP 2026-07-28 over HTTP: rmcp gives these answers, and the tests
+    // hold it to them (the same over stdio is in tests.rs) ----
+
+    const MODERN_META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"modern","version":"1"}}"#;
+
+    /// A 2026-07-28 request body
+    fn modern_body(method: &str, params: &str) -> String {
+        let comma = if params.is_empty() { "" } else { "," };
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}{comma}{MODERN_META}}}}}"#
+        )
+    }
+
+    /// 2026-07-28 clients have no session to tell them apart, so two on
+    /// one computer are told apart by the names they give
+    #[test]
+    fn two_modern_agents_on_one_computer_are_two_agents() {
+        let tools = test_tools();
+        let presence = tools.presence();
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let ask = |agent: &str, method: &str, name: &str, params: &str| {
+            let name = if name.is_empty() {
+                String::new()
+            } else {
+                format!("\r\nMcp-Name: {name}")
+            };
+            let (status, _) = http(
+                port,
+                &post_request(
+                    port,
+                    &format!("\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}{name}"),
+                ),
+                &modern_body(method, params)
+                    .replace(r#""name":"modern""#, &format!(r#""name":"{agent}""#)),
+            );
+            assert!(status.contains(" 200 "), "{agent} {method}: {status}");
+        };
+        let names = || -> Vec<String> {
+            presence
+                .agents()
+                .iter()
+                .map(|agent| format!("{}, {}", agent.name(), agent.place_label()))
+                .collect()
+        };
+
+        // Whatever an agent asks, it is one agent: finding out about the
+        // server, listing the tools, calling one
+        ask("claude-code", "server/discover", "", "");
+        assert_eq!(names(), ["claude-code, This computer"]);
+        ask("claude-code", "tools/list", "", "");
+        ask(
+            "claude-code",
+            "tools/call",
+            "get_status",
+            r#""name":"get_status","arguments":{}"#,
+        );
+        assert_eq!(names(), ["claude-code, This computer"]);
+
+        // Another agent on the same computer is another entry, from its
+        // first request
+        ask("codex-mcp-client", "tools/list", "", "");
+        assert_eq!(
+            names(),
+            [
+                "claude-code, This computer",
+                "codex-mcp-client, This computer"
+            ]
+        );
+        assert!(presence.agents().iter().all(|agent| agent.is_network()));
+
+        // A request the server refuses counts for nobody
+        let (status, _) = http(
+            port,
+            &post_request(
+                port,
+                "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: prompts/list",
+            ),
+            &modern_body("prompts/list", "").replace(r#""name":"modern""#, r#""name":"stranger""#),
+        );
+        assert!(status.contains(" 404 "), "{status}");
+        assert_eq!(names().len(), 2);
+    }
+
+    #[test]
+    fn a_modern_request_must_repeat_its_version_method_and_tool_in_headers() {
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: Some("secret".into()),
+            },
+            test_tools(),
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let auth = "\r\nAuthorization: Bearer secret";
+        let version = "\r\nMCP-Protocol-Version: 2026-07-28";
+        let post = |headers: &str, body: &str| http_raw(port, &post_request(port, headers), body);
+        let list = modern_body("tools/list", "");
+        let stop = modern_body("tools/call", r#""name":"stop","arguments":{}"#);
+        // The status line and the JSON-RPC error code a request must get
+        let refused = |what: &str, response: String, status: &str, code: i32| {
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{what}: {response}"
+            );
+            assert!(
+                response.contains(&format!(r#""code":{code}"#)),
+                "{what}: {response}"
+            );
+        };
+
+        // As it should be: answered, and no session is made for it
+        let ok = post(&format!("{auth}{version}\r\nMcp-Method: tools/list"), &list);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(!ok.to_ascii_lowercase().contains("mcp-session-id"), "{ok}");
+        assert!(ok.contains(r#""resultType":"complete""#), "{ok}");
+        // A session id it has no use for is ignored
+        let stray = post(
+            &format!("{auth}{version}\r\nMcp-Method: tools/list\r\nMcp-Session-Id: nope"),
+            &list,
+        );
+        assert!(stray.starts_with("HTTP/1.1 200"), "{stray}");
+
+        // The token comes first: a stranger learns nothing of the protocol
+        let stranger = post("\r\nMcp-Method: tools/call", &list);
+        assert!(stranger.starts_with("HTTP/1.1 401"), "{stranger}");
+        assert!(!stranger.contains("jsonrpc"), "{stranger}");
+
+        // Headers that are missing or say something else than the body
+        refused(
+            "no Mcp-Method",
+            post(&format!("{auth}{version}"), &list),
+            "400",
+            -32020,
+        );
+        refused(
+            "another Mcp-Method",
+            post(&format!("{auth}{version}\r\nMcp-Method: tools/call"), &list),
+            "400",
+            -32020,
+        );
+        refused(
+            "no Mcp-Name",
+            post(&format!("{auth}{version}\r\nMcp-Method: tools/call"), &stop),
+            "400",
+            -32020,
+        );
+        refused(
+            "another Mcp-Name",
+            post(
+                &format!("{auth}{version}\r\nMcp-Method: tools/call\r\nMcp-Name: play_url"),
+                &stop,
+            ),
+            "400",
+            -32020,
+        );
+        refused(
+            "another version in the header",
+            post(
+                &format!("{auth}\r\nMCP-Protocol-Version: 2025-11-25\r\nMcp-Method: tools/list"),
+                &list,
+            ),
+            "400",
+            -32020,
+        );
+        refused(
+            "no version header",
+            post(&format!("{auth}\r\nMcp-Method: tools/list"), &list),
+            "400",
+            -32020,
+        );
+
+        // A version nobody speaks: refused with the list of those we do
+        let unknown = post(
+            &format!("{auth}\r\nMCP-Protocol-Version: 1900-01-01\r\nMcp-Method: tools/list"),
+            &list.replace("2026-07-28", "1900-01-01"),
+        );
+        refused("unknown version", unknown.clone(), "400", -32022);
+        assert!(
+            unknown.contains(
+                r#""supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]"#
+            ),
+            "{unknown}"
+        );
+
+        // What the server doesn't have is not found
+        for method in ["prompts/list", "ping"] {
+            refused(
+                method,
+                post(
+                    &format!("{auth}{version}\r\nMcp-Method: {method}"),
+                    &modern_body(method, ""),
+                ),
+                "404",
+                -32601,
+            );
+        }
+
+        // No session, so no event stream to open and nothing to end
+        for method in ["GET", "DELETE"] {
+            let response = http_raw(
+                port,
+                &format!(
+                    "{method} /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: text/event-stream{auth}{version}"
+                ),
+                "",
+            );
+            assert!(response.starts_with("HTTP/1.1 405"), "{method}: {response}");
+            assert!(
+                response.to_ascii_lowercase().contains("allow: post"),
+                "{method}: {response}"
+            );
+        }
+
+        // Web pages and other host names stay out, as for older clients
+        let web_page = post(
+            &format!(
+                "{auth}{version}\r\nMcp-Method: tools/list\r\nOrigin: http://127.0.0.1:{port}"
+            ),
+            &list,
+        );
+        assert!(web_page.starts_with("HTTP/1.1 403"), "{web_page}");
+        let rebinding = http_raw(
+            port,
+            &post_request(port, &format!("{auth}{version}\r\nMcp-Method: tools/list"))
+                .replace(&format!("127.0.0.1:{port}"), "evil.example"),
+            &list,
+        );
+        assert!(rebinding.starts_with("HTTP/1.1 403"), "{rebinding}");
+
+        // An older client on the same address, at the same time: a session
+        let legacy = post(auth, INIT);
+        assert!(legacy.starts_with("HTTP/1.1 200"), "{legacy}");
+        assert!(
+            legacy.to_ascii_lowercase().contains("mcp-session-id"),
+            "{legacy}"
+        );
+    }
+
+    /// The JSON-RPC message in an event-stream answer
+    fn event_json(body: &str) -> serde_json::Value {
+        let data = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            // The stream may open with an empty event
+            .find(|data| data.starts_with('{'))
+            .unwrap_or_else(|| panic!("no event in {body}"));
+        serde_json::from_str(data).unwrap()
+    }
+
+    /// The settings rule over HTTP: tools and, at most, a widget (see
+    /// `get_info` in server.rs)
+    #[test]
+    fn over_http_too_the_server_offers_tools_and_at_most_a_widget() {
+        use super::super::tests::assert_allowed_capabilities;
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            test_tools(),
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let (status, body) = http(
+            port,
+            &post_request(
+                port,
+                "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover",
+            ),
+            &modern_body("server/discover", ""),
+        );
+        assert!(status.contains(" 200 "), "{status}");
+        assert_allowed_capabilities(&event_json(&body)["result"]["capabilities"]);
+        let (status, body) = http(port, &post_request(port, ""), INIT);
+        assert!(status.contains(" 200 "), "{status}");
+        assert_allowed_capabilities(&event_json(&body)["result"]["capabilities"]);
+    }
+
+    /// For trying the player card in an MCP Apps host by hand (the reference
+    /// host of the MCP Apps repository, for one): the server, on a fixed
+    /// port, in front of a pretend player that takes the commands and makes
+    /// no sound. It runs until it is killed.
+    ///
+    /// ```sh
+    /// RADIOTROPE_WIDGET_PORT=8766 cargo test -p radiotrope-app \
+    ///     a_pretend_player_for_an_mcp_apps_host -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "serves until killed; run by hand"]
+    fn a_pretend_player_for_an_mcp_apps_host() {
+        use crate::app::state::{AppCommand, AppSnapshot};
+        use radiotrope::audio::PlaybackState;
+        use radiotrope_app::data::favorites::FavoritesManager;
+        use radiotrope_app::data::types::Favorite;
+
+        let port = std::env::var("RADIOTROPE_WIDGET_PORT").unwrap_or_else(|_| "8766".into());
+        let (tx, commands) = crossbeam_channel::unbounded();
+        let state = Arc::new(std::sync::Mutex::new(AppSnapshot {
+            volume: 0.4,
+            ..AppSnapshot::default()
+        }));
+        let mut favorites = FavoritesManager::new();
+        for (name, url) in [
+            ("Jazz FM", "http://jazz.test/stream"),
+            ("Blues Radio", "http://blues.test/stream"),
+            ("Radio Ελληνική Μουσική 24/7", "http://greek.test/stream"),
+        ] {
+            favorites.add(Favorite::new(name, url)).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("radiotrope-widget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tools = RadioTools::new(
+            tx,
+            state.clone(),
+            Arc::new(std::sync::Mutex::new(favorites)),
+        )
+        .with_test_setup(
+            radiotrope_app::providers::ProviderRegistry::new(),
+            dir.join("favorites.json"),
+        );
+        let _server = start(
+            &Options {
+                address: format!("127.0.0.1:{port}"),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        println!("pretend player on http://127.0.0.1:{port}/mcp");
+        let mut seq = 0;
+        for command in commands {
+            let mut s = state.lock().unwrap();
+            match command {
+                AppCommand::Play {
+                    url, name, taken, ..
+                } => {
+                    seq += 1;
+                    s.play_seq = seq;
+                    s.playback = PlaybackState::Playing;
+                    // Blues Radio sends no song titles
+                    let has_titles = !url.contains("blues");
+                    s.title = if has_titles { "So What" } else { "" }.into();
+                    s.artist = if has_titles { "Miles Davis" } else { "" }.into();
+                    s.station_name = name;
+                    s.stream_url = Some(url.clone());
+                    s.station_url = Some(url);
+                    s.codec_name = "MP3".into();
+                    s.bitrate = Some(128);
+                    s.last_error = None;
+                    if let Some(taken) = taken {
+                        let _ = taken.send(seq);
+                    }
+                }
+                AppCommand::Stop => {
+                    s.playback = PlaybackState::Stopped;
+                    s.title.clear();
+                    s.artist.clear();
+                }
+                AppCommand::SetVolume(volume) => s.volume = volume,
+                AppCommand::Mute => s.is_muted = true,
+                AppCommand::Unmute => s.is_muted = false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Without a session, hanging up is how a 2026-07-28 client cancels: a
+    /// play that waits for its station stops waiting then
+    #[test]
+    fn a_play_whose_agent_hangs_up_stops_waiting() {
+        use std::io::Write;
+        let (tx, commands) = crossbeam_channel::unbounded();
+        let tools = RadioTools::new(
+            tx,
+            Arc::new(std::sync::Mutex::new(
+                crate::app::state::AppSnapshot::default(),
+            )),
+            Arc::new(std::sync::Mutex::new(
+                radiotrope_app::data::favorites::FavoritesManager::new(),
+            )),
+        );
+        let server = start(
+            &Options {
+                address: "127.0.0.1:0".into(),
+                token: None,
+            },
+            tools,
+        )
+        .unwrap();
+        let port = port_of(&server);
+        let body = modern_body(
+            "tools/call",
+            r#""name":"play_url","arguments":{"url":"http://slow.test/stream","wait_seconds":30}"#,
+        );
+        let head = post_request(
+            port,
+            "\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: play_url",
+        );
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let request = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        stream.write_all(request.as_bytes()).unwrap();
+        // The player gets the station and is slow with it; the call holds
+        // the other end of `taken` while it waits
+        let Ok(crate::app::state::AppCommand::Play {
+            taken: Some(taken), ..
+        }) = commands.recv_timeout(Duration::from_secs(5))
+        else {
+            panic!("the station must reach the player");
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!taken.is_closed(), "the call must be waiting");
+
+        drop(stream);
+        assert!(eventually(|| taken.is_closed()), "still waiting");
+    }
+
     #[test]
     fn a_request_whose_headers_trickle_in_is_dropped() {
         use std::io::{ErrorKind, Read, Write};
@@ -1185,6 +1629,25 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(!is_usable("docker0", "172.17.0.1".parse().unwrap(), false));
             assert!(!is_usable("no-such-if0", lan, false));
+        }
+    }
+
+    #[test]
+    fn mac_interfaces_of_vms_and_airdrop_are_left_out() {
+        for name in [
+            "bridge0",
+            "bridge100",
+            "vmenet0",
+            "vmnet8",
+            "anpi1",
+            "ap1",
+            "awdl0",
+            "llw0",
+        ] {
+            assert!(is_mac_virtual_name(name), "{name}");
+        }
+        for name in ["en0", "en12", "apple0", "bridge", "utun3", "lo0"] {
+            assert!(!is_mac_virtual_name(name), "{name}");
         }
     }
 }

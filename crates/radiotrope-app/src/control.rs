@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, TrySendError};
 
 use radiotrope::audio::PlaybackState;
-use radiotrope_app::data::favorites::{FavoritesManager, ImportMode, ImportOutcome, PlayMetadata};
+use radiotrope_app::data::favorites::{
+    FavoritesManager, ImportMode, ImportOutcome, PlayMetadata, SaveJob,
+};
 use radiotrope_app::data::recordings;
 use radiotrope_app::data::schedule::{self, Action, ClockTime, Days, End, Entry, ScheduledStation};
 use radiotrope_app::data::types::{
@@ -23,6 +25,7 @@ use radiotrope_app::data::types::{
 use radiotrope_app::providers::types::Category;
 use radiotrope_app::providers::{CategoryType, ProviderRegistry, StationFilter};
 
+use crate::app::controller::CoverSource;
 use crate::app::state::{AppCommand, AppSnapshot};
 
 /// How long recording changes wait for the recorder to answer
@@ -122,6 +125,9 @@ pub struct SearchPage {
     pub stations: Vec<Found>,
     /// More may follow at offset + stations.len()
     pub has_more: bool,
+    /// How many stations the directory has for the filter, when it says
+    /// (codec and bitrate, checked on each page, aren't counted in)
+    pub total: Option<usize>,
 }
 
 /// What the controller needs from outside callers, shared by all of them
@@ -134,6 +140,8 @@ pub struct Control {
     providers: Arc<Mutex<Option<Arc<ProviderRegistry>>>>,
     /// Where favorites are saved; `None` is the usual data folder
     favorites_file: Option<PathBuf>,
+    /// A recording's cover art, as the window and the schedule get it
+    cover_source: Option<CoverSource>,
 }
 
 impl Control {
@@ -148,7 +156,14 @@ impl Control {
             favorites,
             providers: Arc::new(Mutex::new(None)),
             favorites_file: None,
+            cover_source: None,
         }
+    }
+
+    /// Where a recording started here gets its cover art
+    pub fn with_cover_source(mut self, cover: CoverSource) -> Self {
+        self.cover_source = Some(cover);
+        self
     }
 
     /// Search these providers and save favorites to this file (for tests)
@@ -178,12 +193,12 @@ impl Control {
 
     /// Start a station and wait up to `wait` for it to play or fail.
     /// `sent` runs once the player has the command.
+    ///
+    /// `play` is the station's default stream, its other streams (tried
+    /// in order when the default doesn't connect), and what it shows.
     pub async fn play(
         &self,
-        url: String,
-        name: Option<String>,
-        logo_url: Option<String>,
-        country: Option<String>,
+        play: PlayMetadata,
         wait: Duration,
         sent: impl FnOnce(),
     ) -> Result<Played, Error> {
@@ -194,10 +209,11 @@ impl Control {
         // The logo and country go with it, so the header shows them as it
         // does for a station picked in the UI
         self.send(AppCommand::Play {
-            url,
-            name,
-            logo_url,
-            country,
+            url: play.url,
+            backups: play.backups,
+            name: play.name,
+            logo_url: play.logo_url,
+            country: play.country,
             taken: Some(taken),
         })?;
         sent();
@@ -248,19 +264,12 @@ impl Control {
             .await
     }
 
-    /// A station by its directory id, looked up off the async thread. The
-    /// play is counted in the directory, as the GUI does; nobody waits on it.
+    /// A station by its directory id, looked up off the async thread, to
+    /// play it: its play is counted once it plays, with Stations > Report
+    /// Play Count allowed (see `play_report`)
     pub async fn station_to_play(&self, id: String) -> Result<Station, Error> {
         let station = self.station(id).await?;
-        let control = self.clone();
-        let clicked = station.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(providers) = control.providers() {
-                if let Some(p) = providers.get(&clicked.provider) {
-                    let _ = p.report_click(&clicked);
-                }
-            }
-        });
+        crate::app::controller::play_report::picked_from_directory(&station);
         Ok(station)
     }
 
@@ -269,22 +278,15 @@ impl Control {
         let control = self.clone();
         tokio::task::spawn_blocking(move || control.find_station(&id))
             .await
-            .map_err(|e| Error::Failed(format!("Lookup failed: {e}")))?
+            .map_err(|e| Error::Failed(format!("Can't look up the station: {e}")))?
     }
 
-    /// A favorite's URL, name, logo and country, to play it
-    pub async fn favorite_to_play(
-        &self,
-        id: String,
-    ) -> Result<(String, String, Option<String>, Option<String>), Error> {
+    /// A favorite's streams (its default, and the others as backups),
+    /// name, logo and country, to play it
+    pub async fn favorite_to_play(&self, id: String) -> Result<PlayMetadata, Error> {
         self.with_favorites(move |_, favorites| {
             let fav = favorites.get(&id).ok_or(Error::NoFavorite(id))?;
-            Ok((
-                fav.url().to_string(),
-                fav.name().to_string(),
-                fav.station.logo_url.clone(),
-                fav.station.country.clone(),
-            ))
+            Ok(PlayMetadata::of(&fav.station))
         })
         .await?
     }
@@ -346,6 +348,7 @@ impl Control {
             let providers = control.providers()?;
             let mut stations = Vec::new();
             let mut has_more = false;
+            let mut total = Some(0);
             let mut failed = None;
             for id in providers.list_ids() {
                 let Some(provider) = providers.get(id) else {
@@ -354,13 +357,14 @@ impl Control {
                 match provider.search_filtered(&filter, limit, offset) {
                     Ok(r) => {
                         has_more |= r.has_more;
+                        total = total.zip(r.total).map(|(sum, t)| sum + t);
                         stations.extend(r.stations);
                     }
                     Err(e) => failed = Some(e),
                 }
             }
             if let Some(e) = failed.filter(|_| stations.is_empty()) {
-                return Err(Error::Failed(format!("Search failed: {e}")));
+                return Err(Error::Failed(format!("Can't search: {e}")));
             }
             let favorites = control.favorites();
             let stations = stations
@@ -372,14 +376,19 @@ impl Control {
                     station,
                 })
                 .collect();
-            Ok(SearchPage { stations, has_more })
+            Ok(SearchPage {
+                stations,
+                has_more,
+                total,
+            })
         })
         .await
-        .map_err(|e| Error::Failed(format!("Search failed: {e}")))?
+        .map_err(|e| Error::Failed(format!("Can't search: {e}")))?
     }
 
-    /// The directory's genres, countries or languages: those whose name
-    /// holds `filter` (or whose code is it), largest first, at most `limit`
+    /// The directory's genres, countries, languages or programme types:
+    /// those whose name holds `filter` (or whose code or slug is it),
+    /// largest first, at most `limit`
     pub async fn categories(
         &self,
         wanted: CategoryType,
@@ -399,12 +408,14 @@ impl Control {
                 }
             }
             match failed {
-                Some(e) if all.is_empty() => Err(Error::Failed(format!("Listing failed: {e}"))),
+                Some(e) if all.is_empty() => {
+                    Err(Error::Failed(format!("Can't load the list: {e}")))
+                }
                 _ => Ok(all),
             }
         })
         .await
-        .map_err(|e| Error::Failed(format!("Listing failed: {e}")))??;
+        .map_err(|e| Error::Failed(format!("Can't load the list: {e}")))??;
 
         let filter = filter
             .map(|f| f.trim().to_lowercase())
@@ -415,6 +426,7 @@ impl Control {
             .filter(|c| {
                 filter.as_deref().is_none_or(|f| {
                     c.name.to_lowercase().contains(f)
+                        || c.id.eq_ignore_ascii_case(f)
                         || c.code
                             .as_deref()
                             .is_some_and(|code| code.eq_ignore_ascii_case(f))
@@ -462,36 +474,38 @@ impl Control {
         list: Vec<Favorite>,
         preview: bool,
     ) -> Result<(ImportOutcome, bool), Error> {
-        self.with_favorites(move |control, favorites| {
-            let outcome = favorites
-                .import_list(mode, &list, MAX_FAVORITES, preview)
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            if !preview && outcome.changes() {
-                control
-                    .save_favorites(favorites)
-                    .map_err(|e| Error::Failed(format!("Failed to save: {e}")))?;
-            }
-            Ok((outcome, favorites.can_undo_import()))
-        })
-        .await?
+        let ((outcome, can_undo), saved) = self
+            .change_favorites(move |favorites| {
+                let outcome = favorites
+                    .import_list(mode, &list, MAX_FAVORITES, preview)
+                    .map_err(|e| Error::Failed(e.to_string()))?;
+                Ok((outcome, favorites.can_undo_import()))
+            })
+            .await?;
+        if !preview && outcome.changes() {
+            saved.map_err(|e| Error::Failed(format!("Can't save: {e}")))?;
+        }
+        Ok((outcome, can_undo))
     }
 
     /// Put back the favorites from before the last import; tells how many
     /// there are now, or `None` when there is nothing to undo
     pub async fn undo_favorites_import(&self) -> Result<Option<usize>, Error> {
-        self.with_favorites(move |control, favorites| {
-            if !favorites.can_undo_import() {
-                return Ok(None);
-            }
-            let count = favorites
-                .undo_import()
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            control
-                .save_favorites(favorites)
-                .map_err(|e| Error::Failed(format!("Failed to save: {e}")))?;
-            Ok(Some(count))
-        })
-        .await?
+        let (count, saved) = self
+            .change_favorites(move |favorites| {
+                if !favorites.can_undo_import() {
+                    return Ok(None);
+                }
+                favorites
+                    .undo_import()
+                    .map(Some)
+                    .map_err(|e| Error::Failed(e.to_string()))
+            })
+            .await?;
+        if count.is_some() {
+            saved.map_err(|e| Error::Failed(format!("Can't save: {e}")))?;
+        }
+        Ok(count)
     }
 
     /// The plays and listening time of the favorite with this id
@@ -520,35 +534,31 @@ impl Control {
 
     /// Save a station to the favorites (a URL already there is updated)
     pub async fn add_favorite(&self, fav: Favorite) -> Result<(), Error> {
-        self.with_favorites(move |control, favorites| {
-            if favorites.count() >= MAX_FAVORITES && !favorites.is_favorite(fav.url()) {
-                return Err(Error::TooManyFavorites);
-            }
-            favorites
-                .add(fav)
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            control
-                .save_favorites(favorites)
-                .map_err(|e| Error::Failed(format!("Failed to save: {e}")))
-        })
-        .await?
+        let ((), saved) = self
+            .change_favorites(move |favorites| {
+                if favorites.count() >= MAX_FAVORITES && !favorites.is_favorite(fav.url()) {
+                    return Err(Error::TooManyFavorites);
+                }
+                favorites.add(fav).map_err(|e| Error::Failed(e.to_string()))
+            })
+            .await?;
+        saved.map_err(|e| Error::Failed(format!("Can't save: {e}")))
     }
 
     /// Remove the favorite with this id; tells which it was
     pub async fn remove_favorite(&self, id: String) -> Result<Favorite, Error> {
-        self.with_favorites(move |control, favorites| {
-            if favorites.get(&id).is_none() {
-                return Err(Error::NoFavorite(id));
-            }
-            let removed = favorites
-                .remove(&id)
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            control
-                .save_favorites(favorites)
-                .map_err(|e| Error::Failed(format!("Removed but failed to save: {e}")))?;
-            Ok(removed)
-        })
-        .await?
+        let (removed, saved) = self
+            .change_favorites(move |favorites| {
+                if favorites.get(&id).is_none() {
+                    return Err(Error::NoFavorite(id));
+                }
+                favorites
+                    .remove(&id)
+                    .map_err(|e| Error::Failed(e.to_string()))
+            })
+            .await?;
+        saved.map_err(|e| Error::Failed(format!("Removed, but can't save: {e}")))?;
+        Ok(removed)
     }
 
     /// Change a favorite's name, stream, logo and country, as the window's
@@ -558,65 +568,64 @@ impl Control {
         id: String,
         edit: FavoriteEdit,
     ) -> Result<(Favorite, Favorite), Error> {
-        self.with_favorites(move |control, favorites| {
-            let old = favorites
-                .get(&id)
-                .cloned()
-                .ok_or_else(|| Error::NoFavorite(id.clone()))?;
-            let mut update = FavoriteUpdate::new()
-                .name(edit.name.clone())
-                .url(edit.url.clone());
-            update.logo_url = Some(edit.logo_url.clone().filter(|l| !l.is_empty()));
-            update.country = Some(edit.country.clone().filter(|c| !c.is_empty()));
-            if let Err(e) = favorites.update(&id, update) {
-                return Err(Error::Failed(
-                    if url_to_id(&edit.url) != id && favorites.is_favorite(&edit.url) {
-                        "Another favorite already has this stream URL".into()
-                    } else {
-                        e.to_string()
-                    },
-                ));
-            }
-            control
-                .save_favorites(favorites)
-                .map_err(|e| Error::Failed(format!("Changed but failed to save: {e}")))?;
-            let new = favorites
-                .get(&url_to_id(&edit.url))
-                .cloned()
-                .ok_or_else(|| Error::NoFavorite(url_to_id(&edit.url)))?;
-            Ok((old, new))
-        })
-        .await?
+        let (edited, saved) = self
+            .change_favorites(move |favorites| {
+                let old = favorites
+                    .get(&id)
+                    .cloned()
+                    .ok_or_else(|| Error::NoFavorite(id.clone()))?;
+                let mut update = FavoriteUpdate::new()
+                    .name(edit.name.clone())
+                    .url(edit.url.clone());
+                update.logo_url = Some(edit.logo_url.clone().filter(|l| !l.is_empty()));
+                update.country = Some(edit.country.clone().filter(|c| !c.is_empty()));
+                if let Err(e) = favorites.update(&id, update) {
+                    return Err(Error::Failed(
+                        if url_to_id(&edit.url) != id && favorites.is_favorite(&edit.url) {
+                            "Another favorite already has this stream URL".into()
+                        } else {
+                            e.to_string()
+                        },
+                    ));
+                }
+                let new = favorites
+                    .get(&url_to_id(&edit.url))
+                    .cloned()
+                    .ok_or_else(|| Error::NoFavorite(url_to_id(&edit.url)))?;
+                Ok((old, new))
+            })
+            .await?;
+        saved.map_err(|e| Error::Failed(format!("Changed, but can't save: {e}")))?;
+        Ok(edited)
     }
 
     /// Put the favorites in this order; any left out keep theirs after
     /// the ones given
     pub async fn reorder_favorites(&self, ids: Vec<String>) -> Result<(), Error> {
-        self.with_favorites(move |control, favorites| {
-            if let Some(missing) = ids.iter().find(|id| favorites.get(id).is_none()) {
-                return Err(Error::NoFavorite(missing.clone()));
-            }
-            let mut order: Vec<String> = Vec::with_capacity(favorites.count());
-            for id in &ids {
-                if !order.contains(id) {
-                    order.push(id.clone());
+        let ((), saved) = self
+            .change_favorites(move |favorites| {
+                if let Some(missing) = ids.iter().find(|id| favorites.get(id).is_none()) {
+                    return Err(Error::NoFavorite(missing.clone()));
                 }
-            }
-            for fav in favorites.sorted(FavoriteSort::Manual) {
-                let id = fav.id();
-                if !order.contains(&id) {
-                    order.push(id);
+                let mut order: Vec<String> = Vec::with_capacity(favorites.count());
+                for id in &ids {
+                    if !order.contains(id) {
+                        order.push(id.clone());
+                    }
                 }
-            }
-            let refs: Vec<&str> = order.iter().map(String::as_str).collect();
-            favorites
-                .reorder(&refs)
-                .map_err(|e| Error::Failed(e.to_string()))?;
-            control
-                .save_favorites(favorites)
-                .map_err(|e| Error::Failed(format!("Reordered but failed to save: {e}")))
-        })
-        .await?
+                for fav in favorites.sorted(FavoriteSort::Manual) {
+                    let id = fav.id();
+                    if !order.contains(&id) {
+                        order.push(id);
+                    }
+                }
+                let refs: Vec<&str> = order.iter().map(String::as_str).collect();
+                favorites
+                    .reorder(&refs)
+                    .map_err(|e| Error::Failed(e.to_string()))
+            })
+            .await?;
+        saved.map_err(|e| Error::Failed(format!("Reordered, but can't save: {e}")))
     }
 
     // -- Recording ----------------------------------------------------------
@@ -634,6 +643,7 @@ impl Control {
             ));
         }
         let notice_before = s.recording_notice.as_ref().map(|n| n.seq);
+        let cover = self.cover_for(&s).await;
         // The settings as the window has them, not as the file may be
         // half-way through a save
         let setup = &s.recording_setup;
@@ -643,7 +653,7 @@ impl Control {
             bitrate: setup.bitrate,
             // As in the window: the switch only counts with the EQ on
             with_eq: setup.with_eq && s.eq_enabled,
-            cover: None,
+            cover,
         })?;
         sent();
         let deadline = Instant::now() + RECORDING_WAIT;
@@ -660,6 +670,21 @@ impl Control {
             }
         }
         Ok(RecordingStart::Starting)
+    }
+
+    /// The playing station's cached logo as cover art, read and encoded off
+    /// the async task. None when it isn't cached (as in the window: a
+    /// recording doesn't wait for a logo).
+    async fn cover_for(&self, s: &AppSnapshot) -> Option<Vec<u8>> {
+        let cover = self.cover_source.clone()?;
+        let station = Station::new(
+            s.station_name.as_deref().unwrap_or_default(),
+            s.station_url.as_deref()?,
+        );
+        tokio::task::spawn_blocking(move || cover(&station))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Stop the recording and save it. `sent` runs once the player has the
@@ -906,7 +931,7 @@ impl Control {
         }
         let registry = Arc::new(
             ProviderRegistry::with_defaults()
-                .map_err(|e| Error::Failed(format!("Failed to initialize provider: {e}")))?,
+                .map_err(|e| Error::Failed(format!("Can't start the station directory: {e}")))?,
         );
         *providers = Some(registry.clone());
         Ok(registry)
@@ -927,18 +952,20 @@ impl Control {
             }
         }
         Err(match failed {
-            Some(e) => Error::Failed(format!("Lookup failed: {e}")),
+            Some(e) => Error::Failed(format!("Can't look up the station: {e}")),
             None => Error::NoStation(id.to_string()),
         })
     }
 
-    fn save_favorites(
+    /// The first half of a save of `favorites`: what there is to write,
+    /// copied while they are held (`None`: nothing changed)
+    fn begin_save(
         &self,
-        favorites: &mut FavoritesManager,
-    ) -> radiotrope_app::error::Result<()> {
+        favorites: &FavoritesManager,
+    ) -> radiotrope_app::error::Result<Option<SaveJob>> {
         match &self.favorites_file {
-            Some(path) => favorites.save_to(path),
-            None => favorites.save(),
+            Some(path) => Ok(favorites.begin_save_to(path)),
+            None => favorites.begin_save(),
         }
     }
 
@@ -968,7 +995,52 @@ impl Control {
         .await
         .map_err(|e| Error::Failed(format!("Favorites unavailable: {e}")))
     }
+
+    /// Run `change` on the favorites and save what it changed, off the
+    /// async thread. The favorites are held for the change and again to
+    /// note what was written, not while the disk is written and the file
+    /// lock waited for: the window, agents and phones go on meanwhile.
+    ///
+    /// Gives what `change` returned and how the save went. A `change` that
+    /// fails saves nothing.
+    async fn change_favorites<R, F>(
+        &self,
+        change: F,
+    ) -> Result<(R, radiotrope_app::error::Result<()>), Error>
+    where
+        F: FnOnce(&mut FavoritesManager) -> Result<R, Error> + Send + 'static,
+        R: Send + 'static,
+    {
+        let control = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (value, job) = {
+                let mut favorites = control.favorites();
+                let value = change(&mut favorites)?;
+                (value, control.begin_save(&favorites))
+            };
+            let saved = match job {
+                Ok(Some(job)) => {
+                    let done = job.write();
+                    control
+                        .favorites
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_save(done)
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            Ok((value, saved))
+        })
+        .await
+        .map_err(|e| Error::Failed(format!("Favorites unavailable: {e}")))?
+    }
 }
+
+/// Held by each test that changes Stations > Report Plays, a switch the
+/// whole process shares
+#[cfg(test)]
+pub(crate) static REPORT_PLAYS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A favorite's fields as the window's Edit Favorite has them
 #[derive(Debug, Clone)]
@@ -1036,4 +1108,189 @@ pub fn sorted_genres(genres: &HashSet<String>) -> Vec<String> {
     let mut genres: Vec<String> = genres.iter().cloned().collect();
     genres.sort();
     genres
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radiotrope_app::providers::types::SearchResults;
+    use radiotrope_app::providers::StationProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A directory with one station, which counts the plays reported to it
+    struct CountingDirectory {
+        plays: Arc<AtomicUsize>,
+    }
+
+    impl StationProvider for CountingDirectory {
+        fn name(&self) -> &'static str {
+            "Counting"
+        }
+        fn id(&self) -> &'static str {
+            "counting"
+        }
+        fn search(
+            &self,
+            _: &str,
+            _: usize,
+            _: usize,
+        ) -> radiotrope_app::error::Result<SearchResults> {
+            Ok(no_results())
+        }
+        fn browse_categories(&self) -> radiotrope_app::error::Result<Vec<Category>> {
+            Ok(Vec::new())
+        }
+        fn browse_category(
+            &self,
+            _: &Category,
+            _: usize,
+            _: usize,
+        ) -> radiotrope_app::error::Result<SearchResults> {
+            Ok(no_results())
+        }
+        fn get_popular(&self, _: usize) -> radiotrope_app::error::Result<Vec<Station>> {
+            Ok(Vec::new())
+        }
+        fn get_station(&self, id: &str) -> radiotrope_app::error::Result<Option<Station>> {
+            Ok((id == "jazz").then(|| {
+                Station::new("Jazz FM", "http://jazz.test/stream")
+                    .with_provider("counting", Some("jazz".to_string()))
+            }))
+        }
+        fn report_click(&self, _: &Station) -> radiotrope_app::error::Result<()> {
+            self.plays.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn no_results() -> SearchResults {
+        SearchResults {
+            total: Some(0),
+            stations: Vec::new(),
+            has_more: false,
+        }
+    }
+
+    /// A control over the counting directory, saving favorites in a folder
+    /// of its own
+    fn control(name: &str) -> (Control, Arc<AtomicUsize>, PathBuf) {
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::bounded(8);
+        let plays = Arc::new(AtomicUsize::new(0));
+        let mut providers = ProviderRegistry::new();
+        providers.register(Box::new(CountingDirectory {
+            plays: plays.clone(),
+        }));
+        let dir = std::env::temp_dir().join(format!(
+            "radiotrope-control-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let control = Control::new(
+            cmd_tx,
+            Arc::new(Mutex::new(AppSnapshot::default())),
+            Arc::new(Mutex::new(FavoritesManager::new())),
+        )
+        .with_test_setup(providers, dir.join("favorites.json"));
+        (control, plays, dir)
+    }
+
+    // The play is counted by the controller once the station plays
+    // (`play_report`), not here as well: Search Stations, a phone or an
+    // agent count it once
+    #[tokio::test]
+    async fn looking_up_a_station_to_play_does_not_count_it() {
+        let (control, plays, dir) = control("report");
+        let station = control.station_to_play("jazz".into()).await.unwrap();
+        assert_eq!(station.name, "Jazz FM", "the station still plays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(plays.load(Ordering::SeqCst), 0, "counted when it plays");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_saved_and_leaves_nothing_unsaved() {
+        let (control, _, dir) = control("save");
+        let file = dir.join("favorites.json");
+
+        control
+            .add_favorite(Favorite::new("Jazz FM", "http://jazz.test/stream"))
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Jazz FM"));
+        assert!(!control.favorites().is_dirty(), "the save was noted");
+
+        // A change that fails saves nothing and says why
+        let missing = control.remove_favorite("no-such-id".into()).await;
+        assert!(matches!(missing, Err(Error::NoFavorite(id)) if id == "no-such-id"));
+
+        let id = url_to_id("http://jazz.test/stream");
+        let removed = control.remove_favorite(id).await.unwrap();
+        assert_eq!(removed.name(), "Jazz FM");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("Jazz FM"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A control over a playing station whose recording "starts" as soon
+    /// as the player has the command, keeping the command for the test
+    async fn record_with(cover_source: Option<CoverSource>) -> AppCommand {
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(8);
+        let state = Arc::new(Mutex::new(AppSnapshot {
+            playback: PlaybackState::Playing,
+            station_name: Some("Jazz FM".into()),
+            station_url: Some("http://jazz.test/stream".into()),
+            ..AppSnapshot::default()
+        }));
+        let mut control = Control::new(
+            cmd_tx,
+            state.clone(),
+            Arc::new(Mutex::new(FavoritesManager::new())),
+        );
+        if let Some(cover) = cover_source {
+            control = control.with_cover_source(cover);
+        }
+        let started = control
+            .start_recording(|| {
+                state.lock().unwrap().recording = Some(crate::app::state::RecordingProgress {
+                    path: PathBuf::from("Jazz FM.ogg"),
+                    duration: Duration::ZERO,
+                    bytes: 0,
+                });
+            })
+            .await
+            .unwrap();
+        assert!(matches!(started, RecordingStart::Started(_)));
+        cmd_rx.try_recv().unwrap()
+    }
+
+    fn sent_cover(cmd: AppCommand) -> Option<Vec<u8>> {
+        match cmd {
+            AppCommand::StartRecording { cover, .. } => cover,
+            _ => panic!("not a StartRecording"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recording_started_here_has_the_station_logo() {
+        // As the phone remote and MCP start one: the cover comes from the
+        // same source as the window's and the schedule's
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let cover: CoverSource = Arc::new({
+            let asked = asked.clone();
+            move |station: &Station| {
+                asked.lock().unwrap().push(station.url.clone());
+                Some(b"\x89PNG logo".to_vec())
+            }
+        });
+        let cmd = record_with(Some(cover)).await;
+        assert_eq!(sent_cover(cmd).as_deref(), Some(&b"\x89PNG logo"[..]));
+        assert_eq!(*asked.lock().unwrap(), ["http://jazz.test/stream"]);
+    }
+
+    #[tokio::test]
+    async fn a_logo_not_cached_records_with_no_cover() {
+        let none: CoverSource = Arc::new(|_: &Station| None);
+        assert_eq!(sent_cover(record_with(Some(none)).await), None);
+        assert_eq!(sent_cover(record_with(None).await), None);
+    }
 }

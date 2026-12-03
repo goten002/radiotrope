@@ -12,7 +12,10 @@
 //! opens. At most [`MAX_NETWORK_AGENTS`] network agents are kept: a new one
 //! pushes out the one seen longest ago. A restart of the network server
 //! ends every network session, so its agents leave the list then.
-//! Names come from the agents themselves, once they send them.
+//! Names come from the agents themselves, once they send them. A
+//! 2026-07-28 client has no session and sends its name with every request:
+//! it is told apart by its address and that name, so two agents on one
+//! computer are two entries.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -27,7 +30,10 @@ pub enum NetworkId {
     /// An older client's session (its `Mcp-Session-Id`)
     Session(Arc<str>),
     /// A 2026-07-28 client has no session: known by the computer it calls
-    /// from
+    /// from and the name it gives with every request
+    Client(IpAddr, Arc<str>),
+    /// A client with neither a session nor a name: known by the computer
+    /// it calls from
     Address(IpAddr),
 }
 
@@ -86,12 +92,13 @@ impl AgentInfo {
         self.seen == Seen::Connected
     }
 
-    /// "connected", "just now" or "4 min ago"
+    /// "Connected", "Used just now" or "Used 4 min ago", as the paired
+    /// phones read
     pub fn seen_label(&self) -> String {
         match self.seen {
-            Seen::Connected => "connected".to_string(),
-            Seen::Ago(ago) if ago.as_secs() < 60 => "just now".to_string(),
-            Seen::Ago(ago) => format!("{} min ago", ago.as_secs() / 60),
+            Seen::Connected => "Connected".to_string(),
+            Seen::Ago(ago) if ago.as_secs() < 60 => "Used just now".to_string(),
+            Seen::Ago(ago) => format!("Used {} min ago", ago.as_secs() / 60),
         }
     }
 }
@@ -262,6 +269,23 @@ impl Presence {
         remote.last_request = at;
     }
 
+    /// A client without a session made a request from `ip`, as `name`.
+    /// Two names from one address are two agents.
+    pub fn client_seen(&self, ip: IpAddr, name: &str) {
+        self.client_seen_at(ip, name, Instant::now());
+    }
+
+    fn client_seen_at(&self, ip: IpAddr, name: &str, at: Instant) {
+        if name.is_empty() {
+            return self.network_seen_at(NetworkId::Address(ip), ip, at);
+        }
+        let name = app_name(name);
+        let mut inner = self.lock();
+        let remote = inner.network_entry(NetworkId::Client(ip, name.into()), ip, at);
+        remote.name = Some(name.to_string());
+        remote.last_request = at;
+    }
+
     /// A network agent opened its event stream, from `ip`; it counts as
     /// connected until the guard drops. One that had gone from the list
     /// (asleep past [`STREAM_GRACE`]) is back on it.
@@ -301,11 +325,6 @@ impl Presence {
                 }
             }
             Place::Network(id) => {
-                // A client without a session names itself on every request,
-                // the first one included, before that request is counted
-                if let NetworkId::Address(ip) = id {
-                    inner.network_entry(id.clone(), *ip, Instant::now());
-                }
                 if let Some(remote) = inner.network.get_mut(id) {
                     remote.name = name;
                 }
@@ -460,7 +479,7 @@ mod tests {
         presence.set_name(&Place::Network(session("a")), "claude-code");
         let agents = presence.agents_at(start + Duration::from_secs(150));
         assert_eq!(agents[0].describe(), "claude-code, 192.168.1.20");
-        assert_eq!(agents[0].seen_label(), "2 min ago");
+        assert_eq!(agents[0].seen_label(), "Used 2 min ago");
         assert!(!agents[0].is_connected());
         assert!(presence.agents_at(start + AGENT_IDLE).is_empty());
     }
@@ -474,7 +493,7 @@ mod tests {
         let stream = presence.stream_opened(&session("a"), ip);
         let agents = presence.agents_at(start + AGENT_IDLE * 3);
         assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].seen_label(), "connected");
+        assert_eq!(agents[0].seen_label(), "Connected");
         // Quit: gone once the grace for a reconnect is over
         drop(stream);
         assert_eq!(presence.agents().len(), 1);
@@ -561,17 +580,56 @@ mod tests {
     }
 
     #[test]
-    fn a_client_without_a_session_is_known_by_its_address() {
+    fn a_client_without_a_session_is_known_by_its_address_and_name() {
         let presence = Presence::default();
         let ip: IpAddr = LAN.parse().unwrap();
-        // It names itself during its first request, before that is counted
-        let id = NetworkId::Address(ip);
-        presence.set_name(&Place::Network(id.clone()), "new-agent");
-        presence.network_seen(id, ip);
+        presence.client_seen(ip, "new-agent");
+        presence.client_seen(ip, "new-agent");
         let agents = presence.agents();
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].describe(), "new-agent, 192.168.1.20");
-        assert_eq!(agents[0].seen_label(), "just now");
+        assert_eq!(agents[0].seen_label(), "Used just now");
+    }
+
+    #[test]
+    fn two_clients_without_sessions_on_one_computer_get_a_row_each() {
+        let presence = Presence::default();
+        let ip: IpAddr = LAN.parse().unwrap();
+        let other: IpAddr = "192.168.1.21".parse().unwrap();
+        let start = Instant::now();
+        presence.client_seen_at(ip, "codex-mcp-client", start);
+        presence.client_seen_at(ip, "claude-code", start);
+        // The same name from another computer is another agent
+        presence.client_seen_at(other, "claude-code", start);
+        // Claude Desktop's two names are one app, as for local agents
+        presence.client_seen_at(other, "claude-ai", start);
+        presence.client_seen_at(other, "local-agent-mode-radiotrope", start);
+        // One that gives no name is known by its address alone
+        presence.client_seen_at(ip, "", start);
+        let rows = |at: Instant| -> Vec<String> {
+            presence
+                .agents_at(at)
+                .iter()
+                .map(AgentInfo::describe)
+                .collect()
+        };
+        assert_eq!(
+            rows(start),
+            [
+                "Agent, 192.168.1.20",
+                "claude-code, 192.168.1.20",
+                "codex-mcp-client, 192.168.1.20",
+                "claude-ai, 192.168.1.21",
+                "claude-code, 192.168.1.21",
+            ]
+        );
+        // Each leaves on its own: one keeps calling, the others go quiet
+        let later = start + AGENT_IDLE - Duration::from_secs(1);
+        presence.client_seen_at(ip, "claude-code", later);
+        assert_eq!(
+            rows(start + AGENT_IDLE + Duration::from_secs(1)),
+            ["claude-code, 192.168.1.20"]
+        );
     }
 
     #[test]

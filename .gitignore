@@ -20,10 +20,14 @@ target/
 # MCP server config (contains absolute paths)
 .mcp.json
 
-PKGBUILD
+# A local PKGBUILD at the top; the AUR ones are in packaging/arch/
+/PKGBUILD
 
 docs/
 pkg/
+
+# The tree the deb and rpm are made from (packaging/linux/dist.sh)
+/dist-stage/
 
 # Embedded (Yocto / Raspberry Pi) build output; the layer, the kas file and
 # the WiFi and keyboard sources are tracked
@@ -31,3 +35,11 @@ build/
 
 # A public key for SSH on the Pi image (see yocto/README.md)
 .config-seed/authorized_keys
+
+# The snap's project file is copied here to build it (packaging/snap), and
+# snapcraft's folders and output in destructive mode
+/snap/
+/parts/
+/stage/
+/prime/
+/radiotrope_*.snap

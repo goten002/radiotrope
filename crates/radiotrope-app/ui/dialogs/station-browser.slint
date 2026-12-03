@@ -1,275 +1,305 @@
 import { DesktopShortcuts, ShortcutAction } from "../shortcuts.slint";
 import { Theme, Defaults } from "../defaults.slint";
-import { DialogShell, NowPlayingBars, Icon, ButtonKeys, FocusRing, Motion } from "../components.slint";
+import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, SectionHeader } from "../components.slint";
+import { StationState, StationRowSurface, StationLogo, StationStateMark } from "../station-row.slint";
+import { KeyListCursor } from "../key-list.slint";
+import { FilterDropdown, FilterEntry, FilterPicks } from "../filter-dropdown.slint";
+import { RecordingGuard, StationStream } from "../favorites.slint";
 import { StyledLineEdit } from "../styled-line-edit.slint";
 import { AccentButton, SecondaryButton } from "../buttons.slint";
 import { ScrollBar } from "../scroll-bar.slint";
+import { Platform } from "@platform/wifi.slint";
+import { VirtualKeyboard, KeyboardSize } from "../virtual-keyboard.slint";
+import { TextUtil } from "../components.slint";
 
 export struct BrowseStation {
     name: string,
     url: string,
     logo-url: string,
     country: string,
+    // The genres' names, joined ("Jazz, Blues")
+    genres: string,
     codec: string,
     bitrate: int,
+    // Every stream of the station, in the directory's order. `url`, `codec`
+    // and `bitrate` are those of the one the row plays: the first, or the
+    // one picked from the row's stream menu.
+    streams: [StationStream],
     // Provider's station ID, used to recognize favorites with a different URL
     provider-id: string,
     // Already in favorites (set from Rust, kept up to date)
     is-favorite: bool,
 }
 
+// One search result, built from the same parts as a favorites row. Not a
+// Tab stop: the list has one, which stands for the active row.
 component StationRow inherits Rectangle {
     in property <string> name;
-    in property <string> country;
+    // Where it is and what it plays: "United Kingdom · Jazz, Blues"
+    in property <string> detail;
     in property <string> codec;
     in property <int> bitrate;
     in property <image> logo-image;
     in property <bool> has-logo;
-    // Playback state of this station: "", "loading", "playing" or "error"
-    in property <string> state;
-    // Status line shown instead of the country while loading or failed
+    // What the player is doing with this station
+    in property <StationState> state;
+    // Status line shown instead of the detail while loading or failed
     in property <string> status;
     in property <bool> is-favorite;
+    // The keyboard's row, while the list has the focus
+    in property <bool> key-active;
+    // Picked once while recording: the next pick switches to it
+    in property <bool> armed;
+    // The row in one sentence, for screen readers
+    in property <string> description;
+    in property <int> row-index;
+    in property <int> row-count;
+    // The station has several streams and one can be picked: the codec
+    // and bitrate are a button that opens the list of them
+    in property <bool> has-streams;
+    // That list is open for this row
+    in property <bool> streams-open;
+    // Finger-sized actions: the star and the streams button
+    in property <bool> touch;
     callback clicked();
     callback favorite-clicked();
+    callback streams-clicked();
 
-    height: 56px;
-    border-radius: Theme.radius-md;
-    background: root.state == "error" ? Theme.danger.with-alpha(0.12)
-        : root.state != "" ? Theme.accent-soft
-        : touch.has-hover ? Theme.menu-hover : transparent;
-    animate background { duration: Theme.fast; }
-    forward-focus: keys;
+    property <length> action-size: root.touch ? Theme.control-touch : 30px;
+
+    height: Theme.row-media;
 
     accessible-role: list-item;
     accessible-label: root.name;
-    accessible-description: root.state != "" && root.status != "" ? root.status : root.country;
+    accessible-description: root.description;
+    accessible-item-index: root.row-index;
+    accessible-item-count: root.row-count;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.state != StationState.none;
     accessible-action-default => { root.clicked(); }
+
+    // As in Favorites: the active row (playing, connecting or failed) has a
+    // tint and a rail; a failure shows in the mark and the status line
+    surface := StationRowSurface {
+        current: root.state != StationState.none;
+        failed: root.state == StationState.failed;
+        highlighted: touch.has-hover || root.key-active;
+    }
 
     touch := TouchArea {
         clicked => { root.clicked(); }
         mouse-cursor: pointer;
     }
 
-    // Enter or Space plays the station
-    keys := ButtonKeys {
-        activated => { root.clicked(); }
-    }
-
-    if keys.has-focus: FocusRing {
-        radius: root.border-radius;
-    }
-
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 8px;
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        spacing: Theme.space-8;
         alignment: stretch;
 
-        // Station logo
         VerticalLayout {
             alignment: center;
             width: 40px;
 
-            Rectangle {
-                width: 40px;
-                height: 40px;
-                border-radius: Theme.radius-sm;
-                background: Theme.elevated;
-                border-width: 1px;
-                border-color: Theme.hairline;
-                clip: true;
-
-                if root.has-logo: Image {
-                    source: root.logo-image;
-                    width: 40px;
-                    height: 40px;
-                    image-fit: contain;
-                }
-
-                if !root.has-logo: Icon {
-                    source: @image-url("../icons/radio.svg");
-                    width: 16px;
-                    height: 16px;
-                    colorize: Theme.accent;
-                }
+            StationLogo {
+                logo: root.logo-image;
+                has-logo: root.has-logo;
             }
         }
 
-        // Station name + country
+        // Station name + country and genres
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            spacing: 2px;
+            spacing: Theme.space-2;
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: Theme.space-8;
 
                 Text {
                     horizontal-stretch: 0;
                     text: root.name;
-                    color: root.state == "error" ? Theme.danger
-                        : root.state != "" ? Theme.accent-text : Theme.text-primary;
+                    color: surface.name-color;
                     font-size: Theme.font-base;
-                    font-weight: 600;
+                    font-weight: Theme.weight-semibold;
                     overflow: elide;
+                    // The row says it all in one description
+                    accessible-role: none;
                 }
 
-                // Playback state: bouncing bars, a spinner or an error mark
-                if root.state == "playing": VerticalLayout {
-                    horizontal-stretch: 0;
-                    alignment: center;
-                    NowPlayingBars {}
-                }
-
-                if root.state == "loading": VerticalLayout {
-                    horizontal-stretch: 0;
-                    alignment: center;
-                    Icon {
-                        source: @image-url("../icons/spinner.svg");
-                        width: 12px;
-                        height: 12px;
-                        colorize: Theme.accent;
-                        rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
-                    }
-                }
-
-                if root.state == "error": VerticalLayout {
-                    horizontal-stretch: 0;
-                    alignment: center;
-                    Icon {
-                        source: @image-url("../icons/circle-exclamation.svg");
-                        width: 13px;
-                        height: 13px;
-                        colorize: Theme.danger;
-                    }
+                if root.state != StationState.none: StationStateMark {
+                    state: root.state;
                 }
 
                 Rectangle { horizontal-stretch: 1; }
             }
 
             Text {
-                text: (root.state == "loading" || root.state == "error") && root.status != ""
-                    ? root.status : root.country;
-                color: root.state == "error" ? Theme.danger : Theme.text-secondary;
+                text: root.armed ? RecordingGuard.text
+                    : (root.state == StationState.loading || root.state == StationState.failed) && root.status != ""
+                    ? root.status : root.detail;
+                color: root.armed || root.state == StationState.failed ? Theme.danger-text : Theme.text-secondary;
                 font-size: Theme.font-sm;
+                font-weight: root.armed ? Theme.weight-semibold : Theme.weight-regular;
                 overflow: elide;
+                accessible-role: none;
             }
         }
 
-        // Codec badge, sized to its text
-        VerticalLayout {
-            alignment: center;
-            width: 64px;
+        // Codec and bitrate of the stream the row plays. With several
+        // streams they are a button that lists them, to play another.
+        Rectangle {
+            width: 152px;
 
-            if root.codec != "": HorizontalLayout {
-                alignment: end;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: root.action-size;
+                border-radius: Theme.radius-sm;
+                background: !root.has-streams ? transparent
+                    : streams-touch.pressed ? Theme.pressed-bg
+                    : streams-touch.has-hover || root.streams-open ? Theme.hover-bg : transparent;
+                animate background { duration: Theme.fast; }
 
-                Rectangle {
-                    width: min(64px, codec-text.preferred-width + 12px);
-                    height: 18px;
-                    border-radius: Theme.radius-sm;
-                    background: Theme.elevated;
-                    border-width: 1px;
-                    border-color: Theme.hairline;
+                // The button, for screen readers (a role can't depend on
+                // a property)
+                if root.has-streams: Rectangle {
+                    accessible-role: button;
+                    accessible-label: "Streams";
+                    accessible-action-default => { root.streams-clicked(); }
+                }
 
-                    codec-text := Text {
-                        x: 6px;
-                        width: parent.width - 12px;
-                        text: root.codec;
+                // Without several streams the click is the row's
+                streams-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if root.has-streams {
+                            root.streams-clicked();
+                        } else {
+                            root.clicked();
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space-4;
+                padding-right: Theme.space-4;
+                spacing: Theme.space-8;
+
+                // Codec badge, sized to its text
+                VerticalLayout {
+                    alignment: center;
+                    width: 64px;
+
+                    if root.codec != "": HorizontalLayout {
+                        alignment: end;
+
+                        Rectangle {
+                            width: min(64px, codec-text.preferred-width + 12px);
+                            height: 18px;
+                            border-radius: Theme.radius-sm;
+                            background: Theme.elevated;
+                            border-width: 1px;
+                            border-color: Theme.hairline;
+
+                            codec-text := Text {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                text: root.codec;
+                                color: Theme.text-secondary;
+                                font-size: Theme.font-xs;
+                                font-weight: Theme.weight-semibold;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+
+                // Bitrate
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+
+                    Text {
+                        text: root.bitrate > 0 ? "\{root.bitrate} kbps" : "";
                         color: Theme.text-secondary;
-                        font-size: Theme.font-xs;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        overflow: elide;
+                        font-size: Theme.font-sm;
+                        horizontal-alignment: right;
+                        accessible-role: none;
+                    }
+                }
+
+                // More streams to pick from
+                VerticalLayout {
+                    alignment: center;
+                    width: Theme.icon-sm;
+
+                    if root.has-streams: Icon {
+                        width: Theme.icon-sm;
+                        height: Theme.icon-sm;
+                        source: @image-url("../icons/chevron-down.svg");
+                        colorize: streams-touch.has-hover || root.streams-open
+                            ? Theme.text-primary : Theme.text-secondary;
                     }
                 }
             }
         }
 
-        // Bitrate
-        VerticalLayout {
-            alignment: center;
-            width: 60px;
-
-            Text {
-                text: root.bitrate > 0 ? "\{root.bitrate} kbps" : "";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                horizontal-alignment: right;
-            }
-        }
-
         // Add to or remove from favorites without playing; last, like
-        // row actions elsewhere, so the details line up to its left
+        // row actions elsewhere, so the details line up to its left. For
+        // the pointer: on the keyboard the list's favorite key does it.
         VerticalLayout {
             alignment: center;
-            width: 30px;
+            width: root.action-size;
 
             Rectangle {
-                width: 30px;
-                height: 30px;
-                border-radius: 15px;
-                background: star-touch.has-hover ? Theme.menu-hover : transparent;
+                width: root.action-size;
+                height: self.width;
+                border-radius: self.height / 2;
+                background: star-touch.pressed ? Theme.pressed-bg
+                    : star-touch.has-hover ? Theme.hover-bg : transparent;
                 animate background { duration: Theme.fast; }
 
                 accessible-role: button;
-                accessible-label: root.is-favorite ? "Remove from favorites" : "Add to favorites";
+                accessible-label: root.is-favorite ? "Remove from Favorites" : "Add to Favorites";
                 accessible-action-default => { root.favorite-clicked(); }
 
                 Icon {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
-                    width: 16px;
-                    height: 16px;
+                    width: Theme.icon-md;
+                    height: Theme.icon-md;
                     source: root.is-favorite ? @image-url("../icons/star.svg")
                         : @image-url("../icons/star-regular.svg");
-                    colorize: root.is-favorite ? Theme.accent
-                        : star-touch.has-hover ? Theme.text-primary : Theme.text-tertiary;
+                    colorize: root.is-favorite ? Theme.accent-graphic
+                        : star-touch.has-hover ? Theme.text-primary : surface.faint-color;
                 }
 
                 star-touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { root.favorite-clicked(); }
                 }
-
-                star-keys := ButtonKeys {
-                    activated => { root.favorite-clicked(); }
-                }
-
-                if star-keys.has-focus: FocusRing {
-                    radius: parent.border-radius;
-                }
             }
         }
     }
 }
 
-// A filter under the search box: "Any country" or the one chosen, with a
-// ✕ to clear it. Clicking it opens the list to choose from.
-component FilterChip inherits Rectangle {
-    // "Any country" and the like when nothing is chosen
-    in property <string> any-label;
-    // The chosen value, empty for Any
-    in property <string> value;
-    in property <image> flag;
+// A quiet action (Reset beside the filters, Undo in its offer), as under
+// the favorites list: accent text, underlined while hovered or focused
+component TextButton inherits Rectangle {
+    in property <string> label;
+    out property <bool> has-focus: keys.has-focus;
     callback clicked();
-    callback cleared();
 
-    property <bool> active: root.value != "";
-
-    height: 30px;
-    min-width: 0;
-    horizontal-stretch: 1;
-    border-radius: self.height / 2;
-    background: touch.has-hover ? Theme.menu-hover : Theme.surface;
-    border-width: 1px;
-    border-color: root.active ? Theme.accent : Theme.hairline;
-    animate background, border-color { duration: Theme.fast; }
+    height: Theme.row-menu;
+    width: text.preferred-width + 2 * Theme.space-8;
+    border-radius: Theme.radius-sm;
     forward-focus: keys;
 
     accessible-role: button;
-    accessible-label: root.active ? root.value : root.any-label;
+    accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
 
     touch := TouchArea {
@@ -277,150 +307,88 @@ component FilterChip inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
+    text := Text {
+        text: root.label;
+        color: Theme.accent-text;
+        font-size: Theme.font-base;
+        font-weight: Theme.weight-semibold;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    if touch.has-hover || keys.has-focus: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height + text.preferred-height) / 2 - 1px;
+        width: text.preferred-width;
+        height: 1px;
+        background: Theme.accent-text;
+    }
+
     keys := ButtonKeys {
         activated => { root.clicked(); }
     }
 
+    // Inside its own edge: in the side panel it sits against the edges
+    // that cut the panel off
     if keys.has-focus: FocusRing {
         radius: root.border-radius;
-    }
-
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: root.active ? 4px : 10px;
-        spacing: 6px;
-
-        if root.active && root.flag.width > 0: VerticalLayout {
-            alignment: center;
-
-            Image {
-                source: root.flag;
-                width: 18px;
-                height: 13px;
-                image-fit: contain;
-            }
-        }
-
-        Text {
-            text: root.active ? root.value : root.any-label;
-            color: root.active ? Theme.text-primary : Theme.text-secondary;
-            font-size: Theme.font-md;
-            font-weight: root.active ? 600 : 400;
-            vertical-alignment: center;
-            horizontal-stretch: 1;
-            overflow: elide;
-        }
-
-        if !root.active: VerticalLayout {
-            alignment: center;
-
-            Icon {
-                width: 10px;
-                height: 10px;
-                source: @image-url("../icons/chevron-down.svg");
-                colorize: Theme.text-secondary;
-            }
-        }
-
-        // Clear the filter
-        if root.active: Rectangle {
-            width: 22px;
-            height: 22px;
-            y: (parent.height - self.height) / 2;
-            border-radius: self.height / 2;
-            background: clear-touch.has-hover ? Theme.hairline : transparent;
-            accessible-role: button;
-            accessible-label: "Clear \{root.value}";
-            accessible-action-default => { root.cleared(); }
-
-            clear-touch := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.cleared(); }
-            }
-
-            Icon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 10px;
-                height: 10px;
-                source: @image-url("../icons/xmark.svg");
-                colorize: clear-touch.has-hover ? Theme.text-primary : Theme.text-secondary;
-            }
-        }
+        offset: 0px;
     }
 }
 
-// Clears every filter; greyed out while none is set
-component ResetFiltersButton inherits Rectangle {
-    in property <bool> enabled;
-    callback clicked();
+// A section of the side panel while its picks are loading, or after they
+// could not be loaded: one quiet line, and Try Again after a failure. As
+// tall as the picks it stands for, so the panel keeps its shape.
+component PicksStatus inherits Rectangle {
+    // "countries": "Loading countries…"
+    in property <string> plural;
+    in property <bool> failed;
+    callback retry();
 
-    height: 30px;
-    width: row.preferred-width + 24px;
-    border-radius: self.height / 2;
-    background: root.enabled && touch.has-hover ? Theme.menu-hover : transparent;
-    animate background { duration: Theme.fast; }
-    forward-focus: keys;
+    height: 5 * Theme.row-menu;
 
-    accessible-role: button;
-    accessible-label: "Reset filters";
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled {
-            root.clicked();
-        }
-    }
+    VerticalLayout {
+        alignment: start;
 
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.clicked(); }
-    }
+        HorizontalLayout {
+            height: Theme.row-menu;
+            padding-left: Theme.space-8;
+            padding-right: Theme.space-8;
 
-    keys := ButtonKeys {
-        enabled: root.enabled;
-        activated => { root.clicked(); }
-    }
-
-    if keys.has-focus: FocusRing {
-        radius: root.border-radius;
-    }
-
-    row := HorizontalLayout {
-        x: 12px;
-        spacing: 6px;
-
-        VerticalLayout {
-            alignment: center;
-
-            Icon {
-                width: 12px;
-                height: 12px;
-                source: @image-url("../icons/rotate-left.svg");
-                colorize: root.enabled ? Theme.accent-text : Theme.text-secondary;
+            Text {
+                text: root.failed ? "Can't load \{root.plural}" : "Loading \{root.plural}…";
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                overflow: elide;
+                // Said when it appears
+                accessible-live-region: polite;
             }
         }
 
-        Text {
-            text: "Reset filters";
-            color: root.enabled ? Theme.accent-text : Theme.text-secondary;
-            opacity: root.enabled ? 1 : 0.6;
-            font-size: Theme.font-md;
-            font-weight: 500;
-            vertical-alignment: center;
+        if root.failed: HorizontalLayout {
+            alignment: start;
+
+            TextButton {
+                label: "Try Again";
+                clicked => { root.retry(); }
+            }
         }
     }
 }
 
 export component StationBrowserDialog inherits Rectangle {
-    in property <bool> search-shortcut-enabled;
+    // Opens a filter's list (the snapshot tool)
+    in property <string> snapshot-overlay;
     in-out property <bool> show-dialog: false;
     in-out property <bool> search-loading: false;
     in-out property <bool> search-loading-more: false;
     in-out property <string> search-error: "";
     // Seconds until a failed request is tried again on its own
     in-out property <int> retry-in: 0;
-    // The first page's Try again has the focus
+    // Try Again (the first page's, or the next page's under the list) has
+    // the focus
     property <bool> retry-focused;
     in-out property <[BrowseStation]> search-results: [];
     in-out property <[image]> browse-logos: [];
@@ -435,6 +403,179 @@ export component StationBrowserDialog inherits Rectangle {
     // The directory's slug
     in-out property <string> genre-code: "";
     property <bool> filtered: root.country-code != "" || root.genre-code != "";
+    // The order of the results: "popular" (the best match first when a
+    // name is searched, else the most played), "name" (A to Z) or
+    // "most-played" (also when a name is searched). Kept between runs; not
+    // a filter, so Reset leaves it alone.
+    in-out property <string> sort-order: "popular";
+    // The order was picked from its list
+    callback sort-order-changed(string);
+    // Without a name the most played come first either way, so the list
+    // offers "Most played" only while one is typed
+    // Set when the text changes rather than bound to it: a binding would
+    // have everything that reads it (the order's pill, the panel's list,
+    // the Search button) drawn again on every key typed
+    property <bool> named;
+    changed search-query => { self.named = self.search-query != ""; }
+    property <[string]> sort-labels: root.named
+        ? ["Best match", "Name, A to Z", "Most played"] : ["Best match", "Name, A to Z"];
+    // The row of that list the pill shows: follows the order and the name
+    // (set, not bound: the list writes it when a row is picked)
+    property <int> sort-shown;
+    changed sort-order => { self.sort-shown = self.sort-row(); }
+    changed named => { self.sort-shown = self.sort-row(); }
+
+    pure function sort-row() -> int {
+        return root.sort-order == "name" ? 1 : root.sort-order == "most-played" && root.named ? 2 : 0;
+    }
+
+    function pick-order(order: string) {
+        root.sort-order = order;
+        root.sort-order-changed(order);
+        root.run-search();
+    }
+
+    // Finger sizes, in the kiosk build: 44px fields, pills, buttons and
+    // menu rows. The results keep their 56px rows, which a finger hits.
+    property <bool> touch: Platform.touch;
+    // A wide window has the filters and the order in a panel beside the
+    // results, each a short list in view; a narrower one has them in the
+    // row of pills. Both show the same properties, so a window resized
+    // across that width keeps its filters and its order. Never with
+    // finger sizes: the kiosk keeps the pills on any screen.
+    property <bool> wide: root.width >= Defaults.station-browser-wide-from && !root.touch;
+    // How far the panel pushes the search field and the results aside
+    property <length> side-inset: root.wide ? Defaults.station-browser-panel-width + Theme.space-16 : 0px;
+    changed wide => {
+        // The pills or the panel went away, maybe with the focus: the
+        // search field takes it, so Esc still closes the dialog. The
+        // results keep it.
+        if root.show-dialog && !root.list-focused {
+            root.streams-row = -1;
+            root.focus-search-request += 1;
+        }
+    }
+    // The panel's picks: the countries and the genres with the most
+    // stations (five of each), loading or failed. One request brings both.
+    in-out property <[FilterEntry]> top-countries: [];
+    in-out property <[FilterEntry]> top-genres: [];
+    in-out property <bool> top-loading: false;
+    in-out property <string> top-error: "";
+    // The panel shows, or Try Again in it: fill the picks
+    callback load-top-filters();
+    // The orders as the panel's picks, and the one in force
+    property <[FilterEntry]> sort-entries: root.named
+        ? [
+            { name: "Best match", code: "popular" },
+            { name: "Name, A to Z", code: "name" },
+            { name: "Most played", code: "most-played" },
+        ]
+        : [{ name: "Best match", code: "popular" }, { name: "Name, A to Z", code: "name" }];
+    property <string> sort-shown-code: root.sort-order == "name" ? "name"
+        : root.sort-order == "most-played" && root.named ? "most-played" : "popular";
+    // How many stations the directory has for this search (-1: it didn't say)
+    in property <int> total: -1;
+    // How many stations are listed, of how many: "100 of 2500 stations"
+    // (plain numbers, no thousands separator). Without the directory's
+    // total, "100+ stations" while it has more.
+    out property <string> count-label: root.search-results.length == 0 ? ""
+        : root.total > root.search-results.length
+            ? "\{root.search-results.length} of \{root.total} stations"
+        : root.search-results.length == 1 && !root.has-more ? "1 station"
+        : "\{root.search-results.length}\{root.has-more ? "+" : ""} stations";
+
+    // Another list is on its way while this one stays on screen (a filter
+    // or the order changed, or another name is searched)
+    // An answer that found nothing stays the same way (was-empty), so
+    // "No stations found" doesn't blink to "Loading stations…" and back
+    // with every pause while a name is typed.
+    property <bool> was-empty;
+    property <bool> reloading: root.search-loading && (root.search-results.length > 0 || root.was-empty);
+    // Said with a line over the list, once it has taken a moment: a quick
+    // answer changes the rows and nothing else
+    out property <bool> reload-hint;
+    changed reloading => {
+        if !self.reloading {
+            self.reload-hint = false;
+        }
+    }
+    reload-timer := Timer {
+        interval: Defaults.search-busy-after;
+        running: root.reloading && !root.reload-hint;
+        triggered => { root.reload-hint = true; }
+    }
+    // The answer came (Rust calls this once the new list, or none, is on
+    // screen). The new list starts at its top (Rust scrolled it there); if
+    // the old one had the focus, the keyboard's row is the first. No list
+    // (nothing found, or the directory failed): the search field takes the
+    // focus the list had, so Esc still closes the dialog.
+    // Not a `changed search-loading` handler: those run a moment later,
+    // and an answer that comes at once (from the disk cache) has the
+    // property back as it was before one has looked.
+    public function list-answered() {
+        root.was-empty = root.search-results.length == 0 && root.search-error == "";
+        if root.search-results.length == 0 {
+            root.active-row = -1;
+            if root.list-focused {
+                root.list-focused = false;
+                root.focus-search-request += 1;
+            }
+        } else {
+            root.active-row = root.list-focused ? 0 : -1;
+        }
+        // A streams menu was the old list's
+        root.streams-row = -1;
+    }
+
+    // One of the panel's five picks has this code
+    pure function in-top(entries: [FilterEntry], code: string) -> bool {
+        return entries[0].code == code || entries[1].code == code || entries[2].code == code
+            || entries[3].code == code || entries[4].code == code;
+    }
+
+    // A pick in the panel sets the filter; picking the one in force
+    // clears it
+    function toggle-country(entry: FilterEntry) {
+        if entry.code == root.country-code {
+            root.country-name = "";
+            root.country-code = "";
+        } else {
+            root.country-name = entry.name;
+            root.country-code = entry.code;
+            root.country-flag = entry.flag;
+        }
+        root.run-search();
+    }
+
+    function toggle-genre(entry: FilterEntry) {
+        if entry.code == root.genre-code {
+            root.genre-name = "";
+            root.genre-code = "";
+        } else {
+            root.genre-name = entry.name;
+            root.genre-code = entry.code;
+        }
+        root.run-search();
+    }
+    property <length> field-height: root.touch ? Theme.control-touch : Theme.control-field;
+    property <length> pill-height: root.touch ? Theme.control-touch : Theme.control-pill;
+    property <length> link-height: root.touch ? Theme.control-touch : Theme.row-menu;
+    // How far the pill row fades out at an edge it is scrolled past
+    property <length> pill-fade: Theme.space-24;
+    // The filter list opened last ("country" or "genre"): its rows that
+    // match the typed text, and whether they are loading or failed. One
+    // list is open at a time, so both filters use these.
+    in-out property <string> filter-kind: "";
+    in-out property <[FilterEntry]> filter-entries: [];
+    in-out property <string> filter-text: "";
+    in-out property <bool> filter-loading: false;
+    in-out property <string> filter-error: "";
+    // A favorite was just removed: its Undo is offered here too
+    in property <bool> can-undo;
+    callback undo-requested();
+    callback undo-dismissed();
+    // The Undo offer has the focus
+    property <bool> undo-focused;
     // Current playback, so the row of the station being played shows its
     // state even while the dialog hides the player
     in property <string> playing-url;
@@ -442,13 +583,74 @@ export component StationBrowserDialog inherits Rectangle {
     in property <bool> play-loading;
     in property <bool> play-error;
     in property <string> play-status;
+    // A recording is running: picking another station would end it, so
+    // the first pick only arms the row (see RecordingGuard)
+    in property <bool> recording;
+    property <string> armed: "";
+    changed recording => {
+        if !self.recording {
+            self.armed = "";
+        }
+        // Another stream would end the recording like another station
+        self.streams-row = -1;
+    }
+    // The row whose list of streams is open (-1: none), and the list's
+    // row under the arrow keys
+    property <int> streams-row: -1;
+    property <int> streams-active: -1;
+
+    function open-streams(row: int) {
+        if root.recording || row < 0 || root.search-results[row].streams.length < 2 {
+            return;
+        }
+        root.active-row = row;
+        root.streams-active = -1;
+        root.streams-row = row;
+    }
+
+    function close-streams() {
+        root.streams-row = -1;
+        // The keys go back to the list
+        root.focus-list-request += 1;
+    }
+
+    // Play the row with another of its streams
+    function pick-stream(stream: int) {
+        let row = root.streams-row;
+        root.close-streams();
+        root.stream-picked(row, stream);
+        root.pick(root.search-results[row]);
+    }
     // Row picked last (provider ID or URL); the played URL may differ
     // after resolving a playlist or matching a favorite
     property <string> picked: "";
+    // The keyboard's row in the results (-1: none yet), whether the list
+    // has the focus, and requests to give it or the search field the focus
+    out property <int> active-row: -1;
+    out property <bool> list-focused;
+    property <int> focus-list-request;
+    property <int> focus-search-request;
+    // The on-screen keyboard (the kiosk only): up after a tap on the search
+    // field; away after Search, its Hide key, a tap on the results, or
+    // when the field loses the focus. The dialog then ends above it.
+    property <bool> keyboard-open: false;
+    property <bool> keyboard-shown: root.touch && root.keyboard-open;
     changed show-dialog => {
+        if self.show-dialog {
+            root.opened();
+        }
         if !self.show-dialog {
+            root.keyboard-open = false;
+            root.streams-row = -1;
             root.picked = "";
+            root.armed = "";
+            root.undo-focused = false;
             root.closed();
+            // A long list went back to its first page: the keyboard's row
+            // is not in it any more
+            if root.active-row >= root.search-results.length {
+                root.active-row = -1;
+            }
         }
     }
     in-out property <string> search-query: "";
@@ -462,6 +664,8 @@ export component StationBrowserDialog inherits Rectangle {
     callback visible-rows-changed();
     // The dialog closed: its logos can be let go
     callback closed();
+    // It opened, on the list it had (a list kept long is asked for again)
+    callback opened();
 
     function show-rows(first: int, count: int) {
         root.visible-first = first;
@@ -469,64 +673,309 @@ export component StationBrowserDialog inherits Rectangle {
         root.visible-rows-changed();
     }
 
-    // Search by name within the filters (query, country code, genre slug);
-    // with nothing given, the most played stations
-    callback search-stations(string, string, string);
-    // Open the list of countries or genres ("country", "genre") to choose a
-    // filter from
-    callback pick-filter(string);
+    // Search by name within the filters, in an order (query, country code,
+    // genre slug, order); with nothing given, the most played stations
+    callback search-stations(string, string, string, string);
+    // The same for a name being typed (search as you type): a short first
+    // page, as the list shows a few rows while the keys come
+    callback search-typed(string, string, string, string);
+    // A key was typed: how long to wait for the next one before the text
+    // is searched, given the shortest wait. It follows the typist's pace,
+    // so a slow typist's word is not searched between its letters.
+    callback typing-wait(duration) -> duration;
+    // A filter's list opens: fill it with the countries or genres
+    // ("country", "genre")
+    callback load-filter-entries(string);
+    // Show only the entries of the open list that match the text
+    callback filter-filter-entries(string);
     callback load-more();
     // Try the failed request again (the first page, or the next one)
     callback retry();
     callback station-selected(BrowseStation);
     callback favorite-toggled(BrowseStation);
+    // Another stream was picked for the result at this row (row, index in
+    // its streams): the row plays that one from now on. It is played next.
+    callback stream-picked(int, int);
 
-    // Search again with the query on screen, for a filter just changed
-    public function run-search() {
-        root.shown-query = root.search-query;
-        root.list-scroll = 0;
-        root.search-loading = true;
-        root.search-stations(root.search-query, root.country-code, root.genre-code);
+    // Ask for the next page, unless it is on its way or has failed (then
+    // the countdown or Try Again fetches it), or the list is about to be
+    // replaced
+    function fetch-more() {
+        if root.has-more && !root.search-loading && !root.search-loading-more && root.search-error == "" {
+            root.search-loading-more = true;
+            root.load-more();
+        }
     }
 
-    if show-dialog: DialogShell {
-        title: "Search Radio Stations";
-        subtitle: "From the Radiotrope station directory";
-        card-width: Defaults.station-browser-width;
-        card-height: Defaults.station-browser-height;
+    pure function key-of(station: BrowseStation) -> string {
+        return station.provider-id != "" ? station.provider-id : station.url;
+    }
+
+    // The station the player has now (the row picked here, or before any
+    // pick the one whose URL is loaded)
+    pure function is-current(station: BrowseStation) -> bool {
+        return root.picked != "" ? root.picked == root.key-of(station) : station.url == root.playing-url;
+    }
+
+    function pick(station: BrowseStation) {
+        // While recording, a first pick of another station only arms its
+        // row; the same pick again in time switches (and ends the recording)
+        if root.recording && !root.is-current(station) && root.armed != root.key-of(station) {
+            root.armed = root.key-of(station);
+            arm-timer.running = true;
+            arm-timer.restart();
+            return;
+        }
+        root.armed = "";
+        arm-timer.running = false;
+        root.picked = root.key-of(station);
+        root.station-selected(station);
+    }
+
+    arm-timer := Timer {
+        interval: RecordingGuard.confirm-time;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.armed = "";
+        }
+    }
+
+    // The row clicked here; before any click, the row whose URL is playing
+    pure function state-of(station: BrowseStation) -> StationState {
+        return !root.is-current(station) ? StationState.none
+            : root.play-error ? StationState.failed
+            : root.play-loading ? StationState.loading
+            : root.is-playing ? StationState.playing : StationState.none;
+    }
+
+    pure function join(a: string, b: string) -> string {
+        return a == "" ? b : b == "" ? a : "\{a}, \{b}";
+    }
+
+    // Two parts of a status line
+    pure function dot(a: string, b: string) -> string {
+        return a == "" ? b : b == "" ? a : "\{a} · \{b}";
+    }
+
+    function open-filter(kind: string) {
+        root.filter-kind = kind;
+        root.filter-text = "";
+        root.load-filter-entries(kind);
+    }
+
+    function reset-filters() {
+        root.country-name = "";
+        root.country-code = "";
+        root.genre-name = "";
+        root.genre-code = "";
+        root.run-search();
+    }
+
+    // The snapshot tool's states of the dialog
+    public function stage(detail: string) {
+        root.search-query = detail == "empty" ? "no such station" : detail == "popular" ? "" : "jazz";
+        if detail == "filtered" || detail == "filtered-empty" || detail == "next-loading"
+            || detail == "next-error" || detail == "reloading" {
+            root.country-code = "GB";
+            root.country-name = "United Kingdom";
+            root.genre-code = "jazz";
+            root.genre-name = "Jazz";
+        }
+        // The longest names the pill row has to hold
+        if detail == "long-filters" || detail == "long-filters-keys" {
+            root.country-code = "AE";
+            root.country-name = "United Arab Emirates";
+            root.genre-code = "drum-and-bass";
+            root.genre-name = "Drum and Bass";
+            root.sort-order = "name";
+        }
+        // A country and a genre that are not among the panel's five picks
+        if detail == "filtered-other" {
+            root.country-code = "PT";
+            root.country-name = "Portugal";
+            root.genre-code = "ambient";
+            root.genre-name = "Ambient";
+        }
+        if detail == "sorted" {
+            root.sort-order = "name";
+        }
+        root.named = root.search-query != "";
+        root.sort-shown = root.sort-row();
+        root.show-dialog = true;
+        root.keyboard-open = detail == "osk";
+        // The filters changed and the directory is taking its time
+        if detail == "reloading" {
+            root.search-loading = true;
+            root.reload-hint = true;
+        }
+        if detail == "streams" {
+            root.open-streams(0);
+        }
+    }
+
+    // A result in one sentence for screen readers: its status or country,
+    // the genres, the codec, the bitrate, and whether it is a favorite
+    pure function describe(station: BrowseStation, state: StationState) -> string {
+        return root.join(root.join(root.join(root.join(root.join(root.join(
+            root.armed != "" && root.armed == root.key-of(station) ? RecordingGuard.spoken : "",
+            (state == StationState.loading || state == StationState.failed) && root.play-status != ""
+                ? root.play-status
+                : state == StationState.playing ? root.join("Playing", station.country) : station.country),
+            station.genres),
+            station.codec),
+            station.bitrate > 0 ? "\{station.bitrate} kbps" : ""),
+            station.streams.length > 1 ? "\{station.streams.length} streams" : ""),
+            station.is-favorite ? "in favorites" : "");
+    }
+
+    function take-undo() {
+        root.undo-requested();
+    }
+
+    // Search again with the query on screen, for a filter just changed
+    // (a name too short to search as it is typed lists what the filters
+    // give, unless Enter searched it: then it stays searched)
+    public function run-search() {
+        let whole = TextUtil.search-name(root.search-query, false);
+        root.search-for(whole == root.shown-query ? whole : TextUtil.search-name(root.search-query, true));
+    }
+
+    function search-for(name: string) {
+        typing-timer.running = false;
+        // The list on screen stays, with its place and the focus, until
+        // the new one comes
+        root.shown-query = name;
+        root.search-loading = true;
+        root.search-stations(name, root.country-code, root.genre-code, root.sort-order);
+    }
+
+    // Search as you type: a key restarts the wait, and the list is searched
+    // once the keys pause (Defaults.search-typing-delay, or longer for a
+    // slow typist: see typed()). A text too short to search (one letter;
+    // one CJK character is enough) lists what the filters give, as an
+    // empty box does.
+    typing-timer := Timer {
+        interval: Defaults.search-typing-delay;
+        running: false;
+        triggered => {
+            self.running = false;
+            let name = TextUtil.search-name(root.search-query, true);
+            // Its list is on screen or on its way already (also a single
+            // letter that Enter searched)
+            if name == root.shown-query || TextUtil.search-name(root.search-query, false) == root.shown-query {
+                return;
+            }
+            root.shown-query = name;
+            root.search-loading = true;
+            root.search-typed(name, root.country-code, root.genre-code, root.sort-order);
+        }
+    }
+
+    function typed() {
+        let shortest = root.keyboard-shown ? Defaults.search-typing-delay-osk : Defaults.search-typing-delay;
+        // Never under the shortest wait (nor when nothing answers)
+        typing-timer.interval = max(shortest, root.typing-wait(shortest));
+        typing-timer.running = true;
+        typing-timer.restart();
+    }
+
+    // Enter, the Search button or the keyboard's Search key: what is
+    // typed is searched at once, unless its list is on screen already
+    // (searched while it was typed) and nothing failed
+    function search-now() {
+        let waiting = typing-timer.running;
+        typing-timer.running = false;
+        if root.search-query == "" && root.shown-query == "" {
+            return;
+        }
+        let name = TextUtil.search-name(root.search-query, false);
+        if !waiting && root.search-error == "" && name == root.shown-query {
+            return;
+        }
+        root.search-for(name);
+    }
+
+    if show-dialog: shell := DialogShell {
+        // Ends a little above the on-screen keyboard while it is up (from
+        // the top: a shorter shell would otherwise be centred)
+        y: 0;
+        height: root.keyboard-shown ? root.height - KeyboardSize.height + Theme.viewport-inset - 2px : root.height;
+        title: "Search Stations";
+        // With the keyboard up the title and the pills fold away and the
+        // search field stands at the top, so the results have the room
+        title-folded: root.keyboard-shown;
+        content-padding: root.keyboard-shown ? Theme.space-8 : Theme.dialog-padding;
+        // The card grows with the window, so a big one shows more stations
+        card-width: root.wide ? Defaults.station-browser-panel-card-width
+            : root.width >= Defaults.station-browser-wide-from
+            ? Defaults.station-browser-wide-width : Defaults.station-browser-width;
+        card-height: max(Defaults.station-browser-height,
+            min(root.height * 0.92, Defaults.station-browser-max-height));
         auto-focus: false;
         close-requested => { root.show-dialog = false; }
         capture-key(event) => {
-            if DesktopShortcuts.enabled && root.search-shortcut-enabled
-                && DesktopShortcuts.match-key(event) == ShortcutAction.search {
+            if DesktopShortcuts.enabled && DesktopShortcuts.match-key(event) == ShortcutAction.search {
                 search-input.focus-input();
+                return accept;
+            }
+            // While the Undo of a favorite just removed is offered, its
+            // shortcut takes it (the offer is on screen, so it is what the
+            // key means, also in the search box)
+            if root.can-undo && DesktopShortcuts.enabled
+                && DesktopShortcuts.match-key(event) == ShortcutAction.undo-remove {
+                root.take-undo();
+                return accept;
+            }
+            // Down from the search field goes into the results
+            if event.text == Key.DownArrow && search-input.has-focus && root.search-results.length > 0
+                && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                root.focus-list-request += 1;
                 return accept;
             }
             return reject;
         }
 
-        // Search input
+        // Search input: the field and Search share one height
         HorizontalLayout {
-            spacing: 8px;
-            height: 36px;
+            padding-left: root.side-inset;
+            spacing: Theme.space-8;
+            height: root.field-height;
 
             search-input := StyledLineEdit {
+                height: root.field-height;
                 horizontal-stretch: 1;
                 clearable: true;
+                tap-to-type: root.touch;
+                tapped => { root.keyboard-open = true; }
+                changed has-focus => {
+                    if !self.has-focus {
+                        root.keyboard-open = false;
+                    }
+                }
                 init => { self.focus-input(); }
-                placeholder-text: "Search by station name...";
+                property <int> focus-request: root.focus-search-request;
+                changed focus-request => { self.focus-input(); }
+                // The Undo offer went away (taken, dismissed or timed out)
+                // while it had the focus: keep it in the dialog
+                property <bool> undo-offered: root.can-undo;
+                changed undo-offered => {
+                    if !self.undo-offered && root.undo-focused {
+                        root.undo-focused = false;
+                        self.focus-input();
+                    }
+                }
+                label: "Search by station name";
+                placeholder-text: "Search the station directory by name";
                 text <=> root.search-query;
                 accepted(query) => {
-                    if root.search-query != "" || root.shown-query != "" {
-                        root.run-search();
-                    }
+                    root.keyboard-open = false;
+                    root.search-now();
                 }
-                // Emptying the box (backspace or ✕) brings back the default list
-                edited(query) => {
-                    if query == "" && root.shown-query != "" {
-                        root.run-search();
-                    }
-                }
+                // Each key searches once the keys pause; emptying the box
+                // brings back the default list the same way
+                edited(query) => { root.typed(); }
+                // ✕ brings it back at once
                 cleared => {
                     if root.shown-query != "" {
                         root.run-search();
@@ -536,308 +985,1014 @@ export component StationBrowserDialog inherits Rectangle {
 
             AccentButton {
                 label: "Search";
-                enabled: root.search-query != "";
+                height: root.field-height;
+                enabled: root.named;
                 clicked => {
                     if root.search-query != "" {
-                        root.run-search();
+                        root.search-now();
                     }
                 }
             }
         }
 
-        // Filters: country and genre
-        HorizontalLayout {
-            spacing: 8px;
+        // One row of pills: the country and genre filters (each opens a
+        // list to choose from, narrowed by typing), Reset while one is set,
+        // and at the right end the order and how many stations are listed.
+        // In a window too narrow for long names the pills scroll sideways
+        // (a drag, the wheel, or Tab to a pill); the count stays put.
+        // A wide window has the side panel instead. Not while the
+        // on-screen keyboard is up either: the results keep the room
+        if !root.wide && !root.keyboard-shown: HorizontalLayout {
+            height: root.pill-height;
 
-            FilterChip {
-                any-label: "Any country";
-                value: root.country-name;
-                flag: root.country-flag;
-                clicked => { root.pick-filter("country"); }
-                cleared => {
-                    root.country-name = "";
-                    root.country-code = "";
-                    root.run-search();
+            TouchArea {
+                horizontal-stretch: 1;
+                min-width: 0;
+                // The wheel moves the row sideways when it overflows
+                scroll-event(event) => {
+                    if pills-flick.content-width <= pills-flick.width || event.delta-y == 0 {
+                        return reject;
+                    }
+                    pills-flick.content-x = clamp(pills-flick.content-x + event.delta-y,
+                        pills-flick.width - pills-flick.content-width, 0px);
+                    return accept;
+                }
+
+                // Taller than the row, so the focus ring of Reset shows whole
+                pills-flick := Flickable {
+                    property <length> slack: Theme.space-6;
+                    y: -self.slack;
+                    height: parent.height + 2 * self.slack;
+                    content-width: max(self.width, pills.preferred-width);
+                    content-height: self.height;
+
+                    // Scroll just far enough to show a pill, clear of the
+                    // faded edge
+                    function reveal(x: length, width: length) {
+                        let left = -self.content-x;
+                        let target = x - root.pill-fade < left ? x - root.pill-fade
+                            : x + width + root.pill-fade > left + self.width
+                                ? x + width + root.pill-fade - self.width
+                            : left;
+                        self.content-x = -clamp(target, 0px, max(0px, self.content-width - self.width));
+                    }
+
+                    // A shorter name, or a wider window: no gap is left
+                    function settle() {
+                        self.content-x = -clamp(-self.content-x, 0px, max(0px, self.content-width - self.width));
+                    }
+                    changed content-width => { self.settle(); }
+                    changed width => { self.settle(); }
+
+                    pills := HorizontalLayout {
+                        y: pills-flick.slack;
+                        width: pills-flick.content-width;
+                        height: root.pill-height;
+                        spacing: Theme.space-8;
+
+                        FilterDropdown {
+                            compact: true;
+                            touch: root.touch;
+                            name: "Country";
+                            any-label: "Any country";
+                            plural: "countries";
+                            list-label: "Countries";
+                            value: root.country-name;
+                            selected-code: root.country-code;
+                            flag: root.country-flag;
+                            show-flags: true;
+                            entries: root.filter-entries;
+                            loading: root.filter-loading;
+                            error: root.filter-error;
+                            filter-text <=> root.filter-text;
+                            popup-bounds: shell.popup-bounds;
+                            show-popup: root.snapshot-overlay == "filter-country" || root.snapshot-overlay == "filter-keys"
+                                || root.snapshot-overlay == "filter-loading" || root.snapshot-overlay == "filter-error"
+                                || root.snapshot-overlay == "filter-no-match" || root.snapshot-overlay == "filter-osk";
+                            show-keyboard: root.snapshot-overlay == "filter-osk";
+                            changed has-focus => {
+                                if self.has-focus {
+                                    pills-flick.reveal(self.x, self.width);
+                                }
+                            }
+                            opening => { root.open-filter("country"); }
+                            filter-entries(text) => { root.filter-filter-entries(text); }
+                            retry => { root.load-filter-entries("country"); }
+                            picked(entry) => {
+                                root.country-name = entry.name;
+                                root.country-code = entry.code;
+                                root.country-flag = entry.flag;
+                                root.run-search();
+                            }
+                            cleared => {
+                                root.country-name = "";
+                                root.country-code = "";
+                                root.run-search();
+                            }
+                        }
+
+                        FilterDropdown {
+                            compact: true;
+                            touch: root.touch;
+                            name: "Genre";
+                            any-label: "Any genre";
+                            plural: "genres";
+                            list-label: "Genres";
+                            value: root.genre-name;
+                            selected-code: root.genre-code;
+                            entries: root.filter-entries;
+                            loading: root.filter-loading;
+                            error: root.filter-error;
+                            filter-text <=> root.filter-text;
+                            popup-bounds: shell.popup-bounds;
+                            show-popup: root.snapshot-overlay == "filter-genre";
+                            changed has-focus => {
+                                if self.has-focus {
+                                    pills-flick.reveal(self.x, self.width);
+                                }
+                            }
+                            opening => { root.open-filter("genre"); }
+                            filter-entries(text) => { root.filter-filter-entries(text); }
+                            retry => { root.load-filter-entries("genre"); }
+                            picked(entry) => {
+                                root.genre-name = entry.name;
+                                root.genre-code = entry.code;
+                                root.run-search();
+                            }
+                            cleared => {
+                                root.genre-name = "";
+                                root.genre-code = "";
+                                root.run-search();
+                            }
+                        }
+
+                        // Only while a filter is set. The order is not one:
+                        // it stays as it is.
+                        if root.filtered: VerticalLayout {
+                            alignment: center;
+
+                            TextButton {
+                                label: "Reset";
+                                height: root.link-height;
+                                changed has-focus => {
+                                    if self.has-focus {
+                                        pills-flick.reveal(parent.x, parent.width);
+                                    }
+                                }
+                                clicked => {
+                                    // It goes away with the filters: the
+                                    // search field takes the focus first,
+                                    // so Esc still closes the dialog
+                                    search-input.focus-input();
+                                    root.reset-filters();
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 0;
+                            preferred-width: 0;
+                        }
+
+                        // The order: a list of two or three, with no text
+                        // box and nothing to clear. Never tinted.
+                        Dropdown {
+                            compact: true;
+                            touch: root.touch;
+                            label: "Sort order";
+                            items: root.sort-labels;
+                            selected <=> root.sort-shown;
+                            popup-bounds: shell.popup-bounds;
+                            show-popup: root.snapshot-overlay == "sort";
+                            init => { root.sort-shown = root.sort-row(); }
+                            changed has-focus => {
+                                if self.has-focus {
+                                    pills-flick.reveal(self.x, self.width);
+                                }
+                            }
+                            changed(index) => {
+                                root.pick-order(index == 1 ? "name" : index == 2 ? "most-played" : "popular");
+                            }
+                        }
+                    }
+                }
+
+                // More pills that way: the row fades out at that edge
+                if pills-flick.content-x < 0: Rectangle {
+                    x: 0;
+                    width: root.pill-fade;
+                    background: @linear-gradient(90deg, Theme.card 0%, Theme.card.with-alpha(0) 100%);
+                }
+                if pills-flick.content-x > pills-flick.width - pills-flick.content-width: Rectangle {
+                    x: parent.width - self.width;
+                    width: root.pill-fade;
+                    background: @linear-gradient(90deg, Theme.card.with-alpha(0) 0%, Theme.card 100%);
                 }
             }
 
-            FilterChip {
-                any-label: "Any genre";
-                value: root.genre-name;
-                clicked => { root.pick-filter("genre"); }
-                cleared => {
-                    root.genre-name = "";
-                    root.genre-code = "";
-                    root.run-search();
-                }
-            }
+            // How many are listed; "+" while the directory has more. With
+            // nothing listed it takes no room, and the order ends the row.
+            HorizontalLayout {
+                padding-left: count-text.text != "" ? Theme.space-12 : 0px;
 
-            ResetFiltersButton {
-                enabled: root.filtered;
-                clicked => {
-                    root.country-name = "";
-                    root.country-code = "";
-                    root.genre-name = "";
-                    root.genre-code = "";
-                    root.run-search();
+                count-text := Text {
+                    text: root.count-label;
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-sm;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    // Said when a search returns
+                    accessible-live-region: polite;
                 }
             }
         }
 
-        // Results area
+        // The side panel of a wide window, and the results beside it. The
+        // panel starts level with the search field, which stands over the
+        // results only. It comes after the field in the Tab order: Reset
+        // Filters, the countries, All countries, the genres, All genres,
+        // the orders, then the results.
         Rectangle {
             vertical-stretch: 1;
-            clip: true;
-            border-radius: Theme.radius-sm;
-            background: Theme.surface;
 
-            // Loading state
-            if root.search-loading && root.search-results.length == 0: Text {
-                text: "Loading...";
-                color: Theme.text-secondary;
-                font-size: Theme.font-base;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+            // Country and Genre: the five with the most stations to pick
+            // from with one click (again clears it), and a row that opens
+            // the whole list. Sort by: the orders. In a window too short
+            // for them all, they scroll; the count stays at the foot.
+            if root.wide: Rectangle {
+                property <length> rise: root.field-height + Theme.dialog-gap;
+                x: 0;
+                y: -self.rise;
+                width: Defaults.station-browser-panel-width;
+                height: parent.height + self.rise;
+                border-radius: Theme.radius-sm;
+                background: Theme.surface;
+                clip: true;
+                init => { root.load-top-filters(); }
 
-            // Counts down to the next try while a request has failed.
-            // It lives with the dialog, so nothing is retried while closed.
-            Timer {
-                interval: 1s;
-                running: root.search-error != "" && root.retry-in > 0;
-                triggered => {
-                    root.retry-in -= 1;
-                    if root.retry-in == 0 {
-                        root.retry();
-                        // Try again goes away while it loads: if it had
-                        // the focus, keep it in the dialog so Esc still works
-                        if root.retry-focused {
-                            root.retry-focused = false;
-                            search-input.focus-input();
+                VerticalLayout {
+                    padding: Theme.space-8;
+                    padding-top: Theme.space-4;
+                    spacing: Theme.space-4;
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        side-flick := Flickable {
+                            content-width: self.width;
+                            content-height: side-list.preferred-height;
+
+                            // Scroll just far enough to show a row
+                            function reveal(y: length, height: length) {
+                                let shown = -self.content-y;
+                                let target = y < shown ? y
+                                    : y + height > shown + self.height ? y + height - self.height
+                                    : shown;
+                                self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                            }
+
+                            side-list := VerticalLayout {
+                                width: side-flick.width;
+                                height: self.preferred-height;
+                                alignment: start;
+                                spacing: Theme.space-2;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        horizontal-stretch: 1;
+                                        title: "COUNTRY";
+                                    }
+
+                                    // Only while a filter is set. The
+                                    // order is not one: it stays as it is.
+                                    if root.filtered: TextButton {
+                                        label: "Reset Filters";
+                                        height: 26px;
+                                        clicked => {
+                                            // It goes away with the filters:
+                                            // the search field takes the
+                                            // focus first, so Esc still
+                                            // closes the dialog
+                                            search-input.focus-input();
+                                            root.reset-filters();
+                                        }
+                                    }
+                                }
+
+                                FilterPicks {
+                                    label: "Country";
+                                    entries: root.top-countries;
+                                    has-extra: root.country-code != ""
+                                        && !root.in-top(root.top-countries, root.country-code);
+                                    extra: {
+                                        name: root.country-name,
+                                        code: root.country-code,
+                                        flag: root.country-flag,
+                                    };
+                                    selected-code: root.country-code;
+                                    show-flags: true;
+                                    picked(entry) => { root.toggle-country(entry); }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                    emptied => { search-input.focus-input(); }
+                                }
+
+                                if root.top-countries.length == 0
+                                    && (root.top-loading || root.top-error != ""): PicksStatus {
+                                    plural: "countries";
+                                    failed: !root.top-loading;
+                                    retry => {
+                                        // Try Again goes away while it
+                                        // loads: keep the focus in the dialog
+                                        search-input.focus-input();
+                                        root.load-top-filters();
+                                    }
+                                }
+
+                                FilterDropdown {
+                                    as-row: true;
+                                    row-label: "All countries";
+                                    name: "Country";
+                                    any-label: "Any country";
+                                    plural: "countries";
+                                    list-label: "Countries";
+                                    value: root.country-name;
+                                    selected-code: root.country-code;
+                                    show-flags: true;
+                                    entries: root.filter-entries;
+                                    loading: root.filter-loading;
+                                    error: root.filter-error;
+                                    filter-text <=> root.filter-text;
+                                    popup-bounds: shell.popup-bounds;
+                                    show-popup: root.snapshot-overlay == "more-country";
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            side-flick.reveal(self.y, self.height);
+                                        }
+                                    }
+                                    opening => { root.open-filter("country"); }
+                                    filter-entries(text) => { root.filter-filter-entries(text); }
+                                    retry => { root.load-filter-entries("country"); }
+                                    picked(entry) => {
+                                        root.country-name = entry.name;
+                                        root.country-code = entry.code;
+                                        root.country-flag = entry.flag;
+                                        root.run-search();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        title: "GENRE";
+                                    }
+                                }
+
+                                FilterPicks {
+                                    label: "Genre";
+                                    entries: root.top-genres;
+                                    has-extra: root.genre-code != ""
+                                        && !root.in-top(root.top-genres, root.genre-code);
+                                    extra: { name: root.genre-name, code: root.genre-code };
+                                    selected-code: root.genre-code;
+                                    picked(entry) => { root.toggle-genre(entry); }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                    emptied => { search-input.focus-input(); }
+                                }
+
+                                if root.top-genres.length == 0
+                                    && (root.top-loading || root.top-error != ""): PicksStatus {
+                                    plural: "genres";
+                                    failed: !root.top-loading;
+                                    retry => {
+                                        search-input.focus-input();
+                                        root.load-top-filters();
+                                    }
+                                }
+
+                                FilterDropdown {
+                                    as-row: true;
+                                    row-label: "All genres";
+                                    name: "Genre";
+                                    any-label: "Any genre";
+                                    plural: "genres";
+                                    list-label: "Genres";
+                                    value: root.genre-name;
+                                    selected-code: root.genre-code;
+                                    entries: root.filter-entries;
+                                    loading: root.filter-loading;
+                                    error: root.filter-error;
+                                    filter-text <=> root.filter-text;
+                                    popup-bounds: shell.popup-bounds;
+                                    show-popup: root.snapshot-overlay == "more-genre";
+                                    changed has-focus => {
+                                        if self.has-focus {
+                                            side-flick.reveal(self.y, self.height);
+                                        }
+                                    }
+                                    opening => { root.open-filter("genre"); }
+                                    filter-entries(text) => { root.filter-filter-entries(text); }
+                                    retry => { root.load-filter-entries("genre"); }
+                                    picked(entry) => {
+                                        root.genre-name = entry.name;
+                                        root.genre-code = entry.code;
+                                        root.run-search();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-8;
+
+                                    SectionHeader {
+                                        title: "SORT BY";
+                                    }
+                                }
+
+                                // "Most played" only while a name is typed,
+                                // as in the pill's list
+                                FilterPicks {
+                                    label: "Sort by";
+                                    entries: root.sort-entries;
+                                    selected-code: root.sort-shown-code;
+                                    picked(entry) => {
+                                        if entry.code != root.sort-shown-code {
+                                            root.pick-order(entry.code);
+                                        }
+                                    }
+                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                                }
+                            }
+                        }
+
+                        ScrollBar {
+                            x: parent.width - self.width;
+                            viewport-height: side-flick.height;
+                            content-height: side-flick.content-height;
+                            content-y <=> side-flick.content-y;
+                        }
+                    }
+
+                    // How many are listed, as at the end of the pill row
+                    HorizontalLayout {
+                        height: 20px;
+                        padding-left: Theme.space-8;
+
+                        Text {
+                            text: root.count-label;
+                            color: Theme.text-secondary;
+                            font-size: Theme.font-sm;
+                            vertical-alignment: center;
+                            // Said when a search returns
+                            accessible-live-region: polite;
                         }
                     }
                 }
             }
 
-            // Error state: the first page failed
-            if root.search-error != "" && !root.search-loading
-                && root.search-results.length == 0: VerticalLayout {
-                alignment: center;
-                spacing: 6px;
+            // Results area: the list, or one status panel for loading, a
+            // failed first page and no results
+            Rectangle {
+                x: root.side-inset;
+                width: parent.width - self.x;
+                clip: true;
+                border-radius: Theme.radius-sm;
+                background: Theme.surface;
 
-                HorizontalLayout {
-                    alignment: center;
-                    spacing: 6px;
-
-                    Icon {
-                        width: 14px;
-                        height: 14px;
-                        source: @image-url("../icons/circle-exclamation.svg");
-                        colorize: Theme.danger;
-                    }
-
-                    Text {
-                        text: root.search-error;
-                        color: Theme.danger;
-                        font-size: Theme.font-base;
-                        font-weight: 500;
-                    }
+                if root.search-loading && root.search-results.length == 0 && !root.was-empty: StatusPanel {
+                    width: parent.width;
+                    height: parent.height;
+                    busy: true;
+                    title: "Loading stations…";
                 }
 
-                Text {
-                    text: root.retry-in > 0 ? "Trying again in \{root.retry-in}s" : "";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-md;
-                    horizontal-alignment: center;
-                }
-
-                HorizontalLayout {
-                    alignment: center;
-                    padding-top: 6px;
-
-                    SecondaryButton {
-                        label: "Try again";
-                        changed has-focus => { root.retry-focused = self.has-focus; }
-                        clicked => {
-                            root.retry-in = 0;
+                // Counts down to the next try while a request has failed.
+                // It lives with the dialog, so nothing is retried while closed.
+                Timer {
+                    interval: 1s;
+                    running: root.search-error != "" && root.retry-in > 0;
+                    triggered => {
+                        root.retry-in -= 1;
+                        if root.retry-in == 0 {
                             root.retry();
-                            // The button goes away while it loads: keep the
-                            // focus in the dialog so Esc still closes it
-                            if self.has-focus {
+                            // Try Again goes away while it loads: if it had
+                            // the focus, keep it in the dialog so Esc still works
+                            if root.retry-focused {
+                                root.retry-focused = false;
                                 search-input.focus-input();
                             }
                         }
                     }
                 }
-            }
 
-            // Empty state
-            if root.search-results.length == 0
-                && !root.search-loading && root.search-error == "": Text {
-                text: root.filtered
-                    ? "No stations found. Try removing a filter."
-                    : "No stations found";
-                color: Theme.text-secondary;
-                font-size: Theme.font-base;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+                // Error state: the first page failed. The panel's own button
+                // can't report its focus, so Try Again sits under it, in the
+                // same SecondaryButton style.
+                if root.search-error != "" && !root.search-loading
+                    && root.search-results.length == 0: VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    alignment: center;
+                    padding-bottom: Theme.space-16;
 
-            // Results list
-            if root.search-results.length > 0: Rectangle {
-                results-flick := Flickable {
-                    content-height: rows.height;
-                    content-y <=> root.list-scroll;
-
-                    // Infinite scroll: fetch the next page when the view
-                    // comes within about five rows of the end
-                    changed content-y => {
-                        // After a failure, the countdown or Try again fetches it
-                        if root.has-more && !root.search-loading-more
-                           && root.search-error == ""
-                           && self.height - self.content-y > self.content-height - 300px {
-                            root.search-loading-more = true;
-                            root.load-more();
-                        }
+                    StatusPanel {
+                        padding-bottom: 0;
+                        variant: ChipVariant.danger;
+                        title: root.search-error;
+                        message: root.retry-in > 0 ? "Trying again in \{root.retry-in} s" : "";
                     }
 
-                    // Only the rows on screen (and a couple either side)
-                    // exist, however long the list; Rust loads the logos
-                    // of the rows shown
-                    rows := Rectangle {
-                        property <length> row-height: 56px;
-                        property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
-                        property <int> pool: ceil(results-flick.height / self.row-height) + 4;
-                        property <int> count: max(0, min(root.search-results.length - self.first, self.pool));
-                        height: root.search-results.length * self.row-height + 8px
-                            + (root.has-more ? 40px : 0px);
-                        init => { root.show-rows(self.first, self.count); }
-                        changed first => { root.show-rows(self.first, self.count); }
-                        changed count => { root.show-rows(self.first, self.count); }
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: Theme.space-8;
 
-                        for k in rows.count: StationRow {
-                            // Each row keeps its station while it stays on
-                            // screen, so hover and highlight don't hop
-                            // between rows as the list scrolls
-                            property <int> idx: rows.first + mod(k - mod(rows.first, rows.count) + rows.count, rows.count);
-                            property <BrowseStation> station: root.search-results[self.idx];
-                            x: 4px;
-                            y: 4px + self.idx * rows.row-height;
-                            width: rows.width - 8px;
-                            name: station.name;
-                            country: station.country;
-                            codec: station.codec;
-                            bitrate: station.bitrate;
-                            logo-image: self.idx < root.browse-logos.length ? root.browse-logos[self.idx] : @image-url("");
-                            has-logo: self.idx < root.browse-logos.length
-                                ? root.browse-logos[self.idx].width > 0
-                                : false;
-                            // The row clicked here; before any click, the row
-                            // whose URL is playing
-                            property <bool> active: root.picked != ""
-                                ? root.picked == (station.provider-id != "" ? station.provider-id : station.url)
-                                : station.url == root.playing-url;
-                            state: !self.active ? ""
-                                : root.play-error ? "error"
-                                : root.play-loading ? "loading"
-                                : root.is-playing ? "playing" : "";
-                            status: root.play-status;
-                            is-favorite: station.is-favorite;
-                            favorite-clicked => { root.favorite-toggled(station); }
+                        SecondaryButton {
+                            label: "Try Again";
+                            changed has-focus => { root.retry-focused = self.has-focus; }
                             clicked => {
-                                root.picked = station.provider-id != "" ? station.provider-id : station.url;
-                                root.station-selected(station);
+                                root.retry-in = 0;
+                                root.retry();
+                                // The button goes away while it loads: keep the
+                                // focus in the dialog so Esc still closes it
+                                if self.has-focus {
+                                    search-input.focus-input();
+                                }
                             }
-                        }
-
-                        // Footer while the next page loads
-                        if root.has-more: Text {
-                            x: 0;
-                            y: 4px + root.search-results.length * rows.row-height;
-                            width: rows.width;
-                            height: 40px;
-                            text: root.search-loading-more ? "Loading more stations..." : "";
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-md;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
                         }
                     }
                 }
 
-                ScrollBar {
-                    x: parent.width - self.width - 2px;
-                    y: 4px;
-                    height: parent.height - 8px;
-                    viewport-height: results-flick.height;
-                    content-height: results-flick.content-height;
-                    content-y <=> results-flick.content-y;
+                // Empty state
+                if root.search-results.length == 0
+                    && (!root.search-loading || root.was-empty) && root.search-error == "": StatusPanel {
+                    width: parent.width;
+                    height: parent.height;
+                    icon: @image-url("../icons/magnifying-glass.svg");
+                    title: "No stations found";
+                    message: root.filtered ? "Try removing a filter."
+                        : root.shown-query != "" ? "Check the spelling or try another name." : "";
+                    // The way out, where the eyes are
+                    action-label: root.filtered ? "Reset Filters" : "";
+                    action => {
+                        // The button goes away while it loads: keep the focus
+                        // in the dialog so Esc still closes it
+                        search-input.focus-input();
+                        root.reset-filters();
+                    }
+                }
+
+                // Results list: one Tab stop. The arrows, Page Up / Page Down
+                // and Home / End move the active row, Enter or Space plays it
+                // and the favorite key stars it; Up on the first row goes back
+                // to the search field.
+                if root.search-results.length > 0: Rectangle {
+                    accessible-role: AccessibleRole.list;
+                    accessible-label: "Stations";
+
+                    property <int> focus-request: root.focus-list-request;
+                    changed focus-request => { cursor.focus(); }
+
+                    results-flick := Flickable {
+                        content-height: rows.height;
+                        content-y <=> root.list-scroll;
+
+                        // Infinite scroll: fetch the next page when the view
+                        // comes within about five rows of the end
+                        changed content-y => {
+                            if self.height - self.content-y > self.content-height - 300px {
+                                root.fetch-more();
+                            }
+                        }
+
+                        // Scroll just far enough to show the row
+                        function reveal(index: int) {
+                            let top = index * rows.row-height;
+                            let shown = -self.content-y;
+                            let target = top < shown ? top
+                                : top + rows.row-height + 2 * Theme.space-4 > shown + self.height
+                                    ? top + rows.row-height + 2 * Theme.space-4 - self.height
+                                : shown;
+                            self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                        }
+
+                        // Only the rows on screen (and a couple either side)
+                        // exist, however long the list; Rust loads the logos
+                        // of the rows shown
+                        rows := Rectangle {
+                            property <length> row-height: Theme.row-media;
+                            property <int> first: max(0, floor(-root.list-scroll / self.row-height) - 2);
+                            // The rows in view (and two either side)
+                            property <int> in-view: ceil(results-flick.height / self.row-height) + 4;
+                            // The rows there are: as many as the list has
+                            // shown at its tallest so far. The number never
+                            // goes down, and so not up again either, as the
+                            // window is resized: each change deals the
+                            // stations out again among the rows, with
+                            // their hover (FIX-5). It is not a number for
+                            // the tallest window there could be: every row
+                            // costs memory and a little of each frame, and
+                            // the kiosk's screen never grows.
+                            property <int> most;
+                            property <int> pool: max(self.in-view, self.most);
+                            property <int> count: max(0, min(root.search-results.length - self.first, self.in-view));
+                            height: root.search-results.length * self.row-height + 2 * Theme.space-4
+                                + (root.has-more ? 40px : 0px);
+                            init => {
+                                self.most = self.in-view;
+                                root.show-rows(self.first, self.count);
+                            }
+                            changed in-view => { self.most = max(self.most, self.in-view); }
+                            changed first => { root.show-rows(self.first, self.count); }
+                            changed count => { root.show-rows(self.first, self.count); }
+
+                            for k in rows.pool: StationRow {
+                                // Each row keeps its station while it stays on
+                                // screen, so hover and highlight don't hop
+                                // between rows as the list scrolls
+                                property <int> idx: rows.first + mod(k - mod(rows.first, rows.pool) + rows.pool, rows.pool);
+                                property <BrowseStation> station: root.search-results[self.idx];
+                                // A spare row: past the end of the list,
+                                // or further down than the rows in view
+                                // (the window was taller before)
+                                visible: self.idx < rows.first + rows.count;
+                                x: Theme.space-4;
+                                y: Theme.space-4 + self.idx * rows.row-height;
+                                width: rows.width - 2 * Theme.space-4;
+                                touch: root.touch;
+                                name: station.name;
+                                detail: root.dot(station.country, station.genres);
+                                codec: station.codec;
+                                bitrate: station.bitrate;
+                                logo-image: self.idx < root.browse-logos.length ? root.browse-logos[self.idx] : @image-url("");
+                                has-logo: self.idx < root.browse-logos.length
+                                    ? root.browse-logos[self.idx].width > 0
+                                    : false;
+                                state: root.state-of(station);
+                                status: root.play-status;
+                                is-favorite: station.is-favorite;
+                                armed: root.armed != "" && root.armed == root.key-of(station);
+                                key-active: cursor.has-focus && root.active-row == self.idx;
+                                description: root.describe(station, self.state);
+                                row-index: self.idx;
+                                row-count: root.search-results.length;
+                                has-streams: station.streams.length > 1 && !root.recording;
+                                streams-open: root.streams-row == self.idx;
+                                favorite-clicked => { root.favorite-toggled(station); }
+                                streams-clicked => { root.open-streams(self.idx); }
+                                clicked => {
+                                    root.active-row = self.idx;
+                                    root.pick(station);
+                                }
+                            }
+
+                            // Footer while the next page loads
+                            if root.has-more && root.search-loading-more: HorizontalLayout {
+                                x: 0;
+                                y: Theme.space-4 + root.search-results.length * rows.row-height;
+                                width: rows.width;
+                                height: 40px;
+                                alignment: center;
+                                spacing: Theme.space-8;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        source: @image-url("../icons/spinner.svg");
+                                        width: Theme.icon-sm;
+                                        height: Theme.icon-sm;
+                                        colorize: Theme.accent-graphic;
+                                        rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
+                                    }
+                                }
+                                Text {
+                                    text: "Loading more stations…";
+                                    color: Theme.text-secondary;
+                                    font-size: Theme.font-md;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // The list's one Tab stop, over the active row
+                            cursor := KeyListCursor {
+                                property <BrowseStation> station: root.search-results[root.active-row];
+                                x: Theme.space-4;
+                                y: Theme.space-4 + max(0, root.active-row) * rows.row-height;
+                                width: rows.width - 2 * Theme.space-4;
+                                height: rows.row-height;
+                                count: root.search-results.length;
+                                active: root.active-row;
+                                // Come in on the first row in view
+                                start: ceil(-root.list-scroll / rows.row-height);
+                                page: max(1, floor(results-flick.height / rows.row-height) - 1);
+                                item-label: self.station.name;
+                                item-description: root.describe(self.station, root.state-of(self.station));
+                                item-selected: root.state-of(self.station) != StationState.none;
+                                ring-radius: Theme.radius-md;
+                                changed has-focus => { root.list-focused = self.has-focus; }
+                                move-to(index) => {
+                                    root.active-row = index;
+                                    results-flick.reveal(index);
+                                    // The last rows fetch the next page, also
+                                    // when the list is too short to scroll
+                                    if index >= root.search-results.length - 5 {
+                                        root.fetch-more();
+                                    }
+                                }
+                                activated => { root.pick(self.station); }
+                                left-at-top => { search-input.focus-input(); }
+                                key(event) => {
+                                    // The window's favorite key stars the active row
+                                    if self.active >= 0 && !event.modifiers.control && !event.modifiers.alt
+                                        && !event.modifiers.meta && (event.text == "f" || event.text == "F"
+                                            || (DesktopShortcuts.enabled
+                                                && DesktopShortcuts.match-key(event) == ShortcutAction.toggle-favorite)) {
+                                        if !event.repeat {
+                                            root.favorite-toggled(self.station);
+                                        }
+                                        return accept;
+                                    }
+                                    // The Menu key lists the active row's streams
+                                    if self.active >= 0 && self.station.streams.length > 1 && !root.recording
+                                        && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                                        root.open-streams(self.active);
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                            }
+                        }
+                    }
+
+                    ScrollBar {
+                        x: parent.width - self.width - Theme.space-2;
+                        y: Theme.space-4;
+                        height: parent.height - 2 * Theme.space-4;
+                        viewport-height: results-flick.height;
+                        content-height: results-flick.content-height;
+                        content-y <=> results-flick.content-y;
+                    }
+                }
+
+                // While the on-screen keyboard is up, a tap on the results only
+                // puts it away (the list then has its full height to pick from)
+                if root.keyboard-shown: TouchArea {
+                    clicked => { root.keyboard-open = false; }
+                }
+
+                // Another list is on its way: a thin line runs along the top
+                // of the one still on screen
+                if root.reload-hint: Rectangle {
+                    y: 0;
+                    height: 2px;
+                    background: Theme.accent-graphic.with-alpha(0.25);
+                    accessible-role: AccessibleRole.progress-indicator;
+                    accessible-label: "Loading stations…";
+
+                    clip: true;
+
+                    // A quarter of the line, crossing it again and again
+                    property <duration> ran;
+                    Timer {
+                        interval: 32ms;
+                        running: true;
+                        triggered => { parent.ran += self.interval; }
+                    }
+
+                    Rectangle {
+                        x: mod(parent.ran / 1200ms, 1) * parent.width;
+                        width: parent.width / 4;
+                        background: Theme.accent-graphic;
+                    }
+                }
+
+                // The streams of a result, to play another than the one its
+                // row shows. Over the list, under the row's codec and bitrate
+                // (above them when there is no room below). It takes the keys
+                // while open: the arrows, Home and End move, Enter or Space
+                // plays, Esc or a click elsewhere closes.
+                if root.streams-row >= 0 && root.streams-row < root.search-results.length: Rectangle {
+                    TouchArea {
+                        clicked => { root.close-streams(); }
+                        scroll-event(event) => { return accept; }
+                    }
+
+                    PopupCard {
+                        property <BrowseStation> station: root.search-results[root.streams-row];
+                        property <int> count: self.station.streams.length;
+                        // The row's top and bottom edge in the list's view
+                        property <length> row-top: Theme.space-4 + root.streams-row * Theme.row-media + root.list-scroll;
+                        property <length> below: self.row-top + Theme.row-media - Theme.space-8;
+                        x: max(Theme.space-4, parent.width - self.width - 58px);
+                        y: clamp(self.below + self.height <= parent.height - Theme.space-4
+                                ? self.below : self.row-top + Theme.space-8 - self.height,
+                            Theme.space-4, max(Theme.space-4, parent.height - self.height - Theme.space-4));
+                        width: min(300px, parent.width - 2 * Theme.space-4);
+                        height: min(self.count * root.link-height + 2 * Theme.space-4, parent.height - 2 * Theme.space-4);
+                        clip: true;
+                        accessible-role: none;
+
+                        FocusScope {
+                            focus-on-tab-navigation: false;
+                            focus-on-click: false;
+                            init => { self.focus(); }
+
+                            key-pressed(event) => {
+                                if event.text == Key.Escape {
+                                    root.close-streams();
+                                    return accept;
+                                }
+                                if event.text == Key.DownArrow {
+                                    root.streams-active = min(count - 1, root.streams-active + 1);
+                                    return accept;
+                                }
+                                if event.text == Key.UpArrow {
+                                    root.streams-active = max(0, root.streams-active - 1);
+                                    return accept;
+                                }
+                                if event.text == Key.Home || event.text == Key.End {
+                                    root.streams-active = event.text == Key.Home ? 0 : count - 1;
+                                    return accept;
+                                }
+                                if event.text == Key.Return || event.text == Key.Space {
+                                    if !event.repeat && root.streams-active >= 0 {
+                                        root.pick-stream(root.streams-active);
+                                    }
+                                    return accept;
+                                }
+                                // Nothing behind the menu takes a key meanwhile
+                                return accept;
+                            }
+
+                            VerticalLayout {
+                                padding: Theme.space-4;
+                                alignment: start;
+
+                                for stream[index] in station.streams: ChoiceRow {
+                                    height: root.link-height;
+                                    // "AAC · 128 kbps", and the server it comes from
+                                    label: stream.label != "" ? stream.label : stream.host;
+                                    trailing-text: stream.label != "" ? stream.host : "";
+                                    selected: stream.url == station.url;
+                                    highlighted: root.streams-active == index;
+                                    tab-stop: false;
+                                    clicked => { root.pick-stream(index); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // A favorite was just removed (un-starred here, or in the main
+                // window a moment ago): the same offer as under the favorites
+                // list, over the bottom of the results, for as long as there
+                if root.can-undo: PopupCard {
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - self.height - Theme.space-12;
+                    width: min(undo-row.preferred-width, parent.width - 2 * Theme.space-12);
+                    height: (root.touch ? Theme.control-touch : Theme.control-button) + 2 * Theme.space-4;
+                    accessible-role: none;
+
+                    undo-row := HorizontalLayout {
+                        padding-left: Theme.space-12;
+                        padding-right: Theme.space-4;
+                        spacing: Theme.space-4;
+
+                        Text {
+                            text: "Removed from Favorites";
+                            color: Theme.text-primary;
+                            font-size: Theme.font-md;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            // Said when it appears
+                            accessible-live-region: polite;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            undo-button := TextButton {
+                                label: "Undo";
+                                height: root.link-height;
+                                changed has-focus => {
+                                    root.undo-focused = self.has-focus || undo-dismiss.has-focus;
+                                }
+                                clicked => { root.take-undo(); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            undo-dismiss := IconButton {
+                                width: root.touch ? Theme.control-touch : 30px;
+                                height: self.width;
+                                icon: @image-url("../icons/xmark.svg");
+                                icon-size: Theme.icon-sm;
+                                label: "Dismiss";
+                                changed has-focus => {
+                                    root.undo-focused = self.has-focus || undo-button.has-focus;
+                                }
+                                clicked => { root.undo-dismissed(); }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Footer
-        HorizontalLayout {
-            height: 32px;
-            alignment: stretch;
+        // A failed next page: the list stays, with the reason and Try Again
+        // in a bar under it, only for as long as it has failed
+        if root.search-error != "" && root.search-results.length > 0: HorizontalLayout {
+            padding-left: root.side-inset;
+            height: root.link-height;
+            alignment: center;
+            spacing: Theme.space-6;
+
+            VerticalLayout {
+                alignment: center;
+
+                Icon {
+                    width: Theme.icon-sm;
+                    height: Theme.icon-sm;
+                    source: @image-url("../icons/circle-alert.svg");
+                    colorize: Theme.danger-text;
+                }
+            }
 
             Text {
-                text: root.search-results.length > 0
-                    ? "\{root.search-results.length} stations"
-                    : "";
+                text: root.search-error;
+                color: Theme.danger-text;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                overflow: elide;
+                // Said when it appears
+                accessible-live-region: polite;
+            }
+
+            if root.retry-in > 0: Text {
+                text: "· trying again in \{root.retry-in} s";
                 color: Theme.text-secondary;
                 font-size: Theme.font-sm;
                 vertical-alignment: center;
-                horizontal-stretch: 1;
             }
 
-            // The next page failed: the list stays, with the reason here
-            if root.search-error != "" && root.search-results.length > 0: HorizontalLayout {
-                horizontal-stretch: 0;
-                alignment: end;
-                spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                padding-left: Theme.space-4;
 
-                VerticalLayout {
-                    alignment: center;
-
-                    Icon {
-                        width: 12px;
-                        height: 12px;
-                        source: @image-url("../icons/circle-exclamation.svg");
-                        colorize: Theme.danger;
-                    }
-                }
-
-                Text {
-                    text: root.search-error;
-                    color: Theme.danger;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    text: root.retry-in > 0 ? "· trying again in \{root.retry-in}s" : "";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-sm;
-                    vertical-alignment: center;
-                }
-
-                retry-link := Text {
-                    text: "Try again";
-                    color: retry-touch.has-hover ? Theme.accent : Theme.accent-text;
-                    font-size: Theme.font-sm;
-                    font-weight: 600;
-                    vertical-alignment: center;
-
-                    retry-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.retry-in = 0;
-                            root.retry();
+                SecondaryButton {
+                    label: "Try Again";
+                    height: root.link-height;
+                    changed has-focus => { root.retry-focused = self.has-focus; }
+                    clicked => {
+                        root.retry-in = 0;
+                        root.retry();
+                        // The bar goes away while the page loads: keep the
+                        // focus in the dialog so Esc still closes it
+                        if self.has-focus {
+                            search-input.focus-input();
                         }
                     }
                 }
             }
+        }
+    }
+
+    // The on-screen keyboard (the kiosk), across the bottom of the screen
+    // under the dialog, as for the Wi-Fi password. It types into the search
+    // field, which keeps the focus and the caret at the end of the text;
+    // Search searches and puts it away.
+    if root.show-dialog && root.keyboard-shown: Rectangle {
+        y: root.height - self.height;
+        height: KeyboardSize.height;
+        background: Theme.panel;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: -4px;
+        drop-shadow-color: Theme.shadow;
+
+        // A tap between the keys stays here
+        TouchArea {}
+
+        // Each key typed: the caret goes back to the end
+        property <string> typed: root.search-query;
+        changed typed => { root.focus-search-request += 1; }
+
+        VirtualKeyboard {
+            text <=> root.search-query;
+            done-label: "Search";
+            can-hide: true;
+            submitted(query) => {
+                root.keyboard-open = false;
+                root.search-now();
+            }
+            // As in the field: each key searches once the taps pause
+            key-typed => { root.typed(); }
+            backspace() => {
+                root.search-query = TextUtil.drop-last(root.search-query);
+                root.typed();
+            }
+            hide-requested => { root.keyboard-open = false; }
         }
     }
 }

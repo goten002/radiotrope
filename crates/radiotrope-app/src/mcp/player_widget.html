@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<!--
+  Radiotrope's in-chat player card: an MCP Apps view (io.modelcontextprotocol/ui,
+  spec 2026-01-26), the one page the MCP server serves (see widget.rs).
+
+  One file, nothing loaded from anywhere: no script, font, image or request
+  leaves this page. It talks only to the chat app that shows it, in JSON-RPC
+  over postMessage, and through it calls the seven tools named in TOOLS below.
+
+  The rule (see get_info in server.rs): this card shows and changes nothing
+  the user set in Radiotrope's window, and never the Report Play Count choice.
+  tests.rs reads this file and holds it to that.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radiotrope player</title>
+<style>
+  /* Our own colours, used when the chat app gives none */
+  :root {
+    --own-bg: #ffffff;
+    --own-bg-2: #f1f1ee;
+    --own-fg: #1b1b1a;
+    --own-fg-2: #5b5b56;
+    --own-line: #d8d8d2;
+    --own-danger: #b3261e;
+    --own-ring: #1a62d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --own-bg: #222221;
+      --own-bg-2: #30302e;
+      --own-fg: #f4f4f1;
+      --own-fg-2: #b5b5af;
+      --own-line: #4a4a45;
+      --own-danger: #ff8f85;
+      --own-ring: #8ab4ff;
+    }
+  }
+  :root[data-theme="dark"] {
+    --own-bg: #222221;
+    --own-bg-2: #30302e;
+    --own-fg: #f4f4f1;
+    --own-fg-2: #b5b5af;
+    --own-line: #4a4a45;
+    --own-danger: #ff8f85;
+    --own-ring: #8ab4ff;
+  }
+  /* The chat app's colours and type (the spec's standard names) come first */
+  :root {
+    --bg: var(--color-background-primary, var(--own-bg));
+    --bg-2: var(--color-background-secondary, var(--own-bg-2));
+    --fg: var(--color-text-primary, var(--own-fg));
+    --fg-2: var(--color-text-secondary, var(--own-fg-2));
+    --line: var(--color-border-primary, var(--own-line));
+    --danger: var(--color-text-danger, var(--own-danger));
+    --ring: var(--color-ring-primary, var(--own-ring));
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  /* The page paints all of itself, in the chat app's own background colour,
+     and asks the app for the border (prefersBorder in widget.rs). A see-through
+     page shows whatever the app's frame has behind it, and that is white in
+     an app whose frame doesn't follow its dark theme. */
+  body {
+    color-scheme: light dark;
+    color: var(--fg);
+    background: var(--bg);
+    font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+    font-size: var(--font-text-md-size, 14px);
+    line-height: var(--font-text-md-line-height, 1.4);
+  }
+  [data-theme="light"] body { color-scheme: light; }
+  [data-theme="dark"] body { color-scheme: dark; }
+  .card { max-width: 440px; padding: 12px; }
+  .now { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .art {
+    flex: none;
+    width: 48px;
+    height: 48px;
+    display: grid;
+    place-items: center;
+    color: var(--fg-2);
+    background: var(--bg-2);
+    border-radius: var(--border-radius-md, 8px);
+  }
+  .art svg { width: 28px; height: 28px; }
+  .bars { display: none; align-items: flex-end; gap: 4px; height: 22px; }
+  .bars i {
+    width: 5px;
+    height: 100%;
+    background: currentColor;
+    border-radius: 2px;
+    transform-origin: bottom;
+    animation: bar 1.1s ease-in-out infinite;
+  }
+  .bars i:nth-child(2) { animation-delay: -0.35s; }
+  .bars i:nth-child(3) { animation-delay: -0.7s; }
+  @keyframes bar { 0%, 100% { transform: scaleY(0.3); } 50% { transform: scaleY(1); } }
+  @media (prefers-reduced-motion: reduce) {
+    .bars i { animation: none; }
+    .bars i:nth-child(1) { transform: scaleY(0.5); }
+    .bars i:nth-child(3) { transform: scaleY(0.75); }
+  }
+  .card[data-playback="playing"] .art { color: var(--fg); }
+  .card[data-playback="playing"] .art svg { display: none; }
+  .card[data-playback="playing"] .bars { display: flex; }
+  .text { min-width: 0; flex: 1; }
+  .station, .song { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .station { font-weight: var(--font-weight-semibold, 600); }
+  .song { color: var(--fg-2); font-size: var(--font-text-sm-size, 13px); }
+  .song.error { color: var(--danger); white-space: normal; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 10px; }
+  button {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    color: var(--fg);
+    background: transparent;
+    border: 0;
+    border-radius: var(--border-radius-full, 999px);
+    cursor: pointer;
+    font: inherit;
+  }
+  button svg { width: 22px; height: 22px; fill: currentColor; }
+  button:hover:not(:disabled) { background: var(--bg-2); }
+  button:disabled { color: var(--fg-2); opacity: 0.5; cursor: default; }
+  button.main { border: var(--border-width-regular, 1px) solid var(--line); }
+  button.main svg { width: 24px; height: 24px; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .i-stop, .i-off { display: none; }
+  #toggle[data-on="true"] .i-play, #mute[aria-pressed="true"] .i-on { display: none; }
+  #toggle[data-on="true"] .i-stop, #mute[aria-pressed="true"] .i-off { display: block; }
+  .volume { flex: 1 1 150px; min-width: 0; display: flex; align-items: center; gap: 4px; margin-left: 4px; }
+  .volume input { flex: 1; min-width: 60px; height: 40px; margin: 0; accent-color: var(--fg); }
+  .volume output {
+    flex: none;
+    width: 4ch;
+    text-align: right;
+    color: var(--fg-2);
+    font-size: var(--font-text-sm-size, 13px);
+    font-variant-numeric: tabular-nums;
+  }
+  .card[data-buttons="off"] .controls { display: none; }
+  .card[data-buttons="off"] .song { white-space: normal; }
+  .note { margin: 8px 0 0; color: var(--fg-2); font-size: var(--font-text-sm-size, 13px); }
+  .note:empty { display: none; }
+  .note.error { color: var(--danger); }
+  @media (pointer: coarse) {
+    button { width: 44px; height: 44px; }
+    .volume input { height: 44px; }
+  }
+</style>
+</head>
+<body>
+<section class="card" id="card" aria-label="Radiotrope player" data-playback="">
+  <div class="now">
+    <div class="art" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+        <path d="M4 9h16v10H4zM7 9l9-5M14.5 12.5h2.5M14.5 15.5h2.5"/><circle cx="9" cy="14" r="2.3"/>
+      </svg>
+      <span class="bars"><i></i><i></i><i></i></span>
+    </div>
+    <div class="text">
+      <p class="station" id="station">Radiotrope</p>
+      <p class="song" id="song">Asking the player&hellip;</p>
+    </div>
+  </div>
+  <div class="controls">
+    <button type="button" id="prev" aria-label="Previous favorite" title="Previous favorite" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>
+    </button>
+    <button type="button" id="toggle" class="main" aria-label="Play" title="Play" data-on="false" disabled>
+      <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7z"/></svg>
+      <svg class="i-stop" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg>
+    </button>
+    <button type="button" id="next" aria-label="Next favorite" title="Next favorite" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M16 5h2v14h-2zM4 5l11 7-11 7z"/></svg>
+    </button>
+    <div class="volume">
+      <button type="button" id="mute" aria-label="Mute" title="Mute" aria-pressed="false" disabled>
+        <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16 8.5a4.5 4.5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 9.5l5 5m0-5l-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+      <input type="range" id="volume" min="0" max="100" step="1" value="0" aria-label="Volume" aria-valuetext="0%" disabled>
+      <output id="volume-text" for="volume" aria-hidden="true"></output>
+    </div>
+  </div>
+  <p class="note" id="note" role="status" aria-live="polite"></p>
+</section>
+<script>
+(function () {
+  "use strict";
+
+  // MCP Apps protocol version this view speaks
+  var PROTOCOL = "2026-01-26";
+  // Every tool this card calls. Playback, volume, the favorites it steps
+  // through, and the read-only status: nothing else, and nothing the user
+  // set in Radiotrope's window. tests.rs checks this list.
+  var TOOLS = {
+    status: "get_status",
+    favorites: "list_favorites",
+    playFavorite: "play_favorite",
+    playUrl: "play_url",
+    stop: "stop",
+    volume: "set_volume",
+    muted: "set_muted"
+  };
+  // How often the card asks what is playing while it is on screen: there is
+  // no push from the server to a view yet
+  var POLL_MS = 5000;
+  var POLL_CONNECTING_MS = 1000;
+  var POLL_SILENT_MS = 15000;
+  var CALL_TIMEOUT_MS = 45000;
+  var NOT_ANSWERING = "Radiotrope isn’t answering. Is it running?";
+
+  var host = window.parent;
+  var root = document.documentElement;
+  var el = {};
+  ["card", "station", "song", "prev", "toggle", "next", "mute", "volume", "volume-text", "note"]
+    .forEach(function (id) { el[id] = document.getElementById(id); });
+
+  var canCall = false;      // the chat app passes tool calls on to Radiotrope
+  var status = null;        // the last get_status answer
+  var silent = false;       // the last get_status got no answer
+  var busy = false;         // a button's call is on its way
+  var note = "";            // the line under the controls
+  var noteIsError = false;
+  var favorites = null;     // list_favorites, kept for a minute
+  var favoritesAt = 0;
+  var said = "";            // the tool's own words, for an app that passes no calls on
+  var asking = null;        // a get_status on its way
+  var holdVolumeUntil = 0;  // while the user moves the slider, status doesn't
+  var volumeTimer = 0;
+  var pollTimer = 0;
+  var onScreen = true;
+  var closed = false;
+
+  // ---- JSON-RPC over postMessage ----------------------------------------
+
+  var nextId = 1;
+  var waiting = {};
+
+  function post(message) {
+    message.jsonrpc = "2.0";
+    host.postMessage(message, "*");
+  }
+
+  function request(method, params, timeout) {
+    return new Promise(function (resolve, reject) {
+      var id = nextId++;
+      var timer = setTimeout(function () {
+        delete waiting[id];
+        reject(new Error("No answer"));
+      }, timeout || CALL_TIMEOUT_MS);
+      waiting[id] = { resolve: resolve, reject: reject, timer: timer };
+      post({ id: id, method: method, params: params });
+    });
+  }
+
+  function notify(method, params) {
+    post({ method: method, params: params || {} });
+  }
+
+  window.addEventListener("message", function (event) {
+    // Only the app that shows this card may speak to it
+    if (event.source !== host) return;
+    var m = event.data;
+    if (!m || typeof m !== "object" || m.jsonrpc !== "2.0") return;
+    if (typeof m.method === "string") {
+      if (m.id !== undefined && m.id !== null) answer(m);
+      else told(m.method, m.params || {});
+      return;
+    }
+    var call = waiting[m.id];
+    if (!call) return;
+    delete waiting[m.id];
+    clearTimeout(call.timer);
+    if (m.error) call.reject(new Error(String((m.error && m.error.message) || "Refused")));
+    else call.resolve(m.result || {});
+  });
+
+  // A request from the chat app
+  function answer(m) {
+    if (m.method === "ui/resource-teardown") {
+      closed = true;
+      clearTimeout(pollTimer);
+      clearTimeout(volumeTimer);
+      post({ id: m.id, result: {} });
+    } else if (m.method === "ping") {
+      post({ id: m.id, result: {} });
+    } else {
+      post({ id: m.id, error: { code: -32601, message: "Method not found" } });
+    }
+  }
+
+  // A notification from the chat app
+  function told(method, params) {
+    if (method === "ui/notifications/tool-result") {
+      shown(params);
+    } else if (method === "ui/notifications/tool-cancelled") {
+      setNote("The call was cancelled.", false);
+      refresh();
+    } else if (method === "ui/notifications/host-context-changed") {
+      applyContext(params);
+    }
+  }
+
+  // ---- The chat app's look ----------------------------------------------
+
+  function applyContext(context) {
+    if (context.theme === "light" || context.theme === "dark") {
+      root.setAttribute("data-theme", context.theme);
+    }
+    var variables = context.styles && context.styles.variables;
+    if (variables && typeof variables === "object") {
+      Object.keys(variables).forEach(function (name) {
+        var value = variables[name];
+        if (/^--[a-z0-9-]+$/.test(name) && typeof value === "string") {
+          root.style.setProperty(name, value);
+        }
+      });
+    }
+  }
+
+  function reportSize() {
+    var height = Math.ceil(root.getBoundingClientRect().height);
+    if (height !== reportSize.last) {
+      reportSize.last = height;
+      // The card takes the width it is given; only its height is its own
+      notify("ui/notifications/size-changed", { height: height });
+    }
+  }
+
+  // ---- Talking to Radiotrope --------------------------------------------
+
+  function textOf(result) {
+    var parts = (result && result.content) || [];
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] && parts[i].type === "text" && parts[i].text) return String(parts[i].text);
+    }
+    return "";
+  }
+
+  function callTool(name, args) {
+    return request("tools/call", { name: name, arguments: args || {} }).then(function (result) {
+      if (result.isError) throw new Error(textOf(result) || "Radiotrope refused");
+      return result;
+    });
+  }
+
+  function structured(result) {
+    if (result.structuredContent && typeof result.structuredContent === "object") {
+      return result.structuredContent;
+    }
+    try { return JSON.parse(textOf(result)); } catch (e) { return null; }
+  }
+
+  function isStatus(value) {
+    return !!value && typeof value === "object" && typeof value.playback === "string";
+  }
+
+  function refresh() {
+    if (!canCall || closed) return Promise.resolve();
+    if (asking) return asking;
+    asking = callTool(TOOLS.status, {}).then(function (result) {
+      var answer = structured(result);
+      if (!isStatus(answer)) throw new Error("No status");
+      status = answer;
+      if (silent) setNote("", false);
+      silent = false;
+    }).catch(function () {
+      silent = true;
+      setNote(NOT_ANSWERING, true);
+    }).then(function () {
+      asking = null;
+      render();
+    });
+    return asking;
+  }
+
+  // The result of the tool call that drew this card
+  function shown(result) {
+    var answer = structured(result || {});
+    if (isStatus(answer)) {
+      status = answer;
+      silent = false;
+      render();
+      return;
+    }
+    var text = textOf(result || {});
+    if (result && result.isError) setNote(text, true);
+    else if (!canCall) said = text;
+    render();
+    refresh();
+  }
+
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (!canCall || closed) return;
+    var wait = silent ? POLL_SILENT_MS
+      : status && status.playback === "resolving" ? POLL_CONNECTING_MS
+      : POLL_MS;
+    pollTimer = setTimeout(function () {
+      var visible = document.visibilityState !== "hidden" && onScreen;
+      var asked = visible && !busy ? refresh() : Promise.resolve();
+      asked.then(schedulePoll);
+    }, wait);
+  }
+
+  // One button's call at a time; then ask what is playing
+  function act(work) {
+    if (busy || !canCall || closed) return;
+    busy = true;
+    el.card.setAttribute("aria-busy", "true");
+    setNote("", false);
+    render();
+    var failed = "";
+    Promise.resolve().then(work).catch(function (error) {
+      failed = (error && error.message) || "That didn’t work";
+    }).then(refresh).then(function () {
+      busy = false;
+      el.card.removeAttribute("aria-busy");
+      if (failed && !silent) setNote(failed, true);
+      render();
+      schedulePoll();
+    });
+  }
+
+  function station() {
+    return (status && status.station) || null;
+  }
+
+  function isOn() {
+    return !!status && (status.playback === "playing" || status.playback === "resolving");
+  }
+
+  function toggle() {
+    act(function () {
+      if (isOn()) return callTool(TOOLS.stop, {});
+      var s = station();
+      if (!s) throw new Error("Nothing to play yet");
+      // wait_seconds 0: the call returns at once and the card follows the
+      // station as it connects
+      if (s.favorite_id) {
+        return callTool(TOOLS.playFavorite, { id: s.favorite_id, wait_seconds: 0 });
+      }
+      var args = { url: s.url, wait_seconds: 0 };
+      if (s.name) args.name = s.name;
+      return callTool(TOOLS.playUrl, args);
+    });
+  }
+
+  function favoriteList() {
+    if (favorites && Date.now() - favoritesAt < 60000) return Promise.resolve(favorites);
+    return callTool(TOOLS.favorites, {}).then(function (result) {
+      var answer = structured(result);
+      favorites = (answer && Array.isArray(answer.favorites)) ? answer.favorites : [];
+      favoritesAt = Date.now();
+      return favorites;
+    });
+  }
+
+  // Previous and Next go through the favorites, in the user's order
+  function step(by) {
+    act(function () {
+      return favoriteList().then(function (list) {
+        if (!list.length) {
+          throw new Error("No favorites yet. Add some in Radiotrope and these buttons step through them.");
+        }
+        var s = station();
+        var at = -1;
+        for (var i = 0; i < list.length; i++) {
+          if (s && s.favorite_id && list[i].id === s.favorite_id) at = i;
+        }
+        var to = at < 0 ? (by > 0 ? 0 : list.length - 1) : (at + by + list.length) % list.length;
+        return callTool(TOOLS.playFavorite, { id: String(list[to].id), wait_seconds: 0 });
+      });
+    });
+  }
+
+  function mute() {
+    act(function () {
+      return callTool(TOOLS.muted, { muted: !(status && status.muted) });
+    });
+  }
+
+  function volumeMoved() {
+    holdVolumeUntil = Date.now() + 1500;
+    showVolume(Number(el.volume.value));
+    clearTimeout(volumeTimer);
+    volumeTimer = setTimeout(sendVolume, 200);
+  }
+
+  function sendVolume() {
+    if (busy) {
+      volumeTimer = setTimeout(sendVolume, 200);
+      return;
+    }
+    var volume = Number(el.volume.value);
+    act(function () {
+      return callTool(TOOLS.volume, { volume: volume });
+    });
+  }
+
+  // ---- Drawing ----------------------------------------------------------
+
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function setNote(text, isError) {
+    note = text || "";
+    noteIsError = !!isError && !!note;
+  }
+
+  function showVolume(volume) {
+    var text = volume + "%";
+    setText(el["volume-text"], text);
+    el.volume.setAttribute("aria-valuetext", text);
+  }
+
+  function render() {
+    var s = station();
+    var playback = status ? status.playback : "";
+    el.card.setAttribute("data-playback", playback);
+
+    // Names and titles come from stations: shown as text, never as markup
+    setText(el.station, s ? (s.name || s.url || "Radiotrope") : status ? "Nothing playing" : "Radiotrope");
+
+    var song = "";
+    var songIsError = false;
+    if (!status) {
+      song = !canCall ? said : silent ? "" : "Asking the player…";
+    } else if (playback === "playing") {
+      song = status.artist && status.title ? status.artist + " – " + status.title
+        : status.title || status.artist || "Playing";
+    } else if (playback === "resolving") {
+      song = "Connecting…";
+    } else if (playback === "paused") {
+      song = "Paused";
+    } else if (status.last_error) {
+      song = String(status.last_error);
+      songIsError = true;
+    } else {
+      song = "Stopped";
+    }
+    setText(el.song, song);
+    el.song.classList.toggle("error", songIsError);
+    // In full for a pointer, when the line is cut short
+    el.station.title = el.station.textContent;
+    el.song.title = song;
+    // Said once: the first answer's error and the player's are often the same
+    if (songIsError && noteIsError && note.indexOf(song) >= 0) setNote("", false);
+
+    var on = isOn();
+    el.toggle.setAttribute("data-on", on ? "true" : "false");
+    el.toggle.setAttribute("aria-label", on ? "Stop" : "Play");
+    el.toggle.title = on ? "Stop" : "Play";
+    el.toggle.disabled = !canCall || !status || (!on && !(s && (s.favorite_id || s.url)));
+    el.prev.disabled = el.next.disabled = !canCall || !status;
+
+    var muted = !!(status && status.muted);
+    el.mute.setAttribute("aria-pressed", muted ? "true" : "false");
+    el.mute.disabled = el.volume.disabled = !canCall || !status;
+    if (status && Date.now() > holdVolumeUntil) {
+      el.volume.value = String(status.volume);
+      showVolume(Number(status.volume) || 0);
+    }
+
+    setText(el.note, note);
+    el.note.classList.toggle("error", noteIsError);
+    reportSize();
+  }
+
+  el.toggle.addEventListener("click", toggle);
+  el.prev.addEventListener("click", function () { step(-1); });
+  el.next.addEventListener("click", function () { step(1); });
+  el.mute.addEventListener("click", mute);
+  el.volume.addEventListener("input", volumeMoved);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "hidden" && !busy) refresh().then(schedulePoll);
+  });
+  if (typeof IntersectionObserver === "function") {
+    new IntersectionObserver(function (entries) {
+      onScreen = entries[entries.length - 1].isIntersecting;
+    }).observe(el.card);
+  }
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(function () { if (canCall || status || note) reportSize(); }).observe(root);
+  }
+
+  // ---- Start ------------------------------------------------------------
+
+  if (host === window) {
+    setText(el.song, "");
+    setNote("This card works inside an AI app that supports MCP Apps.", false);
+    render();
+    return;
+  }
+
+  request("ui/initialize", {
+    appInfo: { name: "radiotrope-player", version: "1" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+    protocolVersion: PROTOCOL
+  }, 15000).then(function (result) {
+    applyContext(result.hostContext || {});
+    canCall = !!(result.hostCapabilities && result.hostCapabilities.serverTools);
+    notify("ui/notifications/initialized", {});
+    if (!canCall) {
+      el.card.setAttribute("data-buttons", "off");
+      setNote("This app can’t pass on the card’s buttons. Ask in the chat instead.", false);
+    }
+    render();
+    refresh().then(schedulePoll);
+  }, function () {
+    setText(el.song, "");
+    setNote("The app showing this card didn’t answer.", true);
+    render();
+  });
+})();
+</script>
+</body>
+</html>

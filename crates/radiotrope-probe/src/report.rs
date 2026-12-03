@@ -127,7 +127,12 @@ pub struct StreamDetails {
 pub struct Station {
     /// From the server's `icy-name` header
     pub name: Option<String>,
-    /// From the server's `icy-br` header
+    /// What the station says its bitrate is: the server's `icy-br` header,
+    /// or for HLS the master playlist's `AVERAGE-BANDWIDTH` (else
+    /// `BANDWIDTH`) of the variant played, which counts the container too
+    /// (339 for a 320 kbps stream in MPEG-TS). `null` when it says nothing,
+    /// as an HLS media playlist on its own does. See `audio.bitrate_kbps`
+    /// for the bitrate to show.
     pub advertised_kbps: Option<u32>,
 }
 
@@ -138,7 +143,20 @@ pub struct Audio {
     pub sample_rate: u32,
     pub channels: u16,
     pub bits_per_sample: Option<u32>,
-    /// Network rate over the listen, including the server's start-up burst
+    /// The audio's bitrate as the app shows it: the server's `icy-br` if it
+    /// has one. Else measured and given as the standard bitrate it stands
+    /// for (322.6 is 320), or rounded when it stands for none: for HLS from
+    /// the segments' audio bytes over their `#EXTINF` durations (else from
+    /// the playlist's `BANDWIDTH`), for other streams from `audio_kbps`
+    /// once 10 s of audio are decoded.
+    pub bitrate_kbps: Option<u32>,
+    /// The audio's own bitrate as measured: the bytes of the packets
+    /// decoded over the time they play for, without the container
+    pub audio_kbps: Option<f64>,
+    /// What the stream costs to receive: every byte received (container
+    /// and song info included) over the seconds of audio decoded from
+    /// them, so the server's start-up burst doesn't inflate it. A few
+    /// percent over the audio's bitrate (335 for 320 kbps in MPEG-TS).
     pub measured_kbps: Option<f64>,
     /// How long we listened
     pub listened_s: f64,
@@ -242,10 +260,17 @@ impl Report {
     }
 }
 
+/// The bitrate to show: the audio's, else what the station advertises
+pub(crate) fn shown_kbps(report: &Report, audio: &Audio) -> Option<u32> {
+    audio
+        .bitrate_kbps
+        .or_else(|| report.station.as_ref().and_then(|s| s.advertised_kbps))
+}
+
 /// "MP3 128 kbps, 44.1 kHz stereo"
 pub(crate) fn format_description(report: &Report, audio: &Audio) -> String {
     let mut line = audio.codec.clone();
-    if let Some(kbps) = report.station.as_ref().and_then(|s| s.advertised_kbps) {
+    if let Some(kbps) = shown_kbps(report, audio) {
         line.push_str(&format!(" {kbps} kbps"));
     }
     line.push_str(&format!(

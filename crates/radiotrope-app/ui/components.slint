@@ -4,7 +4,10 @@
 // headers, info rows, chips, icon buttons, form fields)
 
 import { Theme, Defaults } from "defaults.slint";
+import { Icon, FocusRing, FocusMode, ButtonKeys } from "component-primitives.slint";
+export { Icon, FocusRing, FocusMode, ButtonKeys }
 import { ScrollBar } from "scroll-bar.slint";
+import { AccentButton, SecondaryButton, DangerButton } from "buttons.slint";
 
 // Clock for the small status animations: steps by Defaults.motion-step
 // while something plays, connects or records (the window runs the timer)
@@ -12,60 +15,23 @@ export global Motion {
     in-out property <duration> tick;
 }
 
-// Colorized icon. Draws the image 1px larger on every side and clips that
-// edge off: the femtovg renderer builds colorized textures without clearing
-// them, so their outermost pixels can hold leftover garbage that shows as a
-// thin bar beside the icon. So a drawing that reaches the edge of its SVG
-// loses that 1px: keep icons at least 1px clear of the edge (spinner.svg).
-export component Icon inherits Rectangle {
-    in property <image> source;
-    in property <brush> colorize;
-    in property <angle> rotation: 0deg;
-
-    clip: true;
-
-    Image {
-        x: -1px;
-        y: -1px;
-        width: parent.width + 2px;
-        height: parent.height + 2px;
-        source: root.source;
-        colorize: root.colorize;
-        transform-rotation: root.rotation;
-        // Decoration: the control around it carries the name
-        accessible-role: none;
-    }
-}
-
-// Ring around a control that has keyboard focus. Put it in the control as
-// `if focus.has-focus: FocusRing { radius: root.border-radius; }`; it takes
-// the control's size and draws just outside its edge (a negative offset
-// draws inside, for controls at an edge that clips).
-export component FocusRing inherits Rectangle {
-    in property <length> radius;
-    in property <length> offset: Theme.focus-ring-offset;
-
-    Rectangle {
-        x: -root.offset;
-        y: -root.offset;
-        width: root.width + 2 * root.offset;
-        height: root.height + 2 * root.offset;
-        border-radius: max(0px, root.radius + root.offset);
-        border-width: Theme.focus-ring-width;
-        border-color: Theme.focus-ring;
-    }
-}
-
 // Background of a menu or a hover bubble: the popup colour, a hairline
 // edge and a soft shadow. Put the content inside.
 export component PopupCard inherits Rectangle {
-    background: Theme.popup-bg;
-    border-radius: Theme.radius-md;
+    background: Theme.popup-surface;
+    // Square when the window is (View > Window > Rounded Corners)
+    border-radius: Theme.popup-radius;
     border-width: 1px;
-    border-color: Theme.hairline;
-    drop-shadow-blur: 8px;
-    drop-shadow-offset-y: 2px;
-    drop-shadow-color: Theme.shadow-soft;
+    border-color: Theme.popup-border;
+    drop-shadow-blur: Theme.popup-shadow-blur;
+    drop-shadow-offset-y: Theme.popup-shadow-offset;
+    drop-shadow-color: Theme.popup-shadow;
+
+    // Fades in when it appears
+    property <bool> shown: false;
+    init => { self.shown = true; }
+    opacity: self.shown ? 1 : 0;
+    animate opacity { duration: Theme.fast; }
 }
 
 // Line between groups of menu items
@@ -75,25 +41,7 @@ export component MenuSeparator inherits Rectangle {
     Rectangle {
         y: 4px;
         height: 1px;
-        background: Theme.menu-hover;
-    }
-}
-
-// Keyboard side of a button: takes focus by Tab (a click doesn't move the
-// focus) and presses the button on Space or Enter
-export component ButtonKeys inherits FocusScope {
-    callback activated();
-
-    focus-on-click: false;
-    key-pressed(event) => {
-        if (event.text == Key.Space || event.text == Key.Return)
-            && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-            if !event.repeat {
-                root.activated();
-            }
-            return accept;
-        }
-        return reject;
+        background: Theme.pressed-bg;
     }
 }
 
@@ -109,7 +57,7 @@ export component NowPlayingBars inherits HorizontalLayout {
             width: 3px;
             height: 3px + 9px * abs(sin(Motion.tick / (Theme.bars-period + i * Theme.bars-period-step) * 180deg + i * 50deg));
             border-radius: 1.5px;
-            background: Theme.accent;
+            background: Theme.accent-graphic;
         }
     }
 }
@@ -119,10 +67,12 @@ export component IconButton inherits Rectangle {
     in property <image> icon;
     // What the button does, for screen readers (it shows only the icon)
     in property <string> label;
-    in property <length> icon-size: 16px;
+    in property <length> icon-size: Theme.icon-md;
     in property <color> icon-color: Theme.text-secondary;
     in property <color> hover-color: Theme.text-primary;
     in property <bool> active: false;
+    // Use for a destructive action waiting for its second press.
+    in property <bool> danger-armed: false;
     // Greyed out and not clickable, but keeps its place
     in property <bool> enabled: true;
     // A bigger click area around the button is hovered: it lights up too
@@ -135,10 +85,12 @@ export component IconButton inherits Rectangle {
     width: 30px;
     height: 30px;
     border-radius: self.height / 2;
+    // Borderless at rest, so a disabled one only dims its icon
     background: !root.enabled ? transparent
-        : touch.pressed ? Theme.menu-hover
-        : root.hovered ? Theme.menu-bar-hover
-        : root.active ? Theme.accent-soft : transparent;
+        : root.danger-armed ? (touch.pressed ? Theme.danger-pressed : Theme.danger-armed)
+        : touch.pressed ? Theme.pressed-bg
+        : root.hovered ? Theme.hover-bg
+        : root.active ? Theme.accent-tint : transparent;
     animate background { duration: Theme.fast; }
     forward-focus: focus;
 
@@ -162,7 +114,8 @@ export component IconButton inherits Rectangle {
         width: root.icon-size;
         height: root.icon-size;
         colorize: !root.enabled ? Theme.disabled-text
-            : root.active ? Theme.accent-text
+            : root.danger-armed ? Theme.danger-text
+            : root.active ? Theme.accent-graphic
             : root.hovered ? root.hover-color : root.icon-color;
         animate colorize { duration: Theme.fast; }
     }
@@ -189,7 +142,7 @@ export component SectionHeader inherits Rectangle {
         text: root.title;
         color: Theme.accent-text;
         font-size: Theme.font-xs;
-        font-weight: 600;
+        font-weight: Theme.weight-semibold;
         letter-spacing: 1px;
     }
 }
@@ -203,7 +156,7 @@ export component InfoRow inherits Rectangle {
     // sideways while selecting instead of eliding
     in property <bool> selectable: false;
 
-    height: 22px;
+    height: 24px;
 
     HorizontalLayout {
         spacing: 12px;
@@ -227,18 +180,30 @@ export component InfoRow inherits Rectangle {
 
         if root.selectable: Rectangle {
             horizontal-stretch: 1;
-            clip: true;
 
-            TextInput {
-                width: 100%;
-                text: root.value;
-                color: Theme.text-primary;
-                font-size: Theme.font-sm;
-                vertical-alignment: center;
-                read-only: true;
-                single-line: true;
-                selection-background-color: Theme.selection-bg;
-                selection-foreground-color: Theme.selection-fg;
+            Rectangle {
+                clip: true;
+
+                value-input := TextInput {
+                    width: 100%;
+                    text: root.value;
+                    color: Theme.text-primary;
+                    font-size: Theme.font-sm;
+                    vertical-alignment: center;
+                    read-only: true;
+                    single-line: true;
+                    selection-background-color: Theme.selection-bg;
+                    selection-foreground-color: Theme.selection-fg;
+                    // A Tab stop: named after the row and read as text
+                    // that can't be changed
+                    accessible-label: root.label;
+                    accessible-read-only: true;
+                }
+            }
+
+            if value-input.has-focus: FocusRing {
+                offset: 1px;
+                radius: Theme.radius-sm;
             }
         }
     }
@@ -258,7 +223,7 @@ export component LinkRow inherits Rectangle {
     in property <length> label-width: 88px;
     callback open-url(string);
 
-    height: 22px;
+    height: 24px;
 
     HorizontalLayout {
         spacing: 12px;
@@ -286,17 +251,17 @@ export component LinkRow inherits Rectangle {
 
                     name := Text {
                         text: link.name;
-                        color: touch.has-hover ? Theme.accent-hover : Theme.accent-text;
+                        color: Theme.accent-text;
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
                         accessible-role: none;
                     }
                     // Underline on hover (Text can't underline)
                     Rectangle {
-                        y: parent.height / 2 + 7px;
+                        y: parent.height / 2 + 8px;
                         height: 1px;
                         background: name.color;
-                        visible: touch.has-hover;
+                        visible: touch.has-hover || keys.has-focus;
                     }
                     touch := TouchArea {
                         mouse-cursor: pointer;
@@ -332,15 +297,66 @@ export component LinkRow inherits Rectangle {
     }
 }
 
-// Pill with short text; `tone` colors the text and a soft background
 // Text helpers implemented in Rust
 export global TextUtil {
     // The text with every digit replaced by the widest one ("4" in Inter).
     // Sizing a label to this keeps it from shifting as a counter ticks,
     // since Inter's digits have different widths.
     pure callback steady-digits(string) -> string;
+    // The text without its last character: the on-screen keyboard's
+    // Backspace (Slint can't cut a string)
+    pure callback drop-last(string) -> string;
+    // The name to search for: the text trimmed. While it is typed
+    // (`typed`), a text too short to search is "" (the filters' list).
+    pure callback search-name(string, /* typed */ bool) -> string;
 }
 
+export enum ChipVariant { neutral, accent, danger, success, warning }
+
+// A text of a chip. Its width comes from its own text, measured by a Text
+// that is never drawn: the drawn label shares nothing with it, so the width
+// can't come from how the label was last drawn or from a text it showed
+// before (FB12). `floor` is room kept beyond that (wider digits); `whole`
+// never shortens the text.
+// A width that still came from an earlier text was the renderer's doing: it
+// forgot its text layouts when the window was hidden (FB17, vendor/README.md).
+// labels_femtovg_test.rs checks the chips as FemtoVG draws them.
+component ChipText {
+    in property <string> text;
+    in property <color> color;
+    in property <bool> whole: false;
+    in property <length> floor: 0px;
+    out property <length> text-width: sizer.preferred-width;
+    property <length> room: max(sizer.preferred-width, root.floor);
+
+    preferred-width: root.room;
+    // A whole text can't be given less than its width, so it never ends
+    // in "…"
+    min-width: root.whole ? root.room : 0px;
+    preferred-height: sizer.preferred-height;
+
+    label := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        accessible-role: none;
+        color: root.color;
+        font-size: Theme.font-sm;
+        font-weight: Theme.weight-semibold;
+        vertical-alignment: center;
+        overflow: root.whole ? TextOverflow.clip : TextOverflow.elide;
+    }
+
+    sizer := Text {
+        visible: false;
+        text: root.text;
+        accessible-role: none;
+        font-size: Theme.font-sm;
+        font-weight: Theme.weight-semibold;
+    }
+}
+
+// Pill with short text; `variant` colors the text and a soft background
 export component Chip inherits Rectangle {
     in property <string> text;
     // Optional second part after the text, behind a centred "·" and laid
@@ -349,51 +365,106 @@ export component Chip inherits Rectangle {
     in property <string> detail;
     // Keep the width steady while digits in the text change (timers, sizes)
     in property <bool> steady: false;
-    in property <color> tone: Theme.text-secondary;
+    in property <ChipVariant> variant: ChipVariant.neutral;
+    property <color> foreground: root.variant == ChipVariant.accent ? Theme.accent-text
+        : root.variant == ChipVariant.danger ? Theme.danger-text
+        : root.variant == ChipVariant.success ? Theme.success-text
+        : root.variant == ChipVariant.warning ? Theme.warning-text
+        : Theme.neutral-text;
+    property <color> tint: root.variant == ChipVariant.accent ? Theme.accent-graphic
+        : root.variant == ChipVariant.danger ? Theme.danger
+        : root.variant == ChipVariant.success ? Theme.success
+        : root.variant == ChipVariant.warning ? Theme.warning : Theme.text-secondary;
     // Show a dot before the text (e.g. a live status)
     in property <bool> dot: false;
     // Optional icon before the text, in the chip's tone
     in property <image> icon;
     in property <bool> pulse: false;
-    // Clickable chips get a pointer and a stronger background on hover
+    // Clickable chips get a thin edge, a pointer and a stronger background
+    // on hover
     in property <bool> clickable: false;
     // Shows a small x after the text: a click closes it
     in property <bool> closable: false;
-    // Keep the full text while other chips in the row still have room to
-    // give: those elide first (e.g. Playing and REC stay whole while a
-    // Scheduler label shortens)
+    // Always show the whole text: the chip never gets narrower than it,
+    // and the other chips in the row give way and elide (e.g. Playing and
+    // REC stay whole while a Scheduler label shortens)
     in property <bool> keep: false;
+    // The owner says the text to screen readers itself (a live region):
+    // the chip's own text is then not read a second time
+    in property <bool> silent: false;
+    // The chip has the keyboard focus (only one that is a button can)
+    out property <bool> has-focus: keys.has-focus;
+    // The text doesn't fit and ends in "…" (never with `keep`)
+    out property <bool> cut: !root.keep && root.width + 0.5px < root.preferred-width;
     callback clicked();
 
-    // Grows with its text but gives way (eliding) when space runs out
+    // As wide as its text. It gives way (eliding) when space runs out,
+    // unless it is one to `keep`.
     preferred-width: row.preferred-width + 16px;
     max-width: self.preferred-width;
-    min-width: 40px;
+    min-width: root.keep ? self.preferred-width : 40px;
     horizontal-stretch: root.keep ? 0 : 1;
-    height: 20px;
+    height: 22px;
     border-radius: Theme.radius-sm;
-    background: root.tone.with-alpha(root.clickable && touch.has-hover ? 0.26 : 0.14);
+    border-width: root.clickable ? 1px : 0px;
+    border-color: root.tint.with-alpha(0.35);
+    property <color> resting-tint: root.variant == ChipVariant.accent
+        ? Theme.accent-tint
+        : root.variant == ChipVariant.danger ? Theme.danger-tint
+        : root.variant == ChipVariant.success ? Theme.success-tint
+        : root.variant == ChipVariant.warning ? Theme.warning-tint : Theme.neutral-tint;
+    background: touch.pressed ? root.tint.with-alpha(0.26)
+        : touch.has-hover && root.interactive
+            ? (root.variant == ChipVariant.accent ? Theme.accent-tint-strong : root.tint.with-alpha(0.22))
+        : root.resting-tint;
+    property <bool> interactive: root.clickable || root.closable;
+    forward-focus: keys;
+
+    if root.interactive: Rectangle {
+        accessible-role: button;
+        accessible-label: root.detail == "" ? root.text : root.text + ", " + root.detail;
+        accessible-action-default => { root.clicked(); }
+    }
+
+    // Read once: here, as the button above, or by the owner (`silent`).
+    // The texts drawn below are not read themselves.
+    if !root.interactive && !root.silent: Rectangle {
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.detail == "" ? root.text : root.text + ", " + root.detail;
+    }
+
+    keys := ButtonKeys {
+        enabled: root.interactive;
+        activated => { root.clicked(); }
+    }
+
+    if keys.has-focus: FocusRing {
+        radius: root.border-radius;
+    }
     animate background { duration: Theme.fast; }
 
+    // The click area is taller than the pill
     touch := TouchArea {
-        enabled: root.clickable;
-        mouse-cursor: root.clickable ? pointer : default;
+        y: -4px;
+        height: parent.height + 8px;
+        enabled: root.interactive;
+        mouse-cursor: root.interactive ? pointer : default;
         clicked => { root.clicked(); }
     }
 
     row := HorizontalLayout {
         x: 8px;
         width: parent.width - 16px;
-        spacing: 5px;
+        spacing: Theme.space-4;
         alignment: start;
 
         if root.icon.width > 0: VerticalLayout {
             alignment: center;
             Icon {
-                width: 11px;
-                height: 11px;
+                width: Theme.icon-sm;
+                height: self.width;
                 source: root.icon;
-                colorize: root.tone;
+                colorize: root.foreground;
             }
         }
 
@@ -403,7 +474,7 @@ export component Chip inherits Rectangle {
                 width: 6px;
                 height: 6px;
                 border-radius: 3px;
-                background: root.tone;
+                background: root.foreground;
                 opacity: root.pulse ? 0.45 + 0.55 * abs(sin(Motion.tick / Theme.pulse-period * 180deg)) : 1;
             }
         }
@@ -413,19 +484,14 @@ export component Chip inherits Rectangle {
             spacing: 3px;
             horizontal-stretch: 1;
 
-            Text {
+            // With a detail, the text takes its real width and the room kept
+            // for wider digits goes around the separator instead
+            label := ChipText {
                 text: root.text;
-                color: root.tone;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
+                color: root.foreground;
+                whole: root.keep;
                 horizontal-stretch: 1;
-                // Sized from the measuring copies below, so it can still shrink
-                // and elide when space runs out. With a detail, the text takes
-                // its real width and the room kept for wider digits goes around
-                // the separator instead.
-                preferred-width: root.detail != "" ? plain-measure.preferred-width : measure.preferred-width;
+                floor: root.steady && root.detail == "" ? measure.preferred-width : 0px;
             }
 
             // Separator between the text and the detail. Its box also holds the
@@ -437,22 +503,21 @@ export component Chip inherits Rectangle {
 
                 separator := Text {
                     text: "·";
-                    color: root.tone;
+                    accessible-role: none;
+                    color: root.foreground;
                     font-size: Theme.font-sm;
-                    font-weight: 600;
+                    font-weight: Theme.weight-semibold;
                     vertical-alignment: center;
                     horizontal-alignment: center;
                 }
             }
 
-            if root.detail != "": Text {
+            if root.detail != "": ChipText {
+                horizontal-stretch: 0;
                 text: root.detail;
-                color: root.tone;
-                font-size: Theme.font-sm;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
-                preferred-width: detail-measure.preferred-width;
+                color: root.foreground;
+                whole: root.keep;
+                floor: root.steady ? detail-measure.preferred-width : 0px;
             }
         }
 
@@ -462,58 +527,270 @@ export component Chip inherits Rectangle {
                 width: 8px;
                 height: 8px;
                 source: @image-url("icons/xmark.svg");
-                colorize: root.tone;
+                colorize: root.foreground;
             }
         }
     }
 
-    // Measures the text, with its widest digits when steady (not shown)
+    // The widths with the widest digits, for a steady chip (not shown).
+    // They only add room: the text's own width never comes from them.
     measure := Text {
         visible: false;
-        text: root.steady ? TextUtil.steady-digits(root.text) : root.text;
+        text: TextUtil.steady-digits(root.text);
         font-size: Theme.font-sm;
-        font-weight: 600;
-    }
-
-    plain-measure := Text {
-        visible: false;
-        text: root.text;
-        font-size: Theme.font-sm;
-        font-weight: 600;
+        font-weight: Theme.weight-semibold;
     }
 
     // Room the text keeps for wider digits than it shows now
-    property <length> digit-room: max(0px, measure.preferred-width - plain-measure.preferred-width);
+    property <length> digit-room: root.steady ? max(0px, measure.preferred-width - label.text-width) : 0px;
 
     detail-measure := Text {
         visible: false;
-        text: root.steady ? TextUtil.steady-digits(root.detail) : root.detail;
+        text: TextUtil.steady-digits(root.detail);
         font-size: Theme.font-sm;
-        font-weight: 600;
+        font-weight: Theme.weight-semibold;
     }
 }
 
-// Form field: a small label above its input
+// Form field: a small label above its input. Every label has the same
+// colour; a field that may stay empty says "Optional" after its label.
 export component Field inherits VerticalLayout {
     in property <string> label;
-    // A field that must be filled in: its label is bold
+    // The field must be filled in. Not shown here: pass the same value to
+    // the input (`StyledLineEdit.required`), which says it to screen readers.
     in property <bool> required: false;
+    // The field may stay empty
+    in property <bool> optional: false;
 
     spacing: 6px;
 
-    Text {
-        text: root.label;
-        color: root.required ? Theme.text-primary : Theme.text-secondary;
-        font-size: Theme.font-md;
-        font-weight: root.required ? 700 : 500;
+    HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space-6;
+
+        Text {
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: Theme.font-md;
+            font-weight: Theme.weight-semibold;
+            vertical-alignment: center;
+        }
+
+        if root.optional: Text {
+            text: "Optional";
+            color: Theme.text-tertiary;
+            font-size: Theme.font-md;
+            vertical-alignment: center;
+        }
     }
 
     @children
 }
 
+// Keep dismiss and primary actions together, with destructive actions separate.
+export component DialogFooter inherits HorizontalLayout {
+    in property <string> primary-label;
+    in property <bool> primary-enabled: true;
+    in property <string> cancel-label;
+    in property <string> destructive-label;
+    in property <bool> destructive-enabled: true;
+    in property <bool> destructive-armed: false;
+    in property <string> destructive-armed-label;
+    in property <bool> close-only: false;
+    in property <bool> full-width: false;
+    callback primary-clicked();
+    callback cancel-clicked();
+    callback destructive-clicked();
+    callback close-clicked();
+
+    spacing: Theme.space-8;
+    property <int> action-count: root.close-only ? 1 : (root.destructive-label != "" ? 1 : 0)
+        + (root.cancel-label != "" ? 1 : 0) + (root.primary-label != "" ? 1 : 0);
+    property <length> action-width: (root.width - max(0, root.action-count - 1) * root.spacing)
+        / max(1, root.action-count);
+
+    if !root.close-only && root.destructive-label != "": DangerButton {
+        label: root.destructive-label;
+        enabled: root.destructive-enabled;
+        armed: root.destructive-armed;
+        armed-label: root.destructive-armed-label;
+        clicked => { root.destructive-clicked(); }
+        width: root.full-width ? root.action-width : self.natural-width;
+        height: root.full-width ? Theme.control-touch : Theme.control-button;
+    }
+
+    if !root.full-width: Rectangle { horizontal-stretch: 1; }
+
+    if root.close-only || root.cancel-label != "": SecondaryButton {
+        label: root.close-only ? "Close" : root.cancel-label;
+        width: root.full-width ? root.action-width : self.natural-width;
+        height: root.full-width ? Theme.control-touch : Theme.control-button;
+        clicked => {
+            if root.close-only { root.close-clicked(); }
+            else { root.cancel-clicked(); }
+        }
+    }
+
+    if !root.close-only && root.primary-label != "": AccentButton {
+        label: root.primary-label;
+        enabled: root.primary-enabled;
+        width: root.full-width ? root.action-width : self.natural-width;
+        height: root.full-width ? Theme.control-touch : Theme.control-button;
+        clicked => { root.primary-clicked(); }
+    }
+}
+
+// Empty, loading, error or result state: an icon, a short title, an
+// optional explanation and one optional action
+export component StatusPanel inherits VerticalLayout {
+    // Shown for the neutral, accent and warning variants. An error always
+    // shows the alert circle and a success the check circle, so every
+    // panel uses the same pair.
+    in property <image> icon;
+    in property <string> title;
+    in property <string> message;
+    in property <string> action-label;
+    in property <ChipVariant> variant: ChipVariant.neutral;
+    in property <bool> busy: false;
+    callback action();
+
+    padding: Theme.space-16;
+    spacing: Theme.space-8;
+    alignment: center;
+
+    property <duration> spinner-time;
+    Timer {
+        running: root.busy;
+        interval: Defaults.motion-step;
+        triggered => { root.spinner-time += self.interval; }
+    }
+
+    property <image> shown-icon: root.busy ? @image-url("icons/spinner.svg")
+        : root.variant == ChipVariant.danger ? @image-url("icons/circle-alert.svg")
+        : root.variant == ChipVariant.success ? @image-url("icons/circle-check.svg")
+        : root.icon;
+
+    if root.shown-icon.width > 0: HorizontalLayout {
+        alignment: center;
+
+        Icon {
+            width: Theme.icon-lg;
+            height: Theme.icon-lg;
+            source: root.shown-icon;
+            colorize: root.variant == ChipVariant.danger ? Theme.danger-text
+                : root.variant == ChipVariant.success ? Theme.success-text
+                : root.variant == ChipVariant.warning ? Theme.warning-text
+                : root.busy || root.variant == ChipVariant.accent ? Theme.accent-graphic
+                : Theme.text-secondary;
+            rotation: root.busy ? root.spinner-time / Theme.spin-period * 360deg : 0deg;
+        }
+    }
+
+    Text {
+        text: root.title;
+        color: Theme.text-primary;
+        font-size: Theme.font-lg;
+        font-weight: Theme.weight-semibold;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        // Read out when the state changes (loading, an error, a result)
+        accessible-live-region: polite;
+    }
+
+    if root.message != "": Text {
+        text: root.message;
+        color: Theme.text-secondary;
+        font-size: Theme.font-base;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+
+    if root.action-label != "": HorizontalLayout {
+        alignment: center;
+
+        SecondaryButton {
+            label: root.action-label;
+            clicked => { root.action(); }
+        }
+    }
+}
+
+// Window-space bounds of the card body, excluding the header and footer,
+// and the window's own top and bottom limits (a dropdown's list may cover
+// the footer, a help bubble stays in the body). Without window limits
+// (both 0), the body's are used.
+export struct PopupBounds {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+    dialog-id: int,
+    window-top: length,
+    window-bottom: length,
+}
+
+struct InfoTipRequest {
+    id: int,
+    dialog-id: int,
+    text: string,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    open-right: bool,
+    open-below: bool,
+}
+
+// Most screens have one modal. Bind popup-bounds explicitly for controls in a
+// nested modal, or when presenting a popup outside DialogShell.
+global DialogPopupBounds {
+    in-out property <int> next-id;
+    in-out property <InfoTipRequest> tip;
+    in-out property <PopupBounds> current: {
+        left: Theme.viewport-inset,
+        top: Theme.viewport-inset,
+        right: Defaults.window-min-width - Theme.viewport-inset,
+        bottom: Defaults.window-min-height - Theme.viewport-inset,
+    };
+}
+
+component InfoTipBubble inherits PopupCard {
+    in property <PopupBounds> bounds;
+    in property <InfoTipRequest> tip;
+    in property <length> origin-x;
+    in property <length> origin-y;
+
+    property <length> above: root.tip.y - root.height - Theme.space-6;
+    property <length> below: root.tip.y + root.tip.height + Theme.space-6;
+    property <length> target-y: (root.tip.open-below || root.above < root.bounds.top)
+        && (root.below + root.height <= root.bounds.bottom || root.above < root.bounds.top)
+        ? root.below : root.above;
+    visible: root.tip.y >= root.bounds.top && root.tip.y + root.tip.height <= root.bounds.bottom;
+    x: clamp(root.tip.x + (root.tip.open-right ? 0px : root.tip.width - root.width),
+        root.bounds.left, root.bounds.right - root.width) - root.origin-x;
+    y: clamp(root.target-y, root.bounds.top, root.bounds.bottom - root.height) - root.origin-y;
+    width: min(Defaults.info-tip-width, root.bounds.right - root.bounds.left);
+    height: min(tip-layout.preferred-height, root.bounds.bottom - root.bounds.top);
+
+    tip-layout := VerticalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        padding-top: Theme.space-8;
+        padding-bottom: Theme.space-8;
+
+        Text {
+            text: root.tip.text;
+            font-size: Theme.font-md;
+            color: Theme.text-primary;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // Modal dialog: dimmed backdrop and a rounded card with an accent glow,
 // a title and a close button. Use it as `if show-dialog: DialogShell { ... }`
-// and put the content inside; Esc or a backdrop click raise close-requested.
+// and put the content inside; Esc or a backdrop click raise close-requested,
+// once the dialog has faded out.
 export component DialogShell inherits Rectangle {
     in property <string> title;
     in property <string> subtitle;
@@ -523,14 +800,50 @@ export component DialogShell inherits Rectangle {
     // Fixed card height; 0 sizes the card to its content
     in property <length> card-height: 0px;
     in property <bool> close-on-backdrop: true;
-    in property <length> content-padding: 20px;
+    in property <length> content-padding: Theme.dialog-padding;
+    in property <string> primary-label;
+    in property <bool> primary-enabled: true;
+    in property <string> cancel-label;
+    in property <string> destructive-label;
+    in property <bool> destructive-enabled: true;
+    in property <bool> destructive-armed: false;
+    in property <string> destructive-armed-label;
+    in property <bool> close-footer: false;
+    in property <bool> full-width-actions: false;
+    callback primary-requested();
+    callback cancel-requested();
+    callback destructive-requested();
+    cancel-requested => { root.leave(); }
+
+    property <int> dialog-id;
+    out property <PopupBounds> popup-bounds: {
+        left: card.absolute-position.x + Theme.space-4,
+        right: card.absolute-position.x + card.width - Theme.space-4,
+        top: max(body.absolute-position.y, close.absolute-position.y + close.height + Theme.space-4),
+        bottom: body.absolute-position.y + body.height,
+        dialog-id: root.dialog-id,
+        window-top: root.absolute-position.y + Theme.viewport-inset,
+        window-bottom: root.absolute-position.y + root.height - Theme.viewport-inset,
+    };
     // Take keyboard focus on open so Esc works. Turn off only when a child
     // input focuses itself on open (Esc then reaches the shell from the
     // input): with nothing focused, Esc does nothing.
     in property <bool> auto-focus: true;
+    // No title row and no close button (the kiosk's on-screen keyboard is
+    // up and the room is the content's); the title is still the name
+    in property <bool> title-folded: false;
     // Show a back arrow at the start of the title row
     in property <bool> show-back: false;
+    // Raised by Esc, the close button, a backdrop click and Cancel, after
+    // the fade-out. The handler normally drops the dialog.
     callback close-requested();
+    // Set while close-requested only leaves an inner page (an editor back
+    // to its list) and the dialog stays: it is then raised at once, with
+    // no fade-out.
+    in property <bool> close-goes-back: false;
+    // A mouse drag in the body scrolls it. Off where the body has things
+    // to drag (a colour picker): the wheel and the scroll bar still scroll.
+    in property <bool> mouse-drag-scroll: true;
     callback back-requested();
     callback capture-key(KeyEvent) -> EventResult;
     capture-key(event) => { return reject; }
@@ -541,19 +854,55 @@ export component DialogShell inherits Rectangle {
         keys.focus();
     }
 
-    // Drives the fade and slide-in when the dialog appears
+    // Drives the fade and slide-in when the dialog appears, and the fade-out
+    // before it goes
     property <bool> shown: false;
+    // Fading out: close-requested follows after Theme.fast. Keys and clicks
+    // are ignored meanwhile.
+    property <bool> closing: false;
+
+    // Every close from inside the shell comes through here. The owner drops
+    // the dialog in close-requested (`if show-dialog`), so the fade-out has
+    // to come first.
+    function leave() {
+        if root.closing {
+            return;
+        }
+        if root.close-goes-back || Theme.fast <= 0ms {
+            root.close-requested();
+            return;
+        }
+        root.closing = true;
+        root.shown = false;
+    }
+
+    Timer {
+        interval: Theme.fast;
+        running: root.closing;
+        triggered => {
+            root.close-requested();
+            // Still here: the owner kept the dialog open, show it again
+            root.shown = true;
+            root.closing = false;
+        }
+    }
+
     init => {
+        self.dialog-id = DialogPopupBounds.next-id + 1;
+        DialogPopupBounds.next-id = self.dialog-id;
         self.shown = true;
+        DialogPopupBounds.current = root.popup-bounds;
         if self.auto-focus {
             keys.focus();
         }
     }
 
+    changed popup-bounds => { DialogPopupBounds.current = root.popup-bounds; }
+
     width: 100%;
     height: 100%;
     opacity: root.shown ? 1 : 0;
-    animate opacity { duration: Theme.normal; }
+    animate opacity { duration: root.closing ? Theme.fast : Theme.normal; }
 
     Rectangle {
         background: Theme.scrim;
@@ -562,7 +911,7 @@ export component DialogShell inherits Rectangle {
     TouchArea {
         clicked => {
             if root.close-on-backdrop {
-                root.close-requested();
+                root.leave();
             }
         }
     }
@@ -576,11 +925,56 @@ export component DialogShell inherits Rectangle {
         // A backdrop click closes the dialog at once, rather than first
         // taking the focus from a text field
         focus-on-click: false;
-        capture-key-pressed(event) => { return root.capture-key(event); }
+        // Slint has no dialog role. The dialog takes the focus on open, so
+        // a screen reader then reads the group's name: the title, and the
+        // subtitle as its description. With the focus in a field instead
+        // (auto-focus off), the group is announced as the field's context.
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.subtitle;
+        capture-key-pressed(event) => {
+            FocusMode.key-pressed(event);
+            if root.closing {
+                return accept;
+            }
+            DialogPopupBounds.current = root.popup-bounds;
+            return root.capture-key(event);
+        }
         key-pressed(event) => {
             if event.text == Key.Escape {
-                root.close-requested();
+                root.leave();
                 return accept;
+            }
+            if body.content-height > body.height {
+                if event.text == Key.PageDown {
+                    body.content-y = max(body.height - body.content-height, body.content-y - body.height);
+                    return accept;
+                }
+                if event.text == Key.PageUp {
+                    body.content-y = min(0px, body.content-y + body.height);
+                    return accept;
+                }
+                // With nothing inside focused (a read-only dialog), the
+                // arrows, Home and End scroll the body too
+                if self.has-focus && !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta && !event.modifiers.shift {
+                    if event.text == Key.UpArrow {
+                        body.content-y = min(0px, body.content-y + 24px);
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow {
+                        body.content-y = max(body.height - body.content-height, body.content-y - 24px);
+                        return accept;
+                    }
+                    if event.text == Key.Home {
+                        body.content-y = 0px;
+                        return accept;
+                    }
+                    if event.text == Key.End {
+                        body.content-y = body.height - body.content-height;
+                        return accept;
+                    }
+                }
             }
             if event.text == Key.Tab && !event.modifiers.shift
                 && (self.has-focus || close.has-focus) {
@@ -608,14 +1002,15 @@ export component DialogShell inherits Rectangle {
         }
 
         card := Rectangle {
-            property <length> slide: root.shown ? 0px : 14px;
+            // Slides in on open only; closing is a plain fade
+            property <length> slide: root.shown || root.closing ? 0px : 14px;
             animate slide { duration: Theme.normal; easing: ease-out; }
 
-            width: min(root.card-width, root.width - 24px);
-            height: min(root.height - 24px,
+            width: min(root.card-width, root.width - 2 * Theme.viewport-inset);
+            height: min(root.height - 2 * Theme.viewport-inset,
                 root.card-height > 0 ? root.card-height : layout.preferred-height);
             x: (root.width - self.width) / 2;
-            y: max(12px, (root.height - self.height) / 2) + self.slide;
+            y: max(Theme.viewport-inset, (root.height - self.height) / 2) + self.slide;
             background: Theme.card;
             border-radius: Theme.dialog-radius;
             border-width: 1px;
@@ -635,14 +1030,14 @@ export component DialogShell inherits Rectangle {
                 width: parent.width;
                 height: 110px;
                 visible: Theme.panel-gradient;
-                background: @linear-gradient(180deg, Theme.accent-glow 0%, Theme.accent.with-alpha(0) 100%);
+                background: @linear-gradient(180deg, Theme.accent-glow 0%, Theme.accent-glow.with-alpha(0) 100%);
             }
 
             layout := VerticalLayout {
                 padding: root.content-padding;
-                spacing: 14px;
+                spacing: Theme.dialog-gap;
 
-                if root.title != "": HorizontalLayout {
+                if root.title != "" && !root.title-folded: HorizontalLayout {
                     spacing: 10px;
                     padding-right: 32px;
 
@@ -651,7 +1046,7 @@ export component DialogShell inherits Rectangle {
                         IconButton {
                             icon: @image-url("icons/chevron-left.svg");
                             label: "Back";
-                            icon-size: 16px;
+                            icon-size: Theme.icon-md;
                             clicked => { root.back-requested(); }
                         }
                     }
@@ -663,6 +1058,8 @@ export component DialogShell inherits Rectangle {
                             width: 26px;
                             height: 20px;
                             image-fit: contain;
+                            // Decoration: the title names the dialog
+                            accessible-role: none;
                         }
                     }
 
@@ -675,7 +1072,7 @@ export component DialogShell inherits Rectangle {
                             text: root.title;
                             color: Theme.text-primary;
                             font-size: Theme.font-title;
-                            font-weight: 600;
+                            font-weight: Theme.weight-semibold;
                             overflow: elide;
                         }
 
@@ -688,7 +1085,66 @@ export component DialogShell inherits Rectangle {
                     }
                 }
 
-                @children
+                Rectangle {
+                    vertical-stretch: 1;
+                    preferred-height: body-content.preferred-height;
+
+                    // The scroll area reaches past the content on every
+                    // side by as much as a focus ring does, so the ring of
+                    // a control at the content's edge isn't cut off
+                    body := Flickable {
+                        property <length> bleed: Theme.focus-ring-offset;
+                        mouse-drag-pan-enabled: root.mouse-drag-scroll;
+                        x: -self.bleed;
+                        y: -self.bleed;
+                        width: parent.width + 2 * self.bleed;
+                        height: parent.height + 2 * self.bleed;
+                        content-width: self.width;
+                        content-height: body-content.height + 2 * self.bleed;
+
+                        body-content := VerticalLayout {
+                            x: body.bleed;
+                            y: body.bleed;
+                            width: body.width - 2 * body.bleed;
+                            height: max(body.height - 2 * body.bleed, self.preferred-height);
+                            spacing: Theme.dialog-gap;
+                            @children
+                        }
+                    }
+
+                    ScrollBar {
+                        x: parent.width + Theme.space-4;
+                        viewport-height: body.height;
+                        content-height: body.content-height;
+                        content-y <=> body.content-y;
+                    }
+                }
+
+                if root.close-footer || root.primary-label != "" || root.cancel-label != ""
+                    || root.destructive-label != "": DialogFooter {
+                    close-only: root.close-footer;
+                    primary-label: root.primary-label;
+                    primary-enabled: root.primary-enabled;
+                    cancel-label: root.cancel-label;
+                    destructive-label: root.destructive-label;
+                    destructive-armed: root.destructive-armed;
+                    destructive-armed-label: root.destructive-armed-label;
+                    destructive-enabled: root.destructive-enabled;
+                    full-width: root.full-width-actions;
+                    primary-clicked => { root.primary-requested(); }
+                    cancel-clicked => { root.cancel-requested(); }
+                    destructive-clicked => { root.destructive-requested(); }
+                    close-clicked => { root.leave(); }
+                }
+            }
+
+            // Draw help above every row in the card. An inline bubble nested
+            // in a row can be covered by the following rows.
+            if DialogPopupBounds.tip.dialog-id == root.dialog-id && DialogPopupBounds.tip.id > 0: InfoTipBubble {
+                origin-x: card.absolute-position.x;
+                origin-y: card.absolute-position.y;
+                bounds: root.popup-bounds;
+                tip: DialogPopupBounds.tip;
             }
 
             // Close button, top right
@@ -697,11 +1153,15 @@ export component DialogShell inherits Rectangle {
                 y: 12px;
                 icon: @image-url("icons/xmark.svg");
                 label: "Close";
-                icon-size: 12px;
-                clicked => { root.close-requested(); }
+                icon-size: Theme.icon-sm;
+                visible: !root.title-folded;
+                clicked => { root.leave(); }
             }
         }
     }
+
+    // Nothing is clickable while the dialog fades out
+    if root.closing: TouchArea { }
 }
 
 // On/off switch
@@ -716,16 +1176,31 @@ export component Toggle inherits Rectangle {
     // The label names the switch for screen readers without being shown
     in property <bool> show-label: true;
     callback toggled(bool);
-    // Dark knob in the dark theme (like the volume knob), white in the light
-    // one. Off in the dark theme: an outlined track with a smaller grey knob,
-    // so it doesn't vanish into the panel
+    // On: a filled track in the accent (kept at 3:1 on the panel) with a
+    // white knob in both themes; black only on an accent so light that
+    // white would not show. Off: an outlined track
+    // with a smaller grey knob, so it doesn't vanish into the panel.
+    // Disabled: the same shapes, fainter.
     property <bool> on: root.checked || root.forced-on;
-    property <bool> dark-off: Theme.dark-mode && !root.on;
+    property <color> on-fill: touch.pressed ? Theme.accent-graphic.darker(0.25)
+        : touch.has-hover ? Theme.accent-graphic.darker(0.15) : Theme.accent-graphic;
+    // By the resting fill, so the knob doesn't flip under the pointer
+    property <color> on-knob: root.luminance(Theme.accent-graphic) > 0.6 ? #000000 : #ffffff;
+
+    // An sRGB channel (0-255) in linear light (0-1)
+    pure function linear(channel: int) -> float {
+        let v = channel / 255;
+        return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    }
+
+    // Relative luminance (WCAG 2): 0 for black, 1 for white. White on 0.6
+    // is 1.6:1, about the least a white knob can do.
+    pure function luminance(c: color) -> float {
+        return 0.2126 * root.linear(c.red) + 0.7152 * root.linear(c.green) + 0.0722 * root.linear(c.blue);
+    }
 
     width: row.preferred-width;
     height: 28px;
-    opacity: root.enabled ? 1 : 0.45;
-    animate opacity { duration: Theme.fast; }
     forward-focus: focus;
 
     accessible-role: switch;
@@ -763,9 +1238,12 @@ export component Toggle inherits Rectangle {
                 width: 36px;
                 height: 20px;
                 border-radius: 10px;
-                background: root.on ? Theme.accent : Theme.dark-mode ? Theme.elevated : Theme.disabled-bg;
-                border-width: root.dark-off ? 1.5px : 0;
-                border-color: Theme.text-tertiary;
+                background: !root.enabled ? Theme.disabled-bg
+                    : root.on ? root.on-fill
+                    : touch.pressed ? Theme.pressed-bg : touch.has-hover ? Theme.hover-bg
+                    : Theme.elevated;
+                border-width: !root.on || !root.enabled ? 1.5px : 0;
+                border-color: root.enabled ? Theme.text-tertiary : Theme.disabled-text.with-alpha(0.5);
                 animate background { duration: Theme.normal; }
 
                 if focus.has-focus: FocusRing {
@@ -773,7 +1251,7 @@ export component Toggle inherits Rectangle {
                 }
 
                 Rectangle {
-                    property <length> size: root.dark-off ? 10px : 14px;
+                    property <length> size: root.on ? 14px : 10px;
                     animate size { duration: Theme.normal; easing: ease-out; }
                     x: root.on ? parent.width - self.width - 3px : (parent.height - self.height) / 2;
                     animate x { duration: Theme.normal; easing: ease-out; }
@@ -781,17 +1259,17 @@ export component Toggle inherits Rectangle {
                     width: self.size;
                     height: self.size;
                     border-radius: self.size / 2;
-                    background: !Theme.dark-mode ? #ffffff : root.on ? Theme.panel : Theme.text-tertiary;
+                    background: !root.enabled ? Theme.disabled-text
+                        : !root.on ? Theme.text-tertiary
+                        : root.on-knob;
                     animate background { duration: Theme.normal; }
-                    drop-shadow-blur: Theme.dark-mode ? 0 : 3px;
-                    drop-shadow-color: #00000040;
                 }
             }
         }
 
         if root.label != "" && root.show-label: Text {
             text: root.label;
-            color: Theme.text-primary;
+            color: root.enabled ? Theme.text-primary : Theme.disabled-text;
             font-size: Theme.font-base;
             vertical-alignment: center;
             // Read as the switch's name
@@ -812,10 +1290,46 @@ export component InfoTip inherits Rectangle {
     in property <bool> open-right: false;
     in property <bool> open-below: false;
 
+    in property <PopupBounds> popup-bounds: DialogPopupBounds.current;
     in-out property <bool> open: false;
     // The press came from a touch screen, which leaves hover as the finger
     // lifts: a tap keeps the bubble open until the next tap
     property <bool> touch-press: false;
+    property <int> tip-id;
+    property <InfoTipRequest> request: {
+        id: root.tip-id,
+        dialog-id: root.popup-bounds.dialog-id,
+        text: root.text,
+        x: root.absolute-position.x,
+        y: root.absolute-position.y,
+        width: root.width,
+        height: root.height,
+        open-right: root.open-right,
+        open-below: root.open-below,
+    };
+
+    init => {
+        self.tip-id = DialogPopupBounds.next-id + 1;
+        DialogPopupBounds.next-id = self.tip-id;
+        self.update-tip();
+    }
+
+    changed open => { root.update-tip(); }
+
+    changed request => {
+        if DialogPopupBounds.tip.id == root.tip-id && root.tip-id > 0
+            && (DialogPopupBounds.tip.dialog-id == root.request.dialog-id || DialogPopupBounds.tip.dialog-id == 0) {
+            root.update-tip();
+        }
+    }
+
+    function update-tip() {
+        if root.open && root.tip-id > 0 {
+            DialogPopupBounds.tip = root.request;
+        } else if DialogPopupBounds.tip.id == root.tip-id {
+            DialogPopupBounds.tip = { id: 0 };
+        }
+    }
 
     width: 18px;
     height: 18px;
@@ -845,7 +1359,12 @@ export component InfoTip inherits Rectangle {
         radius: root.border-radius;
     }
 
+    // The click area is bigger than the drawing
     touch := TouchArea {
+        x: -5px;
+        y: -5px;
+        width: 28px;
+        height: 28px;
         pointer-event(e) => {
             if e.kind == PointerEventKind.down {
                 root.touch-press = e.touch-finger-id != 0;
@@ -872,36 +1391,20 @@ export component InfoTip inherits Rectangle {
         }
     }
 
-    // Same style as the other hover bubbles
-    PopupCard {
-        visible: self.opacity > 0;
-        opacity: root.open ? 1 : 0;
-        animate opacity { duration: Theme.fast; }
-        width: Defaults.info-tip-width;
-        height: tip-layout.preferred-height;
-        x: root.open-right ? 0px : root.width - self.width;
-        y: root.open-below ? root.height + 6px : -self.height - 6px;
-
-        tip-layout := VerticalLayout {
-            padding-left: 12px;
-            padding-right: 12px;
-            padding-top: 8px;
-            padding-bottom: 8px;
-
-            Text {
-                text: root.text;
-                font-size: Theme.font-md;
-                color: Theme.text-primary;
-                wrap: word-wrap;
-            }
-        }
+    // Outside a DialogShell there is no card layer to draw the bubble.
+    if root.open && root.popup-bounds.dialog-id == 0: InfoTipBubble {
+        origin-x: root.absolute-position.x;
+        origin-y: root.absolute-position.y;
+        bounds: root.popup-bounds;
+        tip: root.request;
     }
 }
 
-// How many agents use the player (or phones listen to it); hovering lists
-// them in an AgentsBubble (ListenersBubble). The window draws the bubble
-// (over the header under the menu bar), at the chip's right edge: a popup
-// would take the mouse and close it on any move.
+// How many agents use the player (or phones are connected to it). Hovering
+// it, or moving the keyboard focus to it, lists them in an AgentsBubble
+// (PhonesBubble in menu-bar.slint); Space or Enter hides and shows the list. The window
+// draws the bubble (over the header under the menu bar), at the chip's
+// right edge: a popup would take the mouse and close it on any move.
 export component AgentsChip inherits Rectangle {
     in property <bool> snapshot-bubble;
     changed snapshot-bubble => {
@@ -909,26 +1412,52 @@ export component AgentsChip inherits Rectangle {
     }
 
     function open-bubble() {
+        root.bubble-open = true;
         root.show-bubble(root.absolute-position.x + root.width, root.absolute-position.y + root.height + 6px);
     }
 
+    function close-bubble() {
+        root.bubble-open = false;
+        root.hide-bubble();
+    }
+
     in property <int> count;
-    in property <image> icon: @image-url("icons/robot.svg");
+    in property <image> icon: @image-url("icons/bot.svg");
+    // What the chip counts, for screen readers ("2 agents using the
+    // player"), and who they are (the names in the bubble, joined)
+    in property <string> label;
+    in property <string> description;
     // Show the bubble with its top right corner here (window coordinates),
     // or hide it
     callback show-bubble(/* right */ length, /* top */ length);
     callback hide-bubble();
 
-    width: row.preferred-width + 14px;
-    height: 20px;
-    border-radius: Theme.radius-sm;
-    background: Theme.accent-text.with-alpha(0.14);
+    property <bool> bubble-open: false;
 
+    width: row.preferred-width + 14px;
+    height: 22px;
+    border-radius: Theme.radius-sm;
+    background: touch.has-hover || keys.has-focus ? Theme.accent-tint-strong : Theme.accent-tint;
+    animate background { duration: Theme.fast; }
+    forward-focus: keys;
+
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : "" + root.count;
+    accessible-description: root.description;
+    accessible-expandable: true;
+    accessible-expanded: root.bubble-open;
+    accessible-action-default => {
+        if root.bubble-open { root.close-bubble(); } else { root.open-bubble(); }
+    }
+
+    // The hover area is taller than the pill
     touch := TouchArea {
+        y: -4px;
+        height: parent.height + 8px;
         changed has-hover => {
             delay.running = self.has-hover;
-            if !self.has-hover {
-                root.hide-bubble();
+            if !self.has-hover && !keys.has-focus {
+                root.close-bubble();
             }
         }
     }
@@ -940,6 +1469,23 @@ export component AgentsChip inherits Rectangle {
             self.running = false;
             root.open-bubble();
         }
+    }
+
+    keys := ButtonKeys {
+        activated => {
+            if root.bubble-open { root.close-bubble(); } else { root.open-bubble(); }
+        }
+        changed has-focus => {
+            if self.has-focus {
+                root.open-bubble();
+            } else if !touch.has-hover {
+                root.close-bubble();
+            }
+        }
+    }
+
+    if keys.has-focus: FocusRing {
+        radius: root.border-radius;
     }
 
     row := HorizontalLayout {
@@ -959,8 +1505,9 @@ export component AgentsChip inherits Rectangle {
             text: root.count;
             color: Theme.accent-text;
             font-size: Theme.font-sm;
-            font-weight: 600;
+            font-weight: Theme.weight-semibold;
             vertical-alignment: center;
+            accessible-role: none;
         }
     }
 }
@@ -998,7 +1545,7 @@ export component AgentsBubble inherits PopupCard {
             text: root.agents.length == 1 ? "AGENT USING THE PLAYER" : "AGENTS USING THE PLAYER";
             color: Theme.text-secondary;
             font-size: Theme.font-xs;
-            font-weight: 600;
+            font-weight: Theme.weight-semibold;
             letter-spacing: 0.5px;
         }
 
@@ -1013,14 +1560,14 @@ export component AgentsBubble inherits PopupCard {
                         width: 13px;
                         height: 13px;
                         source: agent.network ? @image-url("icons/network-wired.svg") : @image-url("icons/desktop.svg");
-                        colorize: agent.connected ? Theme.accent-text : Theme.text-tertiary;
+                        colorize: agent.connected ? Theme.accent-graphic : Theme.text-tertiary;
                     }
                 }
                 Text {
                     text: agent.name;
                     color: Theme.text-primary;
                     font-size: Theme.font-md;
-                    font-weight: 600;
+                    font-weight: Theme.weight-semibold;
                     vertical-alignment: center;
                 }
                 Text {
@@ -1044,189 +1591,332 @@ export component AgentsBubble inherits PopupCard {
     }
 }
 
-// The listeners chip's list: the phones listening to the player
-export component ListenersBubble inherits PopupCard {
-    in property <[string]> phones;
-
-    width: max(Defaults.info-tip-width, bubble.preferred-width);
-    height: bubble.preferred-height;
-
-    bubble := VerticalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 8px;
-        padding-bottom: 10px;
-        spacing: 6px;
-
-        Text {
-            text: root.phones.length == 1 ? "PHONE LISTENING" : "PHONES LISTENING";
-            color: Theme.text-secondary;
-            font-size: Theme.font-xs;
-            font-weight: 600;
-            letter-spacing: 0.5px;
-        }
-
-        for phone in root.phones: HorizontalLayout {
-            spacing: 8px;
-
-            VerticalLayout {
-                alignment: center;
-                Icon {
-                    width: 13px;
-                    height: 13px;
-                    source: @image-url("icons/mobile-screen-button.svg");
-                    colorize: Theme.accent-text;
-                }
-            }
-            Text {
-                text: phone;
-                color: Theme.text-primary;
-                font-size: Theme.font-md;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
-// One choice in a dropdown's list, with the menus' tick when picked
-component DropdownItem inherits Rectangle {
+// One option in a menu, picker or dropdown. Rows managed by a containing
+// keyboard scope can supply highlighted and set tab-stop to false.
+export component ChoiceRow inherits Rectangle {
     in property <string> label;
-    in property <bool> selected;
+    in property <image> icon;
+    in property <string> trailing-text;
+    in property <bool> selected: false;
+    in property <bool> checkable: true;
+    in property <bool> enabled: true;
+    in property <bool> highlighted: false;
+    in property <bool> tab-stop: true;
+    in property <bool> danger-armed: false;
     callback clicked();
 
-    height: Defaults.dropdown-row-height;
+    height: Theme.row-menu;
     border-radius: Theme.radius-sm;
-    background: touch.has-hover ? Theme.menu-hover : transparent;
+    // Disabled rows only dim their text: a filled row is too heavy in a menu
+    background: !root.enabled ? transparent
+        : root.danger-armed ? (touch.pressed ? Theme.danger-pressed : Theme.danger-armed)
+        : touch.pressed ? Theme.pressed-bg
+        : touch.has-hover ? Theme.hover-bg
+        : root.selected && root.checkable ? Theme.accent-tint : transparent;
     animate background { duration: Theme.fast; }
+    forward-focus: keys;
 
-    touch := TouchArea {
-        clicked => { root.clicked(); }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
     }
 
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 12px;
-        spacing: 10px;
-
-        Text {
-            horizontal-stretch: 1;
-            text: root.label;
-            color: touch.has-hover ? Theme.text-primary : Theme.menu-text;
-            font-size: Theme.font-md;
-            vertical-alignment: center;
-        }
-        Rectangle {
-            width: 12px;
-            if root.selected: Icon {
-                width: 12px;
-                height: 12px;
-                y: (parent.height - self.height) / 2;
-                source: @image-url("icons/tick.svg");
-                colorize: Theme.accent;
-            }
-        }
-    }
-}
-
-// A dropdown like the EQ presets: a closed field showing the pick, and
-// the list in a popup (Agents dialog, recording bitrate)
-export component Dropdown inherits Rectangle {
-    in property <bool> show-popup;
-    changed show-popup => {
-        if root.show-popup { popup.show(); }
-    }
-
-    in property <[string]> items;
-    in-out property <int> selected;
-    in property <bool> enabled: true;
-    callback changed(int);
-
-    // As tall as CopyLine and the buttons, so a row lines up
-    height: 34px;
-    horizontal-stretch: 1;
-    border-radius: Theme.radius-sm;
-    border-width: 1px;
-    border-color: Theme.hairline;
-    background: root.enabled && touch.has-hover ? Theme.menu-hover : Theme.elevated;
-    animate background { duration: Theme.fast; }
+    property <color> foreground: !root.enabled ? Theme.disabled-text
+        : root.danger-armed ? Theme.danger-text
+        : touch.has-hover || root.highlighted ? Theme.text-primary : Theme.menu-text;
 
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
-        clicked => { popup.show(); }
+        clicked => { root.clicked(); }
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: Theme.space-8;
+        padding-right: Theme.space-8;
+        spacing: Theme.space-8;
+
+        if root.icon.width > 0: Rectangle {
+            width: Theme.icon-md;
+            Icon {
+                width: Theme.icon-md;
+                height: self.width;
+                source: root.icon;
+                colorize: root.foreground;
+            }
+        }
 
         Text {
-            text: root.items[root.selected];
-            color: root.enabled ? Theme.text-primary : Theme.disabled-text;
+            horizontal-stretch: 1;
+            text: root.label;
+            color: root.foreground;
             font-size: Theme.font-md;
             vertical-alignment: center;
-            horizontal-stretch: 1;
             overflow: elide;
+            accessible-role: none;
         }
-        // Chevron, as on the EQ preset list
-        Rectangle {
-            width: 14px;
-            Text {
-                text: "\u{2304}";
-                color: root.enabled ? Theme.text-secondary : Theme.disabled-text;
-                font-size: Theme.font-lg;
-                y: (parent.height - self.preferred-height) / 2 - 2px;
+
+        if root.trailing-text != "": Text {
+            text: root.trailing-text;
+            // Tertiary text drops under 4.5:1 on a hovered or selected row
+            color: !root.enabled ? Theme.disabled-text
+                : touch.has-hover || touch.pressed || root.highlighted
+                    || (root.selected && root.checkable) ? Theme.text-secondary
+                : Theme.text-tertiary;
+            font-size: Theme.font-sm;
+            vertical-alignment: center;
+        }
+
+        if root.checkable: Rectangle {
+            width: Theme.icon-sm;
+            if root.selected: Icon {
+                width: Theme.icon-sm;
+                height: self.width;
+                source: @image-url("icons/tick.svg");
+                colorize: root.enabled ? Theme.accent-graphic : Theme.disabled-text;
             }
         }
     }
 
+    keys := ButtonKeys {
+        enabled: root.enabled && root.tab-stop;
+        activated => { root.clicked(); }
+    }
+
+    if root.enabled && (keys.has-focus || root.highlighted): FocusRing {
+        offset: -1px;
+        radius: root.border-radius;
+    }
+}
+
+// A field with a list in a window-space popup. The list opens downward,
+// as wide as the card allows and as tall as the window allows, and shows
+// whole rows; it opens upward only when fewer than four rows (or the whole
+// list, if shorter) fit below and there is more room above. The popup owns keyboard navigation while open.
+// `compact` makes the field a pill as wide as its text, for a row of pills;
+// `touch` makes the field and the list's rows finger-sized.
+export component Dropdown inherits Rectangle {
+    in property <bool> compact: false;
+    in property <bool> touch: false;
+    out property <bool> has-focus: field-keys.has-focus;
+    property <length> row-height: root.touch ? Theme.control-touch : Theme.row-menu;
+    in property <bool> show-popup;
+    in property <[string]> items;
+    in-out property <int> selected;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <PopupBounds> popup-bounds: DialogPopupBounds.current;
+    in property <length> popup-min-width: Defaults.dropdown-min-popup-width;
+    callback changed(int);
+
+    property <bool> can-open: root.enabled && root.items.length > 0;
+    property <bool> open: popup.is-open;
+    property <int> active;
+    property <bool> keyboard-open;
+
+    changed show-popup => {
+        if root.show-popup { root.open-list(false); }
+        else if root.open { popup.close(); }
+    }
+
+    changed can-open => {
+        if !root.can-open && root.open { popup.close(); }
+    }
+
+    function open-list(keyboard: bool) {
+        if root.can-open && !root.open {
+            root.active = clamp(root.selected, 0, root.items.length - 1);
+            root.keyboard-open = keyboard;
+            field-keys.focus();
+            popup.show();
+        }
+    }
+
+    function pick(index: int) {
+        if index >= 0 && index < root.items.length && root.selected != index {
+            root.selected = index;
+            root.changed(index);
+        }
+    }
+
+    height: root.touch ? Theme.control-touch : root.compact ? Theme.control-pill : Theme.control-button;
+    min-width: root.compact ? field-row.preferred-width : 0;
+    preferred-width: root.compact ? field-row.preferred-width : 0;
+    max-width: root.compact ? field-row.preferred-width : 100000px;
+    horizontal-stretch: root.compact ? 0 : 1;
+    border-radius: root.compact ? self.height / 2 : Theme.radius-sm;
+    border-width: 1px;
+    border-color: root.enabled ? Theme.field-border : Theme.disabled-border;
+    background: !root.enabled ? Theme.disabled-bg
+        : touch.pressed ? Theme.pressed-bg
+        : touch.has-hover || root.open ? Theme.hover-bg : Theme.elevated;
+    animate background { duration: Theme.fast; }
+    forward-focus: field-keys;
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.selected >= 0 && root.selected < root.items.length ? root.items[root.selected] : "";
+    accessible-enabled: root.can-open;
+    accessible-action-default => { root.open-list(true); }
+
+    touch := TouchArea {
+        enabled: root.can-open;
+        mouse-cursor: root.can-open ? pointer : default;
+        clicked => { root.open-list(false); }
+    }
+
+    field-keys := ButtonKeys {
+        enabled: root.can-open;
+        activated => { root.open-list(true); }
+        capture-key-pressed(event) => {
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.open-list(true);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if field-keys.has-focus: FocusRing {
+        offset: 0px;
+        radius: root.border-radius;
+    }
+
+    field-row := HorizontalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-12;
+        spacing: Theme.space-6;
+
+        Text {
+            text: root.selected >= 0 && root.selected < root.items.length ? root.items[root.selected] : "";
+            color: root.enabled ? Theme.text-primary : Theme.disabled-text;
+            font-size: root.compact ? Theme.font-base : Theme.font-md;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        // The arrow turns while the list is open
+        Rectangle {
+            width: Theme.icon-compact;
+            Icon {
+                width: Theme.icon-sm;
+                height: self.width;
+                source: @image-url("icons/chevron-down.svg");
+                colorize: root.enabled ? Theme.text-secondary : Theme.disabled-text;
+                rotation: root.open ? 180deg : 0deg;
+                animate rotation { duration: Theme.fast; }
+            }
+        }
+    }
+
+    property <length> list-height: root.items.length * root.row-height + 2 * Theme.space-4;
+    // Up and down the list may use the window, not only the card's body
+    property <bool> window-limits: root.popup-bounds.window-bottom > root.popup-bounds.window-top;
+    property <length> limit-top: root.window-limits ? root.popup-bounds.window-top : root.popup-bounds.top;
+    property <length> limit-bottom: root.window-limits ? root.popup-bounds.window-bottom : root.popup-bounds.bottom;
+    property <length> above: root.absolute-position.y - root.limit-top - Theme.space-2;
+    property <length> below: root.limit-bottom - root.absolute-position.y - root.height - Theme.space-2;
+    property <length> wanted-height: min(root.list-height,
+        root.touch ? 8 * root.row-height + 2 * Theme.space-4 : Defaults.dropdown-max-height);
+    // A long list scrolls, so room for four rows below is enough to stay
+    // below
+    property <bool> flip: root.below < min(root.wanted-height, 4 * root.row-height + 2 * Theme.space-4)
+        && root.above > root.below;
+    // Whole rows only, and at least one
+    property <length> room: root.flip ? root.above : root.below;
+    property <length> popup-height: min(root.wanted-height,
+        max(1, floor((root.room - 2 * Theme.space-4) / root.row-height)) * root.row-height + 2 * Theme.space-4);
+
+    property <length> popup-width: min(max(root.width, root.popup-min-width),
+        root.popup-bounds.right - root.popup-bounds.left);
+
     popup := PopupWindow {
-        x: 0;
-        y: root.height + 2px;
-        width: root.width;
-        // Long lists (the Scheduler's stations) stop at a few rows and
-        // scroll, so the popup always fits the window
-        height: min(list.preferred-height, Defaults.dropdown-max-height);
+        x: clamp(root.absolute-position.x, root.popup-bounds.left,
+            root.popup-bounds.right - root.popup-width) - root.absolute-position.x;
+        y: root.flip ? -root.popup-height - Theme.space-2 : root.height + Theme.space-2;
+        width: root.popup-width;
+        height: root.popup-height;
+        close-policy: close-on-click-outside;
 
         PopupCard {
-            flick := Flickable {
-                content-height: list.preferred-height;
-                width: parent.width - (scroll.visible ? 12px : 0px);
-                x: 0;
-                // Opens with the pick in view
-                init => {
-                    self.content-y = -clamp(
-                        4px + root.selected * Defaults.dropdown-row-height
-                            - (self.height - Defaults.dropdown-row-height) / 2,
-                        0px, max(0px, self.content-height - self.height));
+            keys := FocusScope {
+                focus-on-tab-navigation: false;
+                focus-on-click: false;
+                init => { self.focus(); }
+
+                key-pressed(event) => {
+                    FocusMode.key-pressed(event);
+                    if event.text == Key.Escape {
+                        popup.close();
+                        return accept;
+                    }
+                    if event.text == Key.Return || event.text == Key.Space {
+                        if !event.repeat {
+                            root.pick(root.active);
+                            popup.close();
+                        }
+                        return accept;
+                    }
+                    if event.text == Key.UpArrow || event.text == Key.DownArrow
+                        || event.text == Key.Home || event.text == Key.End {
+                        root.keyboard-open = true;
+                        root.active = event.text == Key.Home ? 0
+                            : event.text == Key.End ? root.items.length - 1
+                            : clamp(root.active + (event.text == Key.UpArrow ? -1 : 1), 0, root.items.length - 1);
+                        flick.reveal(root.active, false);
+                        return accept;
+                    }
+                    return reject;
                 }
 
-                list := VerticalLayout {
-                    padding: 4px;
-                    for label[index] in root.items: DropdownItem {
-                        label: label;
-                        selected: index == root.selected;
-                        // Picks before closing: the list's rows (and their
-                        // index) go away with the popup
-                        clicked => {
-                            if root.selected != index {
-                                root.selected = index;
-                                root.changed(index);
+                flick := Flickable {
+                    content-width: self.width;
+                    content-height: root.list-height;
+                    width: parent.width - (scroll.visible ? Theme.space-12 : 0px);
+                    x: 0;
+
+                    function reveal(index: int, center: bool) {
+                        let top = Theme.space-4 + index * root.row-height;
+                        let offset = -self.content-y;
+                        self.content-y = -clamp(center ? top - (self.height - root.row-height) / 2
+                            : clamp(offset, top + root.row-height - self.height, top),
+                            0px, max(0px, self.content-height - self.height));
+                    }
+
+                    init => { self.reveal(root.active, true); }
+
+                    list := VerticalLayout {
+                        width: flick.width;
+                        padding: Theme.space-4;
+
+                        for option[index] in root.items: ChoiceRow {
+                            height: root.row-height;
+                            label: option;
+                            selected: index == root.selected;
+                            highlighted: root.keyboard-open && index == root.active;
+                            tab-stop: false;
+                            clicked => {
+                                root.pick(index);
+                                popup.close();
                             }
-                            popup.close();
                         }
                     }
                 }
-            }
 
-            scroll := ScrollBar {
-                x: parent.width - self.width - 4px;
-                y: 4px;
-                height: parent.height - 8px;
-                viewport-height: flick.height;
-                content-height: flick.content-height;
-                content-y <=> flick.content-y;
+                scroll := ScrollBar {
+                    x: parent.width - self.width - Theme.space-4;
+                    y: Theme.space-4;
+                    height: parent.height - 2 * Theme.space-4;
+                    viewport-height: flick.height;
+                    content-height: flick.content-height;
+                    content-y <=> flick.content-y;
+                }
             }
         }
     }
@@ -1246,13 +1936,18 @@ export component PickerOption inherits Rectangle {
     callback clicked();
 
     min-width: root.option-width;
-    height: root.compact ? 22px : 30px;
+    height: root.compact ? 24px : 30px;
     border-radius: Theme.radius-sm;
-    background: root.selected && root.enabled ? Theme.accent
-        : root.selected ? Theme.disabled-bg
-        : touch.has-hover ? Theme.menu-hover
-        : transparent;
+    // Disabled: only the selected option keeps a (quiet) fill
+    background: !root.enabled ? (root.selected ? Theme.pressed-bg : transparent)
+        : root.selected ? (touch.pressed ? Theme.accent-fill-pressed : touch.has-hover ? Theme.accent-fill-hover : Theme.accent-fill)
+        : touch.pressed ? Theme.pressed-bg
+        : touch.has-hover ? Theme.hover-bg : transparent;
     animate background { duration: Theme.fast; }
+    property <color> foreground: !root.enabled ? Theme.disabled-text
+        : !root.selected ? Theme.text-primary
+        : touch.pressed ? Theme.on-accent-pressed
+        : touch.has-hover ? Theme.on-accent-hover : Theme.on-accent;
     forward-focus: keys;
 
     accessible-role: radio-button;
@@ -1278,18 +1973,15 @@ export component PickerOption inherits Rectangle {
                 width: 11px;
                 height: 11px;
                 source: root.icon;
-                colorize: !root.enabled ? Theme.disabled-text
-                    : root.red-icon ? Theme.danger
-                    : root.selected ? Theme.on-accent : Theme.text-primary;
+                colorize: root.enabled && !root.selected && root.red-icon ? Theme.danger-text : root.foreground;
             }
         }
 
         Text {
             text: root.label;
-            color: !root.enabled ? Theme.disabled-text
-                : root.selected ? Theme.on-accent : Theme.text-primary;
+            color: root.foreground;
             font-size: root.compact ? Theme.font-md : Theme.font-base;
-            font-weight: root.selected ? 600 : 400;
+            font-weight: root.selected ? Theme.weight-semibold : Theme.weight-regular;
             horizontal-alignment: center;
             vertical-alignment: center;
             accessible-role: none;
@@ -1307,9 +1999,20 @@ export component PickerOption inherits Rectangle {
         activated => { root.clicked(); }
     }
 
+    // Within the Picker's own padding and the space to the next option
+    // (3px, 2px when compact): any further out and the options beside it
+    // would be drawn over the ring
     if keys.has-focus: FocusRing {
         radius: root.border-radius;
+        offset: root.compact ? 2px : 3px;
     }
+}
+
+// A PickerOption where several can be on at once (weekdays): read as a
+// checkbox instead of a radio button. (A role can't depend on a property,
+// so this is a component of its own.)
+export component MultiPickerOption inherits PickerOption {
+    accessible-role: checkbox;
 }
 
 export struct PickerChoice {
@@ -1324,6 +2027,8 @@ export struct PickerChoice {
 
 // A row of options, one selected
 export component Picker inherits HorizontalLayout {
+    // The setting's name, for screen readers ("Format", "Theme")
+    in property <string> label;
     in property <[PickerChoice]> choices;
     in-out property <string> selected;
     in property <bool> enabled: true;
@@ -1341,6 +2046,9 @@ export component Picker inherits HorizontalLayout {
         border-color: Theme.hairline;
         width: row.preferred-width;
         height: row.preferred-height;
+
+        accessible-role: radio-group;
+        accessible-label: root.label;
 
         row := HorizontalLayout {
             padding: root.compact ? 2px : 3px;

@@ -1,19 +1,23 @@
 import { Theme } from "defaults.slint";
 
-// Always-visible vertical scrollbar for a Flickable. Place it next to (or over)
+// Vertical scrollbar for a Flickable, shown while the content is taller
+// than the view: a quiet thumb at rest, a track once the pointer is on it. Place it next to (or over)
 // the Flickable and bind:
 //     content-y <=> flick.content-y;
 //     content-height: flick.content-height;
 //     viewport-height: flick.height;
 // Drag the thumb to scroll, or click the track to page up/down.
+// Set a `width` larger than `bar-width` for a wider grab zone: the bar is
+// drawn at its right edge and the rest takes the pointer unseen.
 export component ScrollBar inherits Rectangle {
+    in property <length> bar-width: Theme.space-8;
     in property <length> viewport-height;
     in property <length> content-height;
     in-out property <length> content-y;
 
     property <length> max-scroll: max(0px, root.content-height - root.viewport-height);
-    property <length> thumb-height: max(24px,
-        root.height * min(1, root.viewport-height / max(1px, root.content-height)));
+    property <length> thumb-height: min(root.height, max(Theme.space-24,
+        root.height * min(1, root.viewport-height / max(1px, root.content-height))));
     property <length> track-range: max(0px, root.height - root.thumb-height);
     property <length> thumb-y: root.max-scroll > 0
         ? root.track-range * (-root.content-y / root.max-scroll) : 0px;
@@ -22,11 +26,8 @@ export component ScrollBar inherits Rectangle {
     property <bool> over-thumb: touch.has-hover
         && touch.mouse-y >= root.thumb-y && touch.mouse-y <= root.thumb-y + root.thumb-height;
 
-    width: 8px;
+    width: root.bar-width;
     visible: root.max-scroll > 0;
-    // Round ends
-    border-radius: self.width / 2;
-    background: Theme.viz-track;
 
     touch := TouchArea {
         pointer-event(e) => {
@@ -39,7 +40,7 @@ export component ScrollBar inherits Rectangle {
                 } else {
                     root.content-y = max(-root.max-scroll, root.content-y - root.viewport-height);
                 }
-            } else if e.kind == PointerEventKind.up {
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
                 root.dragging = false;
             }
         }
@@ -53,12 +54,23 @@ export component ScrollBar inherits Rectangle {
         }
     }
 
+    // The track, with round ends
     Rectangle {
+        x: root.width - self.width;
+        width: root.bar-width;
+        border-radius: self.width / 2;
+        background: touch.has-hover || root.dragging ? Theme.viz-track : transparent;
+        animate background { duration: Theme.fast; }
+    }
+
+    Rectangle {
+        x: root.width - self.width;
         y: root.thumb-y;
         height: root.thumb-height;
-        width: parent.width;
+        width: root.bar-width;
         border-radius: self.width / 2;
-        background: root.dragging ? Theme.accent
-            : root.over-thumb ? Theme.text-primary : Theme.text-secondary;
+        background: root.dragging ? Theme.selection-mark
+            : touch.has-hover ? Theme.text-secondary : Theme.text-tertiary.with-alpha(0.45);
+        animate background { duration: Theme.fast; }
     }
 }

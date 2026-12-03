@@ -8,16 +8,22 @@
 //! provider remembers the cursor that continues each list at each offset it
 //! has reached, and walks the list from the start for an offset it has not.
 
-use crate::config::providers::{CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL};
+use crate::config::providers::{
+    CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL, STATION_GONE_CACHE_TTL,
+};
 use crate::data::countries::{code_for_country, country_name};
 use crate::data::languages::{language_code, language_name};
-use crate::data::types::Station;
+use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
-use crate::network::client::{body_of, fetch_json};
+use crate::network::client::{
+    body_of, etag_of, fetch_json, fetch_json_if_changed, read_body, Fetched,
+};
 use crate::network::{ApiCache, HttpClient};
 
 use super::traits::StationProvider;
-use super::types::{Category, CategoryType, SearchOrder, SearchResults, StationFilter};
+use super::types::{
+    genres_of, Category, CategoryType, DirectoryAnswer, SearchOrder, SearchResults, StationFilter,
+};
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -31,8 +37,15 @@ pub const PROVIDER_ID: &str = "radiotrope";
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
 
+/// What is cached for a station the directory doesn't have (a 404)
+const GONE: &[u8] = b"null";
+
 /// Remembered cursors kept before the oldest lists are forgotten
 const MAX_CURSORS: usize = 2000;
+
+/// The most stations the directory looks up in one request
+/// (`POST /stations/lookup`); more is refused
+pub const LOOKUP_MAX: usize = 200;
 
 // =============================================================================
 // API response types (serde)
@@ -65,6 +78,22 @@ struct ApiStream {
     codec: Option<String>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    hls: bool,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+impl ApiStream {
+    fn into_stream(self) -> Stream {
+        Stream {
+            url: self.url,
+            codec: self.codec.as_deref().and_then(codec_label),
+            bitrate: self.bitrate_kbps.filter(|b| *b > 0),
+            hls: self.hls,
+            status: self.status.filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +113,16 @@ struct ApiPage {
     next_cursor: Option<String>,
 }
 
+/// The answer to a lookup of several stations
+#[derive(Debug, Deserialize)]
+struct ApiLookup {
+    /// The stations found, in the order asked
+    stations: Vec<ApiStation>,
+    /// The ids asked that the directory has no station for
+    #[serde(default)]
+    missing: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Facet<T> {
     items: Vec<T>,
@@ -92,6 +131,15 @@ struct Facet<T> {
 #[derive(Debug, Deserialize)]
 struct CodeCount {
     code: String,
+    stations: usize,
+}
+
+/// An RDS programme type of `/categories`
+#[derive(Debug, Deserialize)]
+struct ApiCategory {
+    code: u8,
+    name: String,
+    #[serde(default)]
     stations: usize,
 }
 
@@ -109,10 +157,17 @@ fn codec_label(codec: &str) -> Option<String> {
 }
 
 impl ApiStation {
-    /// The station as the player keeps it, playing its first (default)
-    /// stream. `None` for one without streams.
+    /// The station as the player keeps it, with the directory's streams
+    /// in its order: the first is the default, the rest are backups.
+    /// `None` for one without streams.
     fn into_station(self) -> Option<Station> {
-        let stream = self.streams.into_iter().next()?;
+        let streams: Vec<Stream> = self
+            .streams
+            .into_iter()
+            .filter(|s| !s.url.trim().is_empty())
+            .map(ApiStream::into_stream)
+            .collect();
+        let default = streams.first()?.url.clone();
         // "Greece, Attica", as the player shows a station's place
         let country = self
             .country
@@ -132,14 +187,11 @@ impl ApiStation {
         let language = Some(languages.join(", ")).filter(|l| !l.is_empty());
         let genres = self.genres.into_iter().map(|g| g.name).collect();
         Some(
-            Station::new(self.name, stream.url)
+            Station::new(self.name, default)
+                .with_streams(streams)
                 .with_provider(PROVIDER_ID, Some(self.id))
                 .with_logo_opt(self.logo.filter(|l| !l.is_empty()))
                 .with_metadata(country, language, genres)
-                .with_audio_info(
-                    stream.codec.as_deref().and_then(codec_label),
-                    stream.bitrate_kbps.filter(|b| *b > 0),
-                )
                 .with_homepage_opt(self.homepage.filter(|h| !h.is_empty())),
         )
     }
@@ -164,6 +216,9 @@ pub struct RadiotropeProvider {
     base_url: String,
     /// (list, offset) -> the cursor that continues the list there
     cursors: Mutex<HashMap<(String, usize), String>>,
+    /// The directory said it is busy (429) since this was last taken, and
+    /// for how long, if it said: see [`take_busy`](Self::take_busy)
+    busy: Mutex<Option<Option<Duration>>>,
 }
 
 impl RadiotropeProvider {
@@ -176,6 +231,7 @@ impl RadiotropeProvider {
             client: HttpClient::shared()?.with_cache(ApiCache::open_default()),
             base_url: RADIOTROPE_API_URL.to_string(),
             cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
         })
     }
 
@@ -186,6 +242,7 @@ impl RadiotropeProvider {
             client: HttpClient::new()?,
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
         })
     }
 
@@ -200,11 +257,30 @@ impl RadiotropeProvider {
         Ok(url)
     }
 
-    /// GET `url` through the response cache
+    /// GET `url` through the response cache. An answer older than `ttl`
+    /// is asked about with its ETag: unchanged, it costs a 304 with no
+    /// body and is fresh again.
     fn get_cached<T: DeserializeOwned>(&self, url: reqwest::Url, ttl: Duration) -> Result<T> {
-        self.client.get_or_fetch(&format!("GET {url}"), ttl, || {
-            fetch_json(self.client.inner().get(url.clone()))
-        })
+        self.client
+            .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
+                let fetched = fetch_json_if_changed(self.client.inner().get(url.clone()), etag);
+                if let Some(retry_after) = fetched.as_ref().err().and_then(AppError::busy_for) {
+                    *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry_after);
+                }
+                fetched
+            })
+    }
+
+    /// Whether the directory said it is busy (HTTP 429) since this was
+    /// last asked, and for how long (its `Retry-After`), if it said.
+    ///
+    /// A busy answer is an error only when nothing is stored for the
+    /// request: an entry past its time is served in its place, as when
+    /// the directory can't be reached. A caller that sends many requests
+    /// (search as you type) asks here, to leave the directory alone for
+    /// that long either way.
+    pub fn take_busy(&self) -> Option<Option<Duration>> {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// One page of a station list, `limit` long, from where `cursor` points
@@ -297,27 +373,201 @@ impl RadiotropeProvider {
         slug(genre)
     }
 
+    /// The directory's RDS programme types, most stations first
+    fn programme_types(&self) -> Result<Vec<ApiCategory>> {
+        let facet: Facet<ApiCategory> =
+            self.get_cached(self.url("/categories", &[])?, CATEGORY_CACHE_TTL)?;
+        Ok(facet.items)
+    }
+
+    /// The code (1 to 31) of a programme type given by code ("24") or by
+    /// name ("Jazz music"); none for one the directory doesn't have
+    fn category_param(&self, category: &str) -> Option<String> {
+        let category = category.trim();
+        if let Ok(code) = category.parse::<u8>() {
+            return (1..=31).contains(&code).then(|| code.to_string());
+        }
+        self.programme_types()
+            .ok()?
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(category))
+            .map(|c| c.code.to_string())
+    }
+
     /// One station by its directory ID, or by the Radio Browser UUID it was
     /// built from; `None` if the directory doesn't have it
-    fn station_at(&self, path: &str) -> Result<Option<Station>> {
+    ///
+    /// A cached answer younger than `ttl` is used without asking. With
+    /// `Duration::ZERO` the directory is always asked, its answer replaces
+    /// the cached one, and the cached one is still what comes back when
+    /// the directory can't be reached.
+    ///
+    /// "No such station" is cached too, for
+    /// [`STATION_GONE_CACHE_TTL`] at most.
+    fn station_at(&self, path: &str, ttl: Duration) -> Result<Option<Station>> {
         let url = self.url(path, &[])?;
+        let gone = self
+            .client
+            .cache()
+            .and_then(|cache| cache.get_any(&format!("GET {url}")))
+            .is_some_and(|body| body == GONE);
+        let ttl = if gone {
+            ttl.min(STATION_GONE_CACHE_TTL)
+        } else {
+            ttl
+        };
         let found: Option<ApiStation> =
             self.client
-                .get_or_fetch(&format!("GET {url}"), STATION_CACHE_TTL, || {
-                    let response = self.client.inner().get(url.clone()).send()?;
-                    if response.status() == reqwest::StatusCode::NOT_FOUND {
-                        return Ok((None, b"null".to_vec()));
+                .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
+                    let mut request = self.client.inner().get(url.clone());
+                    if let Some(tag) = etag {
+                        request = request.header(reqwest::header::IF_NONE_MATCH, tag);
                     }
-                    let bytes = response.error_for_status()?.bytes()?.to_vec();
-                    let station = serde_json::from_slice(&bytes)
+                    let response = request.send()?;
+                    match response.status() {
+                        reqwest::StatusCode::NOT_MODIFIED => return Ok(Fetched::Unchanged),
+                        // Stored as "no such station", which has no tag
+                        reqwest::StatusCode::NOT_FOUND => {
+                            return Ok(Fetched::New {
+                                data: None,
+                                body: GONE.to_vec(),
+                                etag: None,
+                            })
+                        }
+                        _ => {}
+                    }
+                    let response = response.error_for_status()?;
+                    let etag = etag_of(&response);
+                    let body = read_body(response)?;
+                    let station = serde_json::from_slice(&body)
                         .map_err(|e| AppError::InvalidResponse(e.to_string()))?;
-                    Ok((Some(station), bytes))
+                    Ok(Fetched::New {
+                        data: Some(station),
+                        body,
+                        etag,
+                    })
                 })?;
         Ok(found.and_then(ApiStation::into_station))
     }
 }
 
+impl RadiotropeProvider {
+    /// One station by `id`, from a cached answer younger than `ttl` or
+    /// from the directory
+    fn station(&self, id: &str, ttl: Duration) -> Result<Option<Station>> {
+        // The id goes into the URL path: only an ID's shape is sent
+        if is_station_id(id) {
+            self.station_at(&format!("/stations/{id}"), ttl)
+        } else if is_uuid(id) {
+            self.station_at(
+                &format!(
+                    "/stations/by-source/radio-browser/{}",
+                    id.to_ascii_lowercase()
+                ),
+                ttl,
+            )
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// What the directory says now of each station in `ids`, in one
+    /// request for every [`LOOKUP_MAX`] of them: one answer per id, in
+    /// the order asked. For the favorites' monthly check.
+    ///
+    /// Never from the cache, and not stored in it: the directory doesn't
+    /// let this answer be kept. An id that isn't a directory station's
+    /// (a Radio Browser UUID, say) is not sent, and is
+    /// [`Missing`](DirectoryAnswer::Missing).
+    ///
+    /// An error means the directory gave no answer (it can't be reached,
+    /// or what it sent can't be read), for any of the ids.
+    pub fn lookup_stations(&self, ids: &[String]) -> Result<Vec<DirectoryAnswer>> {
+        let mut answers: Vec<DirectoryAnswer> = vec![DirectoryAnswer::Missing; ids.len()];
+        // Where in `ids` each id that is sent stands
+        let asked: Vec<usize> = (0..ids.len()).filter(|&i| is_station_id(&ids[i])).collect();
+        let url = self.url("/stations/lookup", &[])?;
+        for chunk in asked.chunks(LOOKUP_MAX) {
+            let sent: Vec<&str> = chunk.iter().map(|&i| ids[i].as_str()).collect();
+            let request = self
+                .client
+                .inner()
+                .post(url.clone())
+                .json(&serde_json::json!({ "ids": sent }));
+            let (found, _) = fetch_json::<ApiLookup>(request)?;
+            for (at, answer) in chunk.iter().zip(answers_of(&sent, found)) {
+                answers[*at] = answer;
+            }
+        }
+        Ok(answers)
+    }
+
+    /// A provider for the API at `base_url` that caches in `cache` (for
+    /// testing what the cache does)
+    #[cfg(test)]
+    fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
+        Ok(Self {
+            client: HttpClient::new()?.with_cache(Some(cache)),
+            base_url: base_url.into(),
+            cursors: Mutex::new(HashMap::new()),
+            busy: Mutex::new(None),
+        })
+    }
+}
+
 /// "Drum and Bass" -> "drum-and-bass", the shape of the directory's slugs
+/// One answer for each id in `sent`, from what the directory `found`.
+///
+/// The directory lists the stations in the order asked, leaving out the
+/// ids it calls missing. A station there under another id than the one
+/// asked in its place is the one that id's station was merged into.
+///
+/// That reading by place is only trusted when the count fits and the
+/// order is the one asked. When not, a station answers the id it carries,
+/// and an id with no such station counts as missing: better no news than
+/// another station's.
+fn answers_of(sent: &[&str], found: ApiLookup) -> Vec<DirectoryAnswer> {
+    let ApiLookup { stations, missing } = found;
+    let present: Vec<usize> = (0..sent.len())
+        .filter(|&i| !missing.iter().any(|m| m == sent[i]))
+        .collect();
+    let mut answers = vec![DirectoryAnswer::Missing; sent.len()];
+    // By place: the count fits, and no station stands in the place of an
+    // id whose own station is in the answer too (that id wasn't merged:
+    // the order is not the one asked)
+    let by_place = stations.len() == present.len()
+        && present.iter().zip(&stations).all(|(&at, station)| {
+            station.id == sent[at] || !stations.iter().any(|s| s.id == sent[at])
+        });
+    if by_place {
+        for (at, station) in present.into_iter().zip(stations) {
+            let same_id = station.id == sent[at];
+            // One without streams has nothing to give
+            if let Some(station) = station.into_station() {
+                answers[at] = if same_id {
+                    DirectoryAnswer::Found(station)
+                } else {
+                    DirectoryAnswer::Merged(station)
+                };
+            }
+        }
+    } else {
+        for station in stations {
+            let ats: Vec<usize> = present
+                .iter()
+                .copied()
+                .filter(|&i| sent[i] == station.id)
+                .collect();
+            if let (false, Some(station)) = (ats.is_empty(), station.into_station()) {
+                for at in ats {
+                    answers[at] = DirectoryAnswer::Found(station.clone());
+                }
+            }
+        }
+    }
+    answers
+}
+
 fn slug(text: &str) -> String {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -428,6 +678,19 @@ impl StationProvider for RadiotropeProvider {
             );
         }
 
+        // Nobody's filters wait on the programme types: a directory that
+        // can't list them still lists the rest
+        for kind in self.programme_types().unwrap_or_default() {
+            categories.push(
+                Category::new(
+                    kind.code.to_string(),
+                    &kind.name,
+                    CategoryType::ProgrammeType,
+                )
+                .with_station_count(kind.stations),
+            );
+        }
+
         Ok(categories)
     }
 
@@ -458,6 +721,9 @@ impl StationProvider for RadiotropeProvider {
                 .and_then(country_param)
                 .map(|code| ("country", code)),
             CategoryType::Language => language_param(&category.id).map(|code| ("language", code)),
+            CategoryType::ProgrammeType => self
+                .category_param(&category.id)
+                .map(|code| ("category", code)),
         };
         // A category the directory can't be asked for has no stations
         let Some(selected) = selected else {
@@ -507,13 +773,24 @@ impl StationProvider for RadiotropeProvider {
                 None => return Ok(SearchResults::empty()),
             }
         }
-        if let Some(genre) = text(&filter.genre) {
-            params.push(("genre", self.genre_slug(&genre)));
+        // Several genres: stations with any of them
+        if let Some(genres) = text(&filter.genre) {
+            for genre in genres_of(&genres) {
+                params.push(("genre", self.genre_slug(genre)));
+            }
         }
-        // Popular is the directory's default: most played, or the best
-        // match first when a name is given
-        if filter.order == SearchOrder::Name {
-            params.push(("sort", "name".to_string()));
+        if let Some(category) = text(&filter.category) {
+            match self.category_param(&category) {
+                Some(code) => params.push(("category", code)),
+                None => return Ok(SearchResults::empty()),
+            }
+        }
+        match filter.order {
+            // The directory's default: most played, or the best match
+            // first when a name is given
+            SearchOrder::Popular => {}
+            SearchOrder::Name => params.push(("sort", "name".to_string())),
+            SearchOrder::MostPlayed => params.push(("sort", "popularity".to_string())),
         }
         let mut results = self.list(params, limit, offset)?;
         // Codec and bitrate aren't directory filters: keep this page's
@@ -532,17 +809,11 @@ impl StationProvider for RadiotropeProvider {
     }
 
     fn get_station(&self, id: &str) -> Result<Option<Station>> {
-        // The id goes into the URL path: only an ID's shape is sent
-        if is_station_id(id) {
-            self.station_at(&format!("/stations/{id}"))
-        } else if is_uuid(id) {
-            self.station_at(&format!(
-                "/stations/by-source/radio-browser/{}",
-                id.to_ascii_lowercase()
-            ))
-        } else {
-            Ok(None)
-        }
+        self.station(id, STATION_CACHE_TTL)
+    }
+
+    fn get_station_fresh(&self, id: &str) -> Result<Option<Station>> {
+        self.station(id, Duration::ZERO)
     }
 
     fn report_click(&self, station: &Station) -> Result<()> {
@@ -664,6 +935,27 @@ mod tests {
         assert!(s.genres.contains("Pop"));
         assert_eq!(s.codec.as_deref(), Some("AAC"));
         assert_eq!(s.bitrate, Some(128));
+        // Every stream, in the directory's order: the first is the default
+        assert_eq!(
+            s.streams,
+            vec![
+                Stream {
+                    url: "https://stream.example.gr/Kiss".into(),
+                    codec: Some("AAC".into()),
+                    bitrate: Some(128),
+                    hls: false,
+                    status: Some("online".into()),
+                },
+                Stream {
+                    url: "https://backup.example.gr/Kiss".into(),
+                    codec: Some("MP3".into()),
+                    bitrate: Some(64),
+                    hls: false,
+                    status: Some("online".into()),
+                },
+            ]
+        );
+        assert_eq!(s.backups(), ["https://backup.example.gr/Kiss"]);
         assert_eq!(s.homepage.as_deref(), Some("https://example.gr"));
         assert!(s.logo_url.unwrap().ends_with(".webp?v=1"));
 
@@ -734,6 +1026,7 @@ mod tests {
             language: Some("greek".into()),
             codec: Some("AAC".into()),
             min_bitrate: Some(96),
+            category: None,
             order: SearchOrder::Name,
         };
         provider.search_filtered(&filter, 20, 0).unwrap();
@@ -750,6 +1043,63 @@ mod tests {
             assert!(list.contains(part), "{part} not in {list}");
         }
         assert!(!list.contains("codec"), "{list}");
+    }
+
+    #[test]
+    fn several_genres_a_programme_type_and_most_played_become_parameters() {
+        let (base, seen) = serve(|target| {
+            let body = if target.starts_with("/v1/genres") {
+                r#"{"items":[{"slug":"jazz","name":"Jazz","stations":4},
+                    {"slug":"blues","name":"Blues","stations":3}],"snapshot":1}"#
+            } else if target.starts_with("/v1/categories") {
+                r#"{"items":[{"code":24,"name":"Jazz music","stations":18}],"snapshot":1}"#
+            } else {
+                r#"{"stations":[],"total":0,"next_cursor":null,"snapshot":1}"#
+            };
+            (200, body.into())
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let filter = StationFilter {
+            name: Some("fm".into()),
+            genre: Some("Jazz, blues".into()),
+            category: Some("jazz music".into()),
+            order: SearchOrder::MostPlayed,
+            ..Default::default()
+        };
+        provider.search_filtered(&filter, 20, 0).unwrap();
+        let list = seen.lock().unwrap().last().unwrap().clone();
+        for part in [
+            "q=fm",
+            "genre=jazz&genre=blues",
+            "category=24",
+            "sort=popularity",
+        ] {
+            assert!(list.contains(part), "{part} not in {list}");
+        }
+
+        // By its code, without asking for the list; one out of range or
+        // unknown finds nothing and isn't sent
+        let by_code = StationFilter {
+            category: Some("7".into()),
+            ..Default::default()
+        };
+        provider.search_filtered(&by_code, 20, 0).unwrap();
+        assert!(seen.lock().unwrap().last().unwrap().contains("category=7"));
+        let before = seen.lock().unwrap().len();
+        for unknown in ["32", "0", "Polka music"] {
+            let filter = StationFilter {
+                category: Some(unknown.into()),
+                ..Default::default()
+            };
+            let found = provider.search_filtered(&filter, 20, 0).unwrap();
+            assert!(found.stations.is_empty(), "{unknown}");
+        }
+        assert!(
+            seen.lock().unwrap()[before..]
+                .iter()
+                .all(|r| !r.contains("/v1/stations")),
+            "no station list was asked for"
+        );
     }
 
     #[test]
@@ -799,6 +1149,358 @@ mod tests {
         );
     }
 
+    fn temp_cache(name: &str) -> ApiCache {
+        let dir = std::env::temp_dir().join(format!(
+            "radiotrope-provider-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ApiCache::with_dir(dir).unwrap()
+    }
+
+    /// The station's stream address changes in the directory while its
+    /// old answer is still fresh in the cache: the usual lookup and the
+    /// lists keep the old one for the day, the lookup after a failed play
+    /// gets the new one, and from then on so does everything else.
+    #[test]
+    fn a_fresh_lookup_goes_past_the_cache_and_renews_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ID: &str = "st_0000000000001";
+        let moved = Arc::new(AtomicBool::new(false));
+        let down = Arc::new(AtomicBool::new(false));
+        let (is_moved, is_down) = (moved.clone(), down.clone());
+        let (base, seen) = serve(move |_| {
+            if is_down.load(Ordering::SeqCst) {
+                return (503, "{}".into());
+            }
+            let name = if is_moved.load(Ordering::SeqCst) {
+                "new"
+            } else {
+                "old"
+            };
+            (200, station_json(ID, name))
+        });
+        let cache = temp_cache("fresh");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let url_of = |s: Option<Station>| s.unwrap().url;
+
+        assert_eq!(
+            url_of(provider.get_station(ID).unwrap()),
+            "https://stream.example.gr/old"
+        );
+        moved.store(true, Ordering::SeqCst);
+        // Within the day: the cached answer, and no request
+        assert_eq!(
+            url_of(provider.get_station(ID).unwrap()),
+            "https://stream.example.gr/old"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // After a failed play: the directory itself
+        assert_eq!(
+            url_of(provider.get_station_fresh(ID).unwrap()),
+            "https://stream.example.gr/new"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // Which renewed the cache for the usual lookup
+        assert_eq!(
+            url_of(provider.get_station(ID).unwrap()),
+            "https://stream.example.gr/new"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // The directory is down: a fresh lookup still answers, with what
+        // is stored
+        down.store(true, Ordering::SeqCst);
+        assert_eq!(
+            url_of(provider.get_station_fresh(ID).unwrap()),
+            "https://stream.example.gr/new"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// A directory that sends ETags: a request whose `If-None-Match` is
+    /// the tag of what `answer` gives now gets a 304 with no body.
+    /// Returns the base URL and the status each request got.
+    fn serve_tagged(
+        answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<u16>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut condition = None;
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("if-none-match") {
+                            condition = Some(value.trim().to_string());
+                        }
+                    }
+                    header.clear();
+                }
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                let (status, body) = answer(&target);
+                // A weak tag of the content, as the directory sends
+                let tag = format!("W/\"{:032x}\"", crate::data::types::fnv1a(body.as_bytes()));
+                let (status, tag_line, body) = match status {
+                    200 if condition.as_deref() == Some(&tag) => {
+                        (304, format!("ETag: {tag}\r\n"), String::new())
+                    }
+                    200 => (200, format!("ETag: {tag}\r\n"), body),
+                    other => (other, String::new(), body),
+                };
+                log.lock().unwrap().push(status);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{tag_line}\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    fn make_old(cache: &ApiCache) {
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            std::fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - STATION_CACHE_TTL - Duration::from_secs(1),
+                )
+                .unwrap();
+        }
+    }
+
+    /// How long a list takes from the disk cache (what Search Stations
+    /// waits for when its field is emptied and the filters' list comes
+    /// back). `SAYT_BODY` is a file with an answer of `/v1/stations`:
+    ///
+    /// ```sh
+    /// SAYT_BODY=<file> cargo test --release -p radiotrope-library \
+    ///     measure_a_list_from_the_disk_cache -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_list_from_the_disk_cache() {
+        let Ok(file) = std::env::var("SAYT_BODY") else {
+            return;
+        };
+        let body = std::fs::read_to_string(file).expect("the answer");
+        let (base, seen) = serve_tagged(move |_| (200, body.clone()));
+        let cache = temp_cache("measure");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let list = || {
+            let start = std::time::Instant::now();
+            let found = provider
+                .search_filtered(&StationFilter::default(), 100, 0)
+                .unwrap();
+            (start.elapsed(), found.stations.len())
+        };
+        let (asked, stations) = list();
+        let mut times: Vec<Duration> = (0..500).map(|_| list().0).collect();
+        times.sort();
+        assert_eq!(seen.lock().unwrap().len(), 1, "one request, then the cache");
+        println!(
+            "{stations} stations: asked for in {asked:?}; from the disk cache in {:?} \
+             (middle), {:?} (95th), {:?} (longest)",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times[times.len() - 1]
+        );
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// A busy directory (429): a list stored before is served, old as it
+    /// is, and the provider still says the directory asked to be left
+    /// alone. With nothing stored, it is the error.
+    #[test]
+    fn a_busy_directory_is_told_also_when_an_old_list_is_served() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let busy = Arc::new(AtomicBool::new(false));
+        let now = busy.clone();
+        let (base, seen) = serve_tagged(move |target| {
+            if now.load(Ordering::SeqCst) {
+                (429, "{}".into())
+            } else {
+                five_stations(target)
+            }
+        });
+        let cache = temp_cache("busy");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let first = provider.search("s", 5, 0).unwrap();
+        assert_eq!(provider.take_busy(), None);
+        make_old(&cache);
+        busy.store(true, Ordering::SeqCst);
+        // The old list, and the word that the directory is busy, once
+        let old = provider.search("s", 5, 0).unwrap();
+        assert_eq!(old.stations.len(), first.stations.len());
+        assert_eq!(provider.take_busy(), Some(None));
+        assert_eq!(provider.take_busy(), None);
+        // Nothing stored for this one: the error, and the word too
+        let e = provider.search("other", 5, 0).expect_err("an error");
+        assert_eq!(e.busy_for(), Some(None));
+        assert_eq!(provider.take_busy(), Some(None));
+        assert_eq!(*seen.lock().unwrap(), vec![200, 429, 429]);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// A day-old list is asked about, not downloaded again: unchanged, it
+    /// costs a 304 and is good for another day. The same for the lookup
+    /// past the cache after a failed play, and for a station since
+    /// retired (a 404, which has no tag).
+    #[test]
+    fn day_old_answers_are_revalidated_with_their_etag() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        const ID: &str = "st_0000000000001";
+        // 0: as first seen; 1: the station moved; 2: it was retired
+        let state = Arc::new(AtomicU8::new(0));
+        let now = state.clone();
+        let (base, seen) = serve_tagged(move |target| {
+            if target.contains("/stations/st_") {
+                match now.load(Ordering::SeqCst) {
+                    0 => (200, station_json(ID, "old")),
+                    1 => (200, station_json(ID, "new")),
+                    _ => (404, "{}".into()),
+                }
+            } else {
+                five_stations(target)
+            }
+        });
+        let cache = temp_cache("etag");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let statuses = || -> Vec<u16> { seen.lock().unwrap().clone() };
+        let names = |provider: &RadiotropeProvider| -> Vec<String> {
+            let found = provider.search("s", 5, 0).unwrap();
+            found.stations.into_iter().map(|s| s.name).collect()
+        };
+
+        // A list: 200, then nothing within the day, then a 304 a day later
+        let first = names(&provider);
+        assert_eq!(names(&provider), first);
+        make_old(&cache);
+        assert_eq!(names(&provider), first);
+        assert_eq!(statuses(), vec![200, 304]);
+        // The 304 made it fresh: no third request
+        assert_eq!(names(&provider), first);
+        assert_eq!(statuses().len(), 2);
+
+        // A station: the lookup past the cache is a 304 while it is the
+        // same, the new answer once it moved, and "gone" once retired
+        let url_of = |s: Option<Station>| s.map(|s| s.url);
+        let old = Some("https://stream.example.gr/old".to_string());
+        let new = Some("https://stream.example.gr/new".to_string());
+        assert_eq!(url_of(provider.get_station(ID).unwrap()), old);
+        assert_eq!(url_of(provider.get_station_fresh(ID).unwrap()), old);
+        state.store(1, Ordering::SeqCst);
+        assert_eq!(url_of(provider.get_station_fresh(ID).unwrap()), new);
+        assert_eq!(url_of(provider.get_station_fresh(ID).unwrap()), new);
+        state.store(2, Ordering::SeqCst);
+        assert_eq!(url_of(provider.get_station_fresh(ID).unwrap()), None);
+        // Back again: the stored "gone" has no tag, so the whole answer
+        state.store(1, Ordering::SeqCst);
+        assert_eq!(url_of(provider.get_station_fresh(ID).unwrap()), new);
+        assert_eq!(statuses()[2..], [200, 304, 200, 304, 404, 200]);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// One of the directory's servers doesn't know yet of a station
+    /// another listed: its "no such station" is believed for a quarter of
+    /// an hour, not for the day a station's answer is
+    #[test]
+    fn no_such_station_is_believed_for_minutes_not_for_the_day() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ID: &str = "st_0000000000001";
+        let known = Arc::new(AtomicBool::new(false));
+        let is_known = known.clone();
+        let (base, seen) = serve(move |_| {
+            if is_known.load(Ordering::SeqCst) {
+                (200, station_json(ID, "new"))
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let cache = temp_cache("gone");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let make_old = |age: Duration| {
+            for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - age)
+                    .unwrap();
+            }
+        };
+        assert!(provider.get_station(ID).unwrap().is_none());
+        known.store(true, Ordering::SeqCst);
+        // Moments later: not asked again
+        assert!(provider.get_station(ID).unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // After the quarter of an hour: asked, and there
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        // A station that is there is good for the day
+        make_old(STATION_GONE_CACHE_TTL + Duration::from_secs(1));
+        assert!(provider.get_station(ID).unwrap().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// Station lists are fresh for a day, and outlive the directory
+    #[test]
+    fn a_station_list_is_asked_for_once_a_day_and_kept_when_the_directory_is_down() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert_eq!(STATION_CACHE_TTL, Duration::from_secs(24 * 3600));
+        let down = Arc::new(AtomicBool::new(false));
+        let is_down = down.clone();
+        let (base, seen) = serve(move |target| {
+            if is_down.load(Ordering::SeqCst) {
+                (503, "{}".into())
+            } else {
+                five_stations(target)
+            }
+        });
+        let cache = temp_cache("list");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let names = |provider: &RadiotropeProvider| -> Vec<String> {
+            let found = provider.search("s", 5, 0).unwrap();
+            found.stations.into_iter().map(|s| s.name).collect()
+        };
+        let first = names(&provider);
+        assert_eq!(first.len(), 5);
+        assert_eq!(names(&provider), first);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // A day later (the stored answer made that old) the directory is
+        // asked again; it is down, and the old answer is what shows
+        down.store(true, Ordering::SeqCst);
+        for entry in std::fs::read_dir(cache.dir()).unwrap().flatten() {
+            std::fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - STATION_CACHE_TTL - Duration::from_secs(1),
+                )
+                .unwrap();
+        }
+        assert_eq!(names(&provider), first);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
     #[test]
     fn stations_are_looked_up_by_id_or_radio_browser_uuid() {
         let (base, seen) = serve(|target| {
@@ -833,6 +1535,248 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), before);
     }
 
+    /// A directory that answers `POST /v1/stations/lookup`: `answer` gets
+    /// the ids asked and returns (status, body). Returns the base URL and
+    /// the ids of each request.
+    #[allow(clippy::type_complexity)]
+    fn serve_lookup(
+        answer: impl Fn(&[String]) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<Vec<String>>>>) {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /v1/stations/lookup "), "{line}");
+                let (mut length, mut json) = (0, false);
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if name.eq_ignore_ascii_case("content-type") {
+                            json = value.trim() == "application/json";
+                        }
+                    }
+                    header.clear();
+                }
+                assert!(json, "the ids are sent as JSON");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let ids: Vec<String> = serde_json::from_value(body["ids"].clone()).unwrap();
+                let (status, body) = answer(&ids);
+                log.lock().unwrap().push(ids);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Cache-Control: no-store\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    fn station_id(i: usize) -> String {
+        format!("st_{i:013}")
+    }
+
+    /// The lookup's answer for `stations` (id, name) and `missing`
+    fn lookup_json(stations: &[(String, &str)], missing: &[String]) -> String {
+        let stations: Vec<String> = stations
+            .iter()
+            .map(|(id, name)| station_json(id, name))
+            .collect();
+        format!(
+            r#"{{"stations":[{}],"missing":{},"snapshot":1}}"#,
+            stations.join(","),
+            serde_json::to_string(missing).unwrap()
+        )
+    }
+
+    #[test]
+    fn several_stations_are_looked_up_in_one_request() {
+        // The directory: 1 is as asked, 2 was merged into 9, 3 is retired
+        let (base, seen) = serve_lookup(|ids| {
+            assert_eq!(ids, [station_id(1), station_id(2), station_id(3)]);
+            (
+                200,
+                lookup_json(
+                    &[(station_id(1), "one"), (station_id(9), "nine")],
+                    &[station_id(3)],
+                ),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        // With one id that isn't a directory station's, which isn't sent
+        let ids = [
+            station_id(1),
+            "9617a958-0601-11e8-ae97-52543be04c81".to_string(),
+            station_id(2),
+            station_id(3),
+        ];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(answers.len(), 4);
+        match &answers[0] {
+            DirectoryAnswer::Found(station) => {
+                assert_eq!(station.provider_id, Some(station_id(1)));
+                assert_eq!(station.url, "https://stream.example.gr/one");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(answers[1], DirectoryAnswer::Missing);
+        match &answers[2] {
+            DirectoryAnswer::Merged(station) => {
+                assert_eq!(station.provider_id, Some(station_id(9)));
+                assert_eq!(station.provider, PROVIDER_ID);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(answers[3], DirectoryAnswer::Missing);
+
+        // Nothing to ask: no request
+        assert!(provider.lookup_stations(&[]).unwrap().is_empty());
+        let none = provider.lookup_stations(&["custom".to_string()]).unwrap();
+        assert_eq!(none, [DirectoryAnswer::Missing]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_long_list_is_looked_up_two_hundred_at_a_time() {
+        let (base, seen) = serve_lookup(|ids| {
+            let found: Vec<(String, &str)> = ids.iter().map(|id| (id.clone(), "s")).collect();
+            (200, lookup_json(&found, &[]))
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids: Vec<String> = (0..LOOKUP_MAX + 1).map(station_id).collect();
+        let answers = provider.lookup_stations(&ids).unwrap();
+        assert_eq!(answers.len(), LOOKUP_MAX + 1);
+        for (id, answer) in ids.iter().zip(&answers) {
+            match answer {
+                DirectoryAnswer::Found(station) => {
+                    assert_eq!(station.provider_id.as_ref(), Some(id))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let sizes: Vec<usize> = seen.lock().unwrap().iter().map(Vec::len).collect();
+        assert_eq!(sizes, [LOOKUP_MAX, 1]);
+    }
+
+    /// An answer whose stations can't be told apart by their place gives
+    /// each station only to the id it carries
+    #[test]
+    fn a_lookup_answer_that_doesnt_add_up_is_read_by_id_only() {
+        // Three asked, none called missing, two stations: 5 could be 2's
+        // survivor or 3's
+        let (base, _seen) = serve_lookup(|_| {
+            (
+                200,
+                lookup_json(&[(station_id(1), "one"), (station_id(5), "five")], &[]),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids = [station_id(1), station_id(2), station_id(3)];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        assert!(matches!(answers[0], DirectoryAnswer::Found(_)));
+        assert_eq!(
+            answers[1..],
+            [DirectoryAnswer::Missing, DirectoryAnswer::Missing]
+        );
+    }
+
+    /// The right stations in another order than asked: no id was merged,
+    /// and none takes its neighbour's station
+    #[test]
+    fn a_lookup_answer_in_another_order_merges_nothing() {
+        let (base, _seen) = serve_lookup(|_| {
+            (
+                200,
+                lookup_json(
+                    &[
+                        (station_id(1), "one"),
+                        (station_id(3), "three"),
+                        (station_id(2), "two"),
+                    ],
+                    &[],
+                ),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids = [station_id(1), station_id(2), station_id(3)];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        for (id, answer) in ids.iter().zip(&answers) {
+            match answer {
+                DirectoryAnswer::Found(station) => {
+                    assert_eq!(station.provider_id.as_ref(), Some(id))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Two favorites of one station, and a station merged into one that
+    /// was asked about too: the directory repeats the station, in place
+    #[test]
+    fn a_lookup_answer_may_repeat_a_station() {
+        let (base, _seen) = serve_lookup(|_| {
+            (
+                200,
+                lookup_json(
+                    &[
+                        (station_id(1), "one"),
+                        (station_id(1), "one"),
+                        (station_id(9), "nine"),
+                        (station_id(9), "nine"),
+                    ],
+                    &[],
+                ),
+            )
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let ids = [station_id(1), station_id(1), station_id(2), station_id(9)];
+        let answers = provider.lookup_stations(&ids).unwrap();
+        assert!(matches!(answers[0], DirectoryAnswer::Found(_)));
+        assert!(matches!(answers[1], DirectoryAnswer::Found(_)));
+        match &answers[2] {
+            DirectoryAnswer::Merged(station) => {
+                assert_eq!(station.provider_id, Some(station_id(9)))
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(answers[3], DirectoryAnswer::Found(_)));
+    }
+
+    #[test]
+    fn a_lookup_the_directory_doesnt_answer_is_an_error() {
+        let (base, _seen) = serve_lookup(|_| (503, "{}".into()));
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        assert!(provider.lookup_stations(&[station_id(1)]).is_err());
+        // Asked to slow down: no answer either, and one request was all
+        let (base, seen) = serve_lookup(|_| (429, r#"{"error":"rate_limited"}"#.into()));
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        assert!(provider.lookup_stations(&[station_id(1)]).is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // Not what was asked for
+        let (base, _seen) = serve_lookup(|_| (200, "<html>Down</html>".into()));
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let e = provider.lookup_stations(&[station_id(1)]).unwrap_err();
+        assert!(matches!(e, AppError::InvalidResponse(_)));
+        // Nothing listens
+        let provider = RadiotropeProvider::with_base_url("http://127.0.0.1:1/v1").unwrap();
+        assert!(provider.lookup_stations(&[station_id(1)]).is_err());
+    }
+
     #[test]
     fn categories_carry_names_and_codes() {
         let (base, _) = serve(|target| {
@@ -843,6 +1787,9 @@ mod tests {
                 "/v1/countries" => r#"{"items":[{"code":"GB","stations":9}],"snapshot":1}"#,
                 "/v1/languages" => {
                     r#"{"items":[{"code":"eng","stations":8},{"code":"qqq","stations":1}],"snapshot":1}"#
+                }
+                "/v1/categories" => {
+                    r#"{"items":[{"code":24,"name":"Jazz music","stations":18}],"snapshot":1}"#
                 }
                 _ => return (404, "{}".into()),
             };
@@ -861,6 +1808,24 @@ mod tests {
             .map(|c| c.name.as_str())
             .collect();
         assert_eq!(names, ["English", "qqq"]);
+        let kind = of(CategoryType::ProgrammeType).next().unwrap();
+        assert_eq!((kind.id.as_str(), kind.name.as_str()), ("24", "Jazz music"));
+        assert_eq!(kind.station_count, Some(18));
+    }
+
+    #[test]
+    fn a_directory_without_programme_types_still_lists_the_rest() {
+        let (base, _) = serve(|target| match target {
+            "/v1/genres" => (
+                200,
+                r#"{"items":[{"slug":"jazz","name":"Jazz","stations":4}],"snapshot":1}"#.into(),
+            ),
+            "/v1/countries" | "/v1/languages" => (200, r#"{"items":[],"snapshot":1}"#.into()),
+            _ => (404, "{}".into()),
+        });
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let all = provider.browse_categories().unwrap();
+        assert_eq!(all.len(), 1);
     }
 
     #[test]

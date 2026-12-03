@@ -22,6 +22,9 @@ pub struct Route {
     pub endless: bool,
     /// Sent as the status line and headers instead of building them
     pub raw_head: Option<Vec<u8>>,
+    /// Answer a `Range: bytes=first-last` request with that part of the
+    /// body (206), as file servers do
+    pub ranges: bool,
 }
 
 impl Route {
@@ -34,7 +37,14 @@ impl Route {
             stall: false,
             endless: false,
             raw_head: None,
+            ranges: false,
         }
+    }
+
+    /// Serve the parts of the body that `Range` requests ask for
+    pub fn with_ranges(mut self) -> Self {
+        self.ranges = true;
+        self
     }
 
     /// An empty response with this status code
@@ -117,14 +127,27 @@ impl TestServer {
                     if reader.read_line(&mut request_line).is_err() {
                         return;
                     }
-                    // Skip the remaining request headers
+                    // The remaining request headers: only `Range` is read
+                    let mut range: Option<(usize, usize)> = None;
                     let mut line = String::new();
                     while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        if let Some(bytes) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        {
+                            range = bytes.trim().split_once('-').and_then(|(first, last)| {
+                                Some((first.parse().ok()?, last.parse().ok()?))
+                            });
+                        }
                         line.clear();
                     }
                     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
                     *hits.lock().unwrap().entry(path.to_string()).or_default() += 1;
-                    let route = routes.lock().unwrap().get(path).cloned();
+                    let mut route = routes.lock().unwrap().get(path).cloned();
+                    if let (Some(route), Some((first, last))) = (route.as_mut(), range) {
+                        if route.ranges && first <= last && last < route.body.len() {
+                            route.status = 206;
+                            route.body = route.body[first..=last].to_vec();
+                        }
+                    }
                     let stall = route.as_ref().is_some_and(|r| r.stall);
                     let repeat = route
                         .as_ref()

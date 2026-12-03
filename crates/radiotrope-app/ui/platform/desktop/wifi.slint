@@ -11,12 +11,33 @@ export global Platform {
     out property <bool> has-window-frame: true;
     // A system tray icon, and the View menu's tray options
     out property <bool> has-tray: true;
+    // Media keys and the system's media controls (MPRIS, Windows' media
+    // card, macOS Now Playing): the switch in Keyboard Shortcuts
+    out property <bool> has-media-controls: true;
     // The OS reports its light/dark setting: the View menu's System Theme
     out property <bool> has-system-theme: true;
     // A system clipboard: clicking the song title copies it
     out property <bool> has-clipboard: true;
     // Power Off and Restart in the Open menu (the Pi); the desktop has Quit
     out property <bool> has-power-off: false;
+    // Finger-sized controls (44px targets) in the dialogs that have them:
+    // the kiosk build only. A dialog reads this one switch and passes it
+    // on to its parts; the snapshot tool sets it to draw the kiosk's sizes.
+    in property <bool> touch: false;
+    // macOS, set by Rust when the player starts. There the system draws
+    // the title bar (traffic lights, its own corners), so the View menu
+    // offers no choice of frame; minimizing goes to the Dock, not the
+    // tray; and closing the window always hides it (the app runs on, the
+    // Dock icon brings the window back), so there is nothing to choose.
+    in property <bool> macos: false;
+    // View > Window: our title bar or the system's, and the corners
+    out property <bool> has-frame-choice: root.has-window-frame && !root.macos;
+    // View > System Tray > Close to Tray
+    out property <bool> has-close-to-tray: root.has-tray && !root.macos;
+    // View > System Tray > Minimize to Tray
+    out property <bool> has-minimize-to-tray: root.has-tray && !root.macos;
+    // View > System Tray > Start at Login
+    out property <bool> has-start-at-login: root.has-tray;
 }
 
 export struct WifiNetworkEntry {

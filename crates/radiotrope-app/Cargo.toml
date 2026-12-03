@@ -1,12 +1,13 @@
 [package]
 name = "radiotrope-app"
-version = "0.1.0-dev"
-edition = "2021"
-rust-version = "1.92"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 description = "Desktop internet radio player with Slint UI"
-license = "GPL-3.0-or-later"
-authors = ["George Alexiou <goten002@gmail.com>"]
-repository = "https://github.com/goten002/radiotrope"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 readme = "../../README.md"
 keywords = ["radio", "gui", "slint", "internet-radio", "streaming"]
 categories = ["gui", "multimedia::audio"]
@@ -16,7 +17,7 @@ name = "radiotrope"
 path = "src/main.rs"
 
 [dependencies]
-radiotrope = { path = "../radiotrope" }
+radiotrope = { path = "../radiotrope", default-features = false }
 radiotrope-library = { path = "../radiotrope-library" }
 env_logger = { workspace = true }
 slint = { workspace = true }
@@ -33,13 +34,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = { version = "0.50", default-features = false, features = ["text", "memmap-fonts", "raster-images"] }
 libc = "0.2"
 # MCP server (official Rust SDK), for `radiotrope --mcp`
-rmcp = { version = "3.5", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 schemars = "1"
 # One player per user: `--mcp` and later launches reach it over a local socket
 interprocess = { version = "2.4", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "macros", "io-std", "io-util", "sync", "time", "net"] }
 tokio-util = "0.7"
-# Network MCP: Streamable HTTP, optionally over TLS (the system's TLS, as reqwest uses)
+# Network MCP: Streamable HTTP, optionally over TLS (rustls, as reqwest uses)
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
@@ -62,6 +63,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 sha2 = "0.11"
+# Updates: checks a download's Minisign (Ed25519) signature; no dependencies
+minisign-verify = "0.3"
 # Ids for recordings that stand for a file name only in this run
 hmac = "0.13"
 # The QR code a phone scans to pair
@@ -86,15 +89,148 @@ x11rb = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 widestring = "1"
+# Media keys and the media card of the volume flyout (System Media
+# Transport Controls); the version Slint's and the tray's crates use
+windows = { version = "0.62", optional = true, features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Objective-C runtime, to answer AppKit's "should the application
+# terminate?" with our own Quit (already in the tree through Slint's and
+# the tray's AppKit code)
+objc2 = { version = "0.6", optional = true }
+# Now Playing in Control Center and the media keys (MediaPlayer). The
+# other objc2 crates are in the tree already, through Slint and the tray.
+objc2-media-player = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "MPMediaItem",
+    "MPNowPlayingInfoCenter",
+    "MPRemoteCommand",
+    "MPRemoteCommandCenter",
+    "MPRemoteCommandEvent",
+] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "NSDictionary",
+    "NSGeometry",
+    "NSString",
+    "NSValue",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "NSImage",
+    "objc2-core-foundation",
+] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = [
+    "std",
+    "CFCGTypes",
+] }
+block2 = { version = "0.6", optional = true }
 
 [features]
-default = ["desktop"]
-desktop = ["slint/backend-default", "slint/renderer-femtovg", "slint/renderer-software", "slint/accessibility", "slint/raw-window-handle-06", "slint/unstable-winit-030", "dep:rfd", "dep:tray-icon", "dep:x11rb", "dep:zbus", "zbus/blocking-api", "zbus/async-io"]
+default = ["desktop", "system-fdk"]
+# AAC+ (HE-AAC) by the system's libfdk-aac, loaded at run time if it is
+# installed. Without it (`--no-default-features`) the build has no FDK code
+# at all and plays AAC with the built-in AAC-LC decoder.
+system-fdk = ["radiotrope/system-fdk"]
+desktop = ["slint/backend-default", "slint/renderer-femtovg", "slint/renderer-software", "slint/accessibility", "slint/raw-window-handle-06", "slint/unstable-winit-030", "dep:rfd", "dep:tray-icon", "dep:x11rb", "dep:zbus", "dep:objc2", "dep:objc2-media-player", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-core-foundation", "dep:block2", "dep:windows", "zbus/blocking-api", "zbus/async-io"]
 embedded = ["slint/backend-linuxkms", "slint/renderer-software", "dep:zbus", "zbus/tokio"]
 
 ui-snapshots = ["slint/renderer-software"]
 
+[dev-dependencies]
+# Signs the update tests' files with a key made for the run
+minisign = "0.10"
+
+# The headless FemtoVG window of the label tests: an OpenGL context on EGL
+# with no surface (glutin is already in the tree through winit)
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glutin = { version = "0.32", default-features = false, features = ["egl"] }
+# The renderer's own crate (the one Slint uses), for the calls the winit
+# backend makes when a window is hidden and shown again. Slint pins it to
+# its own version, so this follows `slint`.
+i-slint-renderer-femtovg = { version = "1", default-features = false }
+
 [build-dependencies]
 slint-build = "1.18"
 # The Windows exe's icon and version details (Explorer, Task Manager)
-winresource = "0.1"
+radiotrope-build = { path = "../radiotrope-build" }
+
+# The Linux packages: one `radiotrope` package with the player and the
+# terminal player. The station checker (radiotrope-probe) is not packaged: it
+# is a download of its own.
+# packaging/linux/dist.sh builds the programs, installs everything else into
+# dist-stage (`make install`, PREFIX=/usr) and then runs
+# `cargo deb --no-build` and `cargo generate-rpm`, which read these tables.
+# `target/release/...` is where the tools look for the built programs.
+[package.metadata.deb]
+name = "radiotrope"
+section = "sound"
+priority = "optional"
+maintainer = "George Alexiou <goten002@users.noreply.github.com>"
+copyright = "2026 George Alexiou"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+An internet radio player for the desktop. Play it yourself, from your phone, \
+or let your AI assistant drive it over the Model Context Protocol (MCP). \
+Includes radiotrope-cli, a terminal player."""
+# $auto: the libraries the programs link (from dpkg-shlibdeps). libxkbcommon,
+# the GL and display libraries are loaded at run time, so they are named here;
+# ca-certificates: HTTPS (rustls) checks servers against the system's roots.
+depends = "$auto, libxkbcommon0, ca-certificates"
+recommends = "libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon-x11-0, libfdk-aac2"
+# libfdk-aac2: full AAC+ (HE-AAC), loaded at run time when installed. It is in
+# Debian's non-free and Ubuntu's multiverse, so it can't be a hard dependency.
+assets = [
+    ["target/release/radiotrope", "usr/bin/", "755"],
+    ["target/release/radiotrope-cli", "usr/bin/", "755"],
+    # Launcher, metainfo, icons, man pages, completions, README and licences
+    ["../../dist-stage/usr/share/**/*", "usr/share/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "radiotrope"
+summary = "Internet radio player, with a terminal player"
+license = "GPL-3.0-or-later"
+url = "https://github.com/goten002/radiotrope"
+assets = [
+    { source = "target/release/radiotrope", dest = "/usr/bin/radiotrope", mode = "755" },
+    { source = "target/release/radiotrope-cli", dest = "/usr/bin/radiotrope-cli", mode = "755" },
+    { source = "../../dist-stage/usr/share/applications/*", dest = "/usr/share/applications/", mode = "644" },
+    { source = "../../dist-stage/usr/share/metainfo/*", dest = "/usr/share/metainfo/", mode = "644" },
+    { source = "../../dist-stage/usr/share/icons/hicolor/*/apps/*", dest = "/usr/share/icons/hicolor/", mode = "644" },
+    { source = "../../dist-stage/usr/share/man/man1/*", dest = "/usr/share/man/man1/", mode = "644", doc = true },
+    { source = "../../dist-stage/usr/share/bash-completion/completions/*", dest = "/usr/share/bash-completion/completions/", mode = "644" },
+    { source = "../../dist-stage/usr/share/zsh/site-functions/*", dest = "/usr/share/zsh/site-functions/", mode = "644" },
+    { source = "../../dist-stage/usr/share/fish/vendor_completions.d/*", dest = "/usr/share/fish/vendor_completions.d/", mode = "644" },
+    { source = "../../README.md", dest = "/usr/share/doc/radiotrope/README.md", mode = "644", doc = true },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/radiotrope/LICENSE", mode = "644", doc = true },
+    { source = "../../THIRD-PARTY-LICENSES", dest = "/usr/share/licenses/radiotrope/THIRD-PARTY-LICENSES", mode = "644", doc = true },
+]
+
+# Besides the libraries found in the programs (auto-req): the ones loaded at
+# run time. Sonames, so Fedora and openSUSE both resolve them.
+[package.metadata.generate-rpm.requires]
+"libxkbcommon.so.0()(64bit)" = "*"
+# HTTPS (rustls) checks servers against the system's certificates
+ca-certificates = "*"
+
+# Weak dependencies: installed by default when available, never required.
+# Full AAC+ (HE-AAC) needs the complete libfdk-aac: `fdk-aac` from RPM Fusion
+# (Fedora) or `libfdk-aac2` from Packman (openSUSE). Not the soname: Fedora's
+# own fdk-aac-free provides it too, without HE-AAC, and the app doesn't use it.
+[package.metadata.generate-rpm.recommends]
+"(fdk-aac or libfdk-aac2)" = ""
+"libEGL.so.1()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"

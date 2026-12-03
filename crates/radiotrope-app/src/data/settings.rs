@@ -4,15 +4,42 @@
 
 use crate::data::storage;
 use crate::data::types::Station;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde_json::{Map, Value};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Settings data file name
 const SETTINGS_FILE: &str = "settings.json";
 
 /// Settings file format version for migrations
 const SETTINGS_VERSION: u32 = 1;
+
+/// Fields earlier builds saved and no build reads: not kept with the
+/// unknown ones
+const RETIRED_FIELDS: &[&str] = &[
+    "show_tray_icon",
+    "minimize_to_tray",
+    "start_minimized",
+    "show_notifications",
+    // View > Reduce Motion, which was taken out again
+    "reduce_motion",
+    // View > Window > Always on Top, left to the window manager now
+    "always_on_top",
+];
+
+/// The version of the Report Play Count dialog's text. Plays are reported
+/// only with a yes to this version: when what is sent or kept changes, raise
+/// it and the dialog is asked again (with the switch off until then).
+/// 2: plays of favorites from the directory are counted too, not only
+/// those from Search Stations.
+pub const REPORT_PLAYS_CONSENT: u32 = 2;
+
+/// How long [`Settings::update`] waits for another player's update
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// Application settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +97,13 @@ pub struct Settings {
     #[serde(default)]
     pub hide_on_minimize: bool,
 
+    // === Media keys ===
+    /// The media keys, headset buttons and the system's media controls
+    /// (MPRIS, Windows' media card, macOS Now Playing) control the player
+    /// and show what it plays (desktop)
+    #[serde(default = "default_true")]
+    pub media_controls: bool,
+
     // === Visualization ===
     /// Visualization mode (wave, spectrum, mirror, dots, vu, hbars)
     #[serde(default = "default_viz_mode")]
@@ -91,17 +125,30 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub panel_gradient: bool,
 
-    /// Draw our own title bar instead of the system frame (desktop)
-    #[serde(default = "default_true")]
+    /// The order of Search Stations' results: "popular" (the best match
+    /// first when a name is searched), "name" or "most-played"
+    #[serde(default = "default_search_order")]
+    pub search_order: String,
+
+    /// Draw our own title bar instead of the system frame (desktop). Not
+    /// on macOS: see [`CUSTOM_TITLE_BAR_OFFERED`].
+    #[serde(default = "default_custom_title_bar")]
     pub custom_title_bar: bool,
 
     /// Round the window's corners with our title bar (desktop)
     #[serde(default = "default_true")]
     pub rounded_corners: bool,
 
-    /// Keep the window above other windows
-    #[serde(default)]
-    pub always_on_top: bool,
+    /// View > Zoom, in percent: one of [`ZOOM_CHOICES`], read through
+    /// [`zoom_percent`](Self::zoom_percent). Applied when the player starts.
+    #[serde(default = "default_zoom")]
+    pub zoom: u32,
+
+    /// The display's own scale (1.0, 1.25, 2.0...) as the last run saw it:
+    /// the zoom multiplies it, and it has to be known before the window is
+    /// made. `None` until a run has seen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_scale: Option<f32>,
 
     // === Accent Color ===
     /// Custom accent color as hex string (e.g. "#3584e4")
@@ -138,6 +185,10 @@ pub struct Settings {
     /// The Hiss Reducer: "off", "light" or "strong"
     #[serde(default = "default_hiss_reducer")]
     pub hiss_reducer: String,
+
+    /// The Crackle Filter: "off", "light" or "strong"
+    #[serde(default = "default_crackle_filter")]
+    pub crackle_filter: String,
 
     /// Take out mains hum when it is heard
     #[serde(default = "default_true")]
@@ -199,6 +250,20 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_client: Option<String>,
 
+    // === Station directory ===
+    /// Tell the station directory when one of its stations is played (the
+    /// station's id, for its "most played" lists). Off until the user says
+    /// yes in the Report Play Count dialog; read as off without a yes to the
+    /// current dialog (see [`report_plays_consent`](Self::report_plays_consent)).
+    #[serde(default)]
+    pub report_plays: bool,
+
+    /// The version of the Report Play Count dialog the user said yes to
+    /// ([`REPORT_PLAYS_CONSENT`]); `None` with the switch off. Set both with
+    /// [`allow_report_plays`](Self::allow_report_plays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_plays_consent: Option<u32>,
+
     // === Remote Control (phones) ===
     /// Phones on the local network may find and pair with the player
     #[serde(default)]
@@ -211,6 +276,38 @@ pub struct Settings {
     /// Paired phones may list, download and delete the recordings
     #[serde(default)]
     pub remote_share_recordings: bool,
+
+    // === Updates ===
+    /// Help > Check for Updates Automatically. `None` until the user has
+    /// chosen: the build's default then
+    /// ([`AUTO_CHECK_BY_DEFAULT`](crate::update::check::AUTO_CHECK_BY_DEFAULT)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_for_updates: Option<bool>,
+
+    /// When the releases were last asked for a newer version, in seconds
+    /// since 1970: the next automatic check is a day later
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_checked: Option<u64>,
+
+    /// The newer version the last check found, e.g. "0.2.0", shown until
+    /// this version or a newer one runs
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+
+    /// What the file holds that this build doesn't know (settings of a
+    /// newer version): written back as it was
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// [`Settings`] as read from the file: each field on its own (see
+/// [`Settings::from_fields`])
+struct Stored(Settings);
+
+impl<'de> Deserialize<'de> for Stored {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Map::deserialize(d).map(|fields| Stored(Settings::from_fields(fields)))
+    }
 }
 
 fn default_mcp_address() -> String {
@@ -239,12 +336,31 @@ fn default_viz_mode() -> String {
     "wave".to_string()
 }
 
+fn default_search_order() -> String {
+    "popular".to_string()
+}
+
 fn default_viz_palette() -> String {
     "logo".to_string()
 }
 
 fn default_sleep_minutes() -> u32 {
     30
+}
+
+/// The choices of View > Zoom, in percent
+pub const ZOOM_CHOICES: [u32; 5] = [90, 100, 115, 130, 150];
+
+fn default_zoom() -> u32 {
+    100
+}
+
+/// The zoom choice closest to `percent` (a hand-edited 120 reads as 115)
+pub fn nearest_zoom(percent: u32) -> u32 {
+    ZOOM_CHOICES
+        .into_iter()
+        .min_by_key(|choice| choice.abs_diff(percent))
+        .unwrap_or_else(default_zoom)
 }
 
 fn default_match_level() -> String {
@@ -257,8 +373,21 @@ fn default_hiss_reducer() -> String {
     "off".to_string()
 }
 
+fn default_crackle_filter() -> String {
+    "off".to_string()
+}
+
 fn default_true() -> bool {
     true
+}
+
+/// Whether the player may draw its own title bar. Not on macOS, where the
+/// system's bar with its traffic lights is the only one: ours has the
+/// window buttons of Windows and Linux, on the other side.
+pub const CUSTOM_TITLE_BAR_OFFERED: bool = !cfg!(target_os = "macos");
+
+fn default_custom_title_bar() -> bool {
+    CUSTOM_TITLE_BAR_OFFERED
 }
 
 impl Default for Settings {
@@ -275,14 +404,17 @@ impl Default for Settings {
             close_to_tray: false,
             start_in_tray: false,
             hide_on_minimize: false,
+            media_controls: true,
             viz_mode: default_viz_mode(),
             viz_palette: default_viz_palette(),
             show_visualizer: true,
             show_station_stats: true,
             panel_gradient: true,
-            custom_title_bar: true,
+            search_order: default_search_order(),
+            custom_title_bar: default_custom_title_bar(),
             rounded_corners: true,
-            always_on_top: false,
+            zoom: default_zoom(),
+            display_scale: None,
             accent_color: None,
             eq_gains: [0.0; 10],
             eq_preamp: 0.0,
@@ -292,6 +424,7 @@ impl Default for Settings {
             match_volume: true,
             match_level: default_match_level(),
             hiss_reducer: default_hiss_reducer(),
+            crackle_filter: default_crackle_filter(),
             hum_filter: true,
             rumble_filter: true,
             smooth_switching: true,
@@ -306,12 +439,21 @@ impl Default for Settings {
             mcp_address: default_mcp_address(),
             mcp_interface: None,
             mcp_client: None,
+            report_plays: false,
+            report_plays_consent: None,
             remote_control: false,
             remote_name: None,
             remote_share_recordings: false,
+            check_for_updates: None,
+            update_checked: None,
+            update_available: None,
+            extra: Map::new(),
         }
     }
 }
+
+/// Updates of the settings file by this process wait here for their turn
+static UPDATING: Mutex<()> = Mutex::new(());
 
 impl Settings {
     /// Create default settings
@@ -319,20 +461,110 @@ impl Settings {
         Self::default()
     }
 
+    /// The settings in a file's fields, each read on its own: a field this
+    /// build can't read (a wrong type from a hand edit, a choice only a
+    /// newer version has) is left at its default and costs no other.
+    /// Fields it doesn't know are kept in [`extra`](Self::extra).
+    fn from_fields(mut fields: Map<String, Value>) -> Self {
+        for name in RETIRED_FIELDS {
+            fields.remove(*name);
+        }
+        let mut settings: Settings = match serde_json::from_value(Value::Object(fields.clone())) {
+            Ok(settings) => settings,
+            Err(_) => {
+                let mut readable = Map::new();
+                for (name, value) in fields {
+                    let alone = Map::from_iter([(name.clone(), value.clone())]);
+                    match serde_json::from_value::<Settings>(Value::Object(alone)) {
+                        Ok(_) => {
+                            readable.insert(name, value);
+                        }
+                        Err(e) => eprintln!(
+                            "Settings: \"{name}\" can't be read ({e}); its default is used"
+                        ),
+                    }
+                }
+                serde_json::from_value(Value::Object(readable)).unwrap_or_default()
+            }
+        };
+        settings.check_report_plays_consent();
+        settings.note_newer_version();
+        settings
+    }
+
+    /// Turn Report Play Count on (the user said yes in its dialog) or off
+    pub fn allow_report_plays(&mut self, allowed: bool) {
+        self.report_plays = allowed;
+        self.report_plays_consent = allowed.then_some(REPORT_PLAYS_CONSENT);
+    }
+
+    /// Report Play Count stays on only with a yes to this build's dialog. Files
+    /// from before the dialog (on by default then, with no yes) and a yes
+    /// to an older text read as off, so the user is asked again.
+    fn check_report_plays_consent(&mut self) {
+        if self.report_plays_consent != Some(REPORT_PLAYS_CONSENT) {
+            self.report_plays = false;
+            self.report_plays_consent = None;
+        }
+    }
+
+    /// Log, once per run, that the file was saved by a newer version
+    fn note_newer_version(&self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if self.version > SETTINGS_VERSION && !LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "Settings: saved by a newer Radiotrope (version {}, this one knows {}); \
+                 what this one doesn't know is kept as it is",
+                self.version, SETTINGS_VERSION
+            );
+        }
+    }
+
     /// Load settings from default storage location
     pub fn load() -> Result<Self> {
-        match storage::load::<Settings>(SETTINGS_FILE)? {
-            Some(settings) => Ok(settings),
+        Self::load_from(&storage::data_path(SETTINGS_FILE)?)
+    }
+
+    /// Load settings from a specific path
+    pub fn load_from(path: &Path) -> Result<Self> {
+        match storage::load_from::<Stored>(path)? {
+            Some(Stored(settings)) => Ok(settings),
             None => Ok(Self::default()),
         }
     }
 
-    /// Load settings from a specific path
-    pub fn load_from(path: &std::path::Path) -> Result<Self> {
-        match storage::load_from::<Settings>(path)? {
-            Some(settings) => Ok(settings),
-            None => Ok(Self::default()),
+    /// Change the saved settings: read the file, make `change`, write it
+    /// back. Updates run one at a time, in this process and between
+    /// players, so one never undoes another's.
+    ///
+    /// Returns the settings with the change, and how the save went. A file
+    /// that can't be read is never written over: the change is then made
+    /// to the defaults and lasts for this run only.
+    pub fn update(change: impl FnOnce(&mut Settings)) -> (Self, Result<()>) {
+        match storage::data_path(SETTINGS_FILE) {
+            Ok(path) => Self::update_at(&path, change),
+            Err(e) => {
+                let mut settings = Self::default();
+                change(&mut settings);
+                (settings, Err(e))
+            }
         }
+    }
+
+    /// [`update`](Self::update) of the file at `path`
+    pub fn update_at(path: &Path, change: impl FnOnce(&mut Settings)) -> (Self, Result<()>) {
+        let _turn = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = lock_for_update(path);
+        let (mut settings, readable) = match Self::load_from(path) {
+            Ok(settings) => (settings, Ok(())),
+            Err(e) => (Self::default(), Err(e)),
+        };
+        change(&mut settings);
+        let saved = readable
+            .and_then(|()| lock.map(|_| ()))
+            .and_then(|()| settings.save_to(path));
+        (settings, saved)
     }
 
     /// Save settings to default storage location
@@ -364,9 +596,60 @@ impl Settings {
         self.muted = !self.muted;
     }
 
+    /// The zoom in percent, as one of [`ZOOM_CHOICES`]
+    pub fn zoom_percent(&self) -> u32 {
+        nearest_zoom(self.zoom)
+    }
+
+    /// The display's own scale as the last run saw it, if it is a usable
+    /// one (a hand edit could make it anything)
+    pub fn known_display_scale(&self) -> Option<f32> {
+        self.display_scale
+            .filter(|scale| scale.is_finite() && (0.5..=8.0).contains(scale))
+    }
+
     /// Parse accent color hex string to RGB components
     pub fn accent_color_rgb(&self) -> Option<(u8, u8, u8)> {
         parse_hex_rgb(self.accent_color.as_ref()?)
+    }
+}
+
+/// Take the lock that goes with the settings file at `path`, waiting up to
+/// [`LOCK_WAIT`] for another player's update. `Ok(None)` where files can't
+/// be locked (some network shares and FUSE mounts), or the lock file can't
+/// be made (the save then says why): the update goes ahead without it.
+fn lock_for_update(path: &Path) -> Result<Option<File>> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let path = path.with_file_name(name);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(lock) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(AppError::Config(format!(
+                        "Timed out waiting for settings lock {}",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(TryLockError::Error(_)) => return Ok(None),
+        }
     }
 }
 
@@ -498,7 +781,6 @@ mod tests {
     use super::*;
     use std::env::temp_dir;
     use std::fs;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -579,7 +861,17 @@ mod tests {
         assert!(!settings.close_to_tray);
         assert!(!settings.start_in_tray);
         assert!(!settings.hide_on_minimize);
+        assert!(settings.media_controls);
         assert_eq!(settings.theme, Theme::System);
+    }
+
+    #[test]
+    fn media_keys_are_on_unless_turned_off() {
+        // A settings.json from before the switch
+        let Stored(old) = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert!(old.media_controls);
+        let Stored(off) = serde_json::from_str(r#"{"media_controls": false}"#).unwrap();
+        assert!(!off.media_controls);
     }
 
     #[test]
@@ -591,6 +883,116 @@ mod tests {
 
         let settings: Settings = serde_json::from_str(r#"{"volume": 7.5}"#).unwrap();
         assert_eq!(settings.volume, 1.0);
+    }
+
+    #[test]
+    fn the_view_options_round_trip() {
+        let path = temp_path();
+        let defaults = Settings::load_from(&path).unwrap();
+        assert_eq!(defaults.zoom_percent(), 100);
+        assert!(!defaults.report_plays, "off until the user says yes");
+        assert_eq!(defaults.known_display_scale(), None);
+
+        let (_, saved) = Settings::update_at(&path, |s| {
+            s.zoom = 130;
+            s.display_scale = Some(1.25);
+            s.allow_report_plays(true);
+        });
+        saved.unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.zoom_percent(), 130);
+        assert_eq!(loaded.known_display_scale(), Some(1.25));
+        assert!(loaded.report_plays);
+        assert_eq!(loaded.report_plays_consent, Some(REPORT_PLAYS_CONSENT));
+
+        // Switching it off forgets the yes
+        let (_, saved) = Settings::update_at(&path, |s| s.allow_report_plays(false));
+        saved.unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert!(!loaded.report_plays);
+        assert_eq!(loaded.report_plays_consent, None);
+        assert!(!fs::read_to_string(&path)
+            .unwrap()
+            .contains("report_plays_consent"));
+    }
+
+    #[test]
+    fn report_plays_is_off_without_a_yes_to_this_dialog() {
+        let path = temp_path();
+        let read = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Settings::load_from(&path).unwrap()
+        };
+        // Saved before the dialog, when it was on by default: off, and
+        // the user is asked again when they switch it on
+        let old = read(r#"{"zoom": 115, "report_plays": true}"#);
+        assert!(!old.report_plays);
+        assert_eq!(old.report_plays_consent, None);
+        assert_eq!(old.zoom_percent(), 115, "the rest is kept");
+        assert!(!read("{}").report_plays);
+        // A yes to an older text asks again
+        let older = read(r#"{"report_plays": true, "report_plays_consent": 0}"#);
+        assert!(!older.report_plays);
+        // A yes to version 1, which counted only Search Stations' plays and
+        // not favorites': off, and asked again
+        let v1 = read(r#"{"report_plays": true, "report_plays_consent": 1}"#);
+        assert!(!v1.report_plays);
+        assert_eq!(v1.report_plays_consent, None);
+        assert_eq!(REPORT_PLAYS_CONSENT, 2);
+        // A yes to this one is kept
+        let current =
+            format!(r#"{{"report_plays": true, "report_plays_consent": {REPORT_PLAYS_CONSENT}}}"#);
+        let yes = read(&current);
+        assert!(yes.report_plays);
+        assert_eq!(yes.report_plays_consent, Some(REPORT_PLAYS_CONSENT));
+        // A yes with the switch off stays off
+        let off = read(&format!(
+            r#"{{"report_plays": false, "report_plays_consent": {REPORT_PLAYS_CONSENT}}}"#
+        ));
+        assert!(!off.report_plays);
+    }
+
+    #[test]
+    fn an_old_reduce_motion_field_is_read_and_dropped() {
+        // Saved by the builds that had View > Reduce Motion
+        let Stored(old) = serde_json::from_str(r#"{"reduce_motion": true, "zoom": 115}"#).unwrap();
+        assert_eq!(old.zoom_percent(), 115);
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(!saved.contains("reduce_motion"));
+    }
+
+    #[test]
+    fn an_old_always_on_top_field_is_read_and_dropped() {
+        // Saved by the builds that had View > Window > Always on Top
+        let Stored(old) = serde_json::from_str(r#"{"always_on_top": true, "zoom": 115}"#).unwrap();
+        assert_eq!(old.zoom_percent(), 115);
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(!saved.contains("always_on_top"));
+    }
+
+    #[test]
+    fn a_zoom_that_is_no_choice_reads_as_the_nearest_one() {
+        for (saved, read) in [
+            (0, 90),
+            (95, 90),
+            (100, 100),
+            (120, 115),
+            (125, 130),
+            (900, 150),
+        ] {
+            assert_eq!(nearest_zoom(saved), read, "{saved}%");
+        }
+        let path = temp_path();
+        // A zoom of the wrong type costs only itself
+        fs::write(
+            &path,
+            r#"{"zoom": "big", "report_plays": false, "display_scale": 0.0}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&path).unwrap();
+        assert_eq!(loaded.zoom_percent(), 100);
+        assert!(!loaded.report_plays);
+        assert_eq!(loaded.known_display_scale(), None, "0 is no scale");
     }
 
     #[test]
@@ -789,6 +1191,7 @@ mod tests {
 
         // Missing fields should use defaults
         assert!(!settings.muted);
+        assert_eq!(settings.search_order, "popular");
         assert_eq!(settings.theme, Theme::System);
         assert!(settings.tray_icon);
         assert!(!settings.close_to_tray);
@@ -797,9 +1200,10 @@ mod tests {
         assert!(settings.show_visualizer);
         assert!(settings.show_station_stats);
         assert!(settings.panel_gradient);
-        assert!(settings.custom_title_bar);
+        // The system's title bar on macOS, ours elsewhere
+        assert_eq!(settings.custom_title_bar, !cfg!(target_os = "macos"));
+        assert_eq!(settings.custom_title_bar, CUSTOM_TITLE_BAR_OFFERED);
         assert!(settings.rounded_corners);
-        assert!(!settings.always_on_top);
 
         let _ = fs::remove_file(&path);
     }
@@ -823,6 +1227,183 @@ mod tests {
         assert!(!settings.muted);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unknown_choice_or_a_wrong_type_costs_that_setting_only() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{
+                "volume": 0.4,
+                "theme": "sepia",
+                "recording_format": "flac",
+                "mcp_auth": "token",
+                "muted": "yes",
+                "eq_gains": [1, 2, 3],
+                "window_width": -5,
+                "sleep_minutes": 45,
+                "recording_dir": "/music/radio"
+            }"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load_from(&path).unwrap();
+        // The ones this build can't read are at their defaults
+        assert_eq!(settings.theme, Theme::System);
+        assert_eq!(settings.recording_format, RecordingFormat::Mp3);
+        assert!(!settings.muted);
+        assert_eq!(settings.eq_gains, [0.0; 10]);
+        assert_eq!(settings.window_width, None);
+        // Every other one is as saved
+        assert_eq!(settings.volume, 0.4);
+        assert_eq!(settings.mcp_auth, McpAuth::Token);
+        assert_eq!(settings.sleep_minutes, 45);
+        assert_eq!(settings.recording_dir, Some(PathBuf::from("/music/radio")));
+        // The file was read, not set aside
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_survive_a_save_by_this_one() {
+        let path = temp_path();
+        fs::write(
+            &path,
+            r#"{
+                "version": 7,
+                "volume": 0.7,
+                "text_size": 125,
+                "start_at_login": {"enabled": true, "hidden": false}
+            }"#,
+        )
+        .unwrap();
+
+        let (settings, saved) = Settings::update_at(&path, |s| s.muted = true);
+        saved.unwrap();
+        assert_eq!(settings.extra["text_size"], 125);
+
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 7);
+        assert_eq!(saved["text_size"], 125);
+        assert_eq!(saved["start_at_login"]["enabled"], true);
+        assert_eq!(saved["muted"], true);
+        assert_eq!(saved["volume"].as_f64().unwrap() as f32, 0.7);
+        // And it reads back the same
+        let again = Settings::load_from(&path).unwrap();
+        assert_eq!(again.extra, settings.extra);
+        assert_eq!(again.version, 7);
+    }
+
+    #[test]
+    fn an_update_changes_what_it_names_and_keeps_the_rest() {
+        let path = temp_path();
+        let (first, saved) = Settings::update_at(&path, |s| s.sleep_minutes = 90);
+        saved.unwrap();
+        assert_eq!(first.sleep_minutes, 90);
+
+        let (second, saved) = Settings::update_at(&path, |s| s.muted = true);
+        saved.unwrap();
+        assert!(second.muted);
+        assert_eq!(second.sleep_minutes, 90);
+        assert_eq!(Settings::load_from(&path).unwrap().sleep_minutes, 90);
+    }
+
+    #[test]
+    fn updates_from_several_threads_all_land() {
+        let path = temp_path();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    Settings::update_at(&path, |s| s.sleep_minutes += 1)
+                        .1
+                        .unwrap();
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..10 {
+                    Settings::update_at(&path, |s| s.window_width = Some(900))
+                        .1
+                        .unwrap();
+                }
+            });
+            scope.spawn(|| {
+                Settings::update_at(&path, |s| s.muted = true).1.unwrap();
+            });
+        });
+        let settings = Settings::load_from(&path).unwrap();
+        assert_eq!(settings.sleep_minutes, default_sleep_minutes() + 10);
+        assert_eq!(settings.window_width, Some(900));
+        assert!(settings.muted);
+    }
+
+    #[test]
+    fn an_update_waits_for_another_players_and_gives_up_without_saving() {
+        let path = temp_path();
+        Settings::update_at(&path, |s| s.sleep_minutes = 20)
+            .1
+            .unwrap();
+        let held = lock_for_update(&path)
+            .unwrap()
+            .expect("the test folder can lock");
+
+        let (settings, saved) = Settings::update_at(&path, |s| s.sleep_minutes = 75);
+        assert_eq!(settings.sleep_minutes, 75);
+        let error = saved.unwrap_err().to_string();
+        assert!(error.contains("Timed out waiting"), "{error}");
+        assert_eq!(Settings::load_from(&path).unwrap().sleep_minutes, 20);
+
+        drop(held);
+        Settings::update_at(&path, |s| s.sleep_minutes = 75)
+            .1
+            .unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap().sleep_minutes, 75);
+    }
+
+    /// A file that can't be read is not replaced by defaults plus the one
+    /// change (it used to be: every other setting was lost)
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cant_be_read_is_never_written_over() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path();
+        let kept = r#"{"volume": 0.3, "theme": "light", "sleep_minutes": 55}"#;
+        fs::write(&path, kept).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_to_string(&path).is_ok() {
+            // Root reads it anyway: nothing to test
+            return;
+        }
+
+        let (settings, saved) = Settings::update_at(&path, |s| s.muted = true);
+        assert!(saved.is_err());
+        // The change still holds for this run
+        assert!(settings.muted);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), kept);
+        assert!(!storage::backup_path(&path).exists());
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_aside_not_written_over() {
+        let path = temp_path();
+        fs::write(&path, "{ \"volume\": 0.3, oops").unwrap();
+
+        let (_, saved) = Settings::update_at(&path, |s| s.muted = true);
+        assert!(saved.is_err());
+        assert!(!path.exists(), "nothing was written in its place");
+        let prefix = format!("{}.bad-", path.file_name().unwrap().to_string_lossy());
+        let aside: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            fs::read_to_string(aside[0].path()).unwrap(),
+            "{ \"volume\": 0.3, oops"
+        );
     }
 
     #[test]
@@ -987,7 +1568,7 @@ mod tests {
     #[test]
     fn old_tray_fields_leave_close_to_tray_off() {
         // What every settings.json written before the tray holds
-        let old: Settings = serde_json::from_str(
+        let Stored(old) = serde_json::from_str(
             r#"{"show_tray_icon": true, "minimize_to_tray": true,
                 "start_minimized": true, "show_notifications": true}"#,
         )

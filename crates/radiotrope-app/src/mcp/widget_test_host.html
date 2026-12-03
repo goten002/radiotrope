@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<!--
+  A stand-in chat app for player_widget.html: the host side of MCP Apps
+  (spec 2026-01-26), with a pretend Radiotrope behind it. For tests and
+  pictures only; it is never served.
+
+  tests.rs (the_card_works_in_a_browser) and scripts/mcp-widget-shots.py put
+  the card's HTML where WIDGET_HTML is and open this page in headless
+  Chromium. What to show comes after the #:
+    state=playing|paused|no-title|not-favorite|stopped|failed|silent|read-only|no-favorites
+    theme=light|dark     width=<px>     colors=own|host
+    test=1   run the checks and write PASS or FAIL into #result
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MCP Apps test host</title>
+<style>
+  html, body { margin: 0; }
+  body { font: 15px/1.5 system-ui, sans-serif; padding: 16px; }
+  body.light { background: #faf9f5; color: #1f1e1d; }
+  body.dark { background: #262624; color: #f0eee6; }
+  /* No color-scheme here, as in a chat app that is dark by its own colours
+     alone: the frame's backdrop is then white, and the card must cover it */
+  .chat { margin: 0 0 10px; }
+  /* The card asks for a border (prefersBorder), and gets this one */
+  iframe { display: block; height: 40px; border: 1px solid; border-radius: 12px; box-sizing: content-box; }
+  body.light iframe { border-color: #d1cfc5; }
+  body.dark iframe { border-color: #5e5d59; }
+  #result { white-space: pre-wrap; font: 12px monospace; }
+</style>
+</head>
+<body>
+<p class="chat" id="chat"></p>
+<div id="frame"></div>
+<pre id="result"></pre>
+<script>
+"use strict";
+var WIDGET_HTML = /*WIDGET_HTML*/"";
+
+var options = {};
+location.hash.slice(1).split("&").forEach(function (pair) {
+  var kv = pair.split("=");
+  if (kv[0]) options[kv[0]] = decodeURIComponent(kv[1] || "");
+});
+var state = options.state || "playing";
+var theme = options.theme === "dark" ? "dark" : "light";
+var width = Number(options.width) || 420;
+var testing = options.test === "1";
+document.body.className = theme;
+
+// The tools the card may call (the settings rule: see server.rs)
+var ALLOWED = ["get_status", "list_favorites", "play_favorite", "play_url", "stop", "set_volume", "set_muted"];
+
+// The policy the spec tells a host to enforce for a page that asks for no
+// domains, put in front of the page as a sandbox proxy would
+var SPEC_CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data:; media-src 'self' data:; object-src 'none'; connect-src 'none'; frame-src 'none'; base-uri 'self'";
+
+// Colours a host might send, in the spec's names and light-dark() form
+var HOST_COLORS = {
+  "--color-background-primary": "light-dark(#ffffff, #30302e)",
+  "--color-background-secondary": "light-dark(#f0eee6, #3d3d3a)",
+  "--color-text-primary": "light-dark(#141413, #faf9f5)",
+  "--color-text-secondary": "light-dark(#5e5d59, #c2c0b6)",
+  "--color-text-danger": "light-dark(#b53333, #ee8884)",
+  "--color-border-primary": "light-dark(#d1cfc5, #5e5d59)",
+  "--color-ring-primary": "light-dark(#2c84db, #5aa7f0)",
+  "--font-sans": "ui-sans-serif, system-ui, sans-serif",
+  "--border-radius-lg": "14px",
+  "--border-radius-md": "9px"
+};
+
+// ---- The pretend Radiotrope ----------------------------------------------
+
+var FAVORITES = [
+  { id: "fav-jazz", name: "Jazz FM", url: "http://jazz.test/stream", title: "So What", artist: "Miles Davis" },
+  { id: "fav-blues", name: "Blues Radio", url: "http://blues.test/stream", title: "", artist: "" },
+  { id: "fav-long", name: "Radio Ελληνική Μουσική 24/7 – The Very Long Station Name Network", url: "http://long.test/stream",
+    title: "A Song Title That Goes On For Quite A While (Extended Live Version)", artist: "An Artist With A Long Name" }
+];
+var player = {
+  playback: "playing",
+  station: { name: "Jazz FM", url: "http://jazz.test/stream", favorite_id: "fav-jazz" },
+  title: "So What", artist: "Miles Davis", volume: 40, muted: false, last_error: null
+};
+var favorites = FAVORITES;
+var answering = true;
+var firstResult = { content: [{ type: "text", text: "Playing Jazz FM (MP3, 128 kbps). Now: Miles Davis - So What" }], isError: false };
+var chat = "Playing Jazz FM for you.";
+
+if (state === "paused") {
+  player.playback = "paused";
+  chat = "Jazz FM is paused.";
+} else if (state === "no-title") {
+  player.station = { name: "Blues Radio", url: "http://blues.test/stream", favorite_id: "fav-blues" };
+  player.title = player.artist = null;
+  firstResult.content[0].text = "Playing Blues Radio (AAC, 64 kbps)";
+  chat = "Playing Blues Radio for you.";
+} else if (state === "long") {
+  player.station = { name: FAVORITES[2].name, url: FAVORITES[2].url, favorite_id: "fav-long" };
+  player.title = FAVORITES[2].title; player.artist = FAVORITES[2].artist;
+  chat = "Here it is.";
+} else if (state === "not-favorite") {
+  player.playback = "stopped";
+  player.station = { name: "<img src=x onerror=alert(1)> Rock <b>FM</b>", url: "http://rock.test/stream", favorite_id: null };
+  player.title = player.artist = null;
+} else if (state === "stopped") {
+  player.playback = "stopped";
+  player.title = player.artist = null;
+  firstResult.content[0].text = "Playback stopped";
+  chat = "I stopped the radio.";
+} else if (state === "failed") {
+  player.playback = "stopped";
+  player.title = player.artist = null;
+  player.last_error = "Could not connect to the station";
+  firstResult = { content: [{ type: "text", text: "Jazz FM did not start: Could not connect to the station" }], isError: true };
+  chat = "Jazz FM didn't start.";
+} else if (state === "silent") {
+  answering = false;
+  firstResult = { content: [{ type: "text", text: "Radiotrope is not running" }], isError: true };
+  chat = "I couldn't reach Radiotrope.";
+} else if (state === "no-favorites") {
+  favorites = [];
+  player.station.favorite_id = null;
+} else if (state === "muted") {
+  player.muted = true;
+}
+
+var calls = [];        // every tools/call the card made
+var log = [];          // every message from the card
+var sizes = [];
+
+function text(t, isError) { return { content: [{ type: "text", text: t }], isError: !!isError }; }
+
+function tune(fav) {
+  player.station = { name: fav.name, url: fav.url, favorite_id: fav.id };
+  player.playback = "resolving";
+  player.title = player.artist = null;
+  player.last_error = null;
+  setTimeout(function () {
+    if (player.playback !== "resolving") return;
+    player.playback = "playing";
+    player.title = fav.title || null;
+    player.artist = fav.artist || null;
+  }, 300);
+}
+
+function callTool(name, args) {
+  if (ALLOWED.indexOf(name) < 0) return text("Unknown tool " + name, true);
+  if (name === "get_status") {
+    var copy = JSON.parse(JSON.stringify(player));
+    return { content: [{ type: "text", text: JSON.stringify(copy) }], structuredContent: copy, isError: false };
+  }
+  if (name === "list_favorites") {
+    var list = { favorites: favorites.map(function (f) { return { id: f.id, name: f.name, url: f.url }; }) };
+    return { content: [{ type: "text", text: JSON.stringify(list) }], structuredContent: list, isError: false };
+  }
+  if (name === "play_favorite") {
+    var fav = favorites.filter(function (f) { return f.id === args.id; })[0];
+    if (!fav) return text("No favorite with id " + args.id, true);
+    tune(fav);
+    return text("Starting " + fav.name);
+  }
+  if (name === "play_url") {
+    tune({ id: null, name: args.name || args.url, url: args.url });
+    return text("Starting " + (args.name || args.url));
+  }
+  if (name === "stop") {
+    player.playback = "stopped";
+    player.title = player.artist = null;
+    return text("Playback stopped");
+  }
+  if (name === "set_volume") {
+    player.volume = Math.round(args.volume);
+    if (player.volume > 0) player.muted = false;
+    return text("Volume set to " + player.volume + "%");
+  }
+  player.muted = !!args.muted;
+  return text(player.muted ? "Muted" : "Unmuted");
+}
+
+// ---- The host side of the bridge -------------------------------------------
+
+var frame = document.createElement("iframe");
+frame.title = "Radiotrope player";
+// A real host gives the page scripts and nothing else. The checks also need
+// to look inside the page, which takes the same origin.
+frame.setAttribute("sandbox", testing ? "allow-scripts allow-same-origin" : "allow-scripts");
+frame.style.width = width + "px";
+frame.srcdoc = WIDGET_HTML.replace("<head>",
+  "<head><meta http-equiv=\"Content-Security-Policy\" content=\"" + SPEC_CSP + "\">");
+document.getElementById("chat").textContent = chat;
+document.getElementById("frame").appendChild(frame);
+
+var initialized = false;
+var tornDown = null;
+var nextHostId = 1000;
+
+function send(message) {
+  message.jsonrpc = "2.0";
+  frame.contentWindow.postMessage(message, "*");
+}
+
+window.addEventListener("message", function (event) {
+  if (event.source !== frame.contentWindow) return;
+  var m = event.data;
+  log.push(m);
+  if (m.method === "ui/initialize") {
+    var context = {
+      theme: theme,
+      displayMode: "inline",
+      availableDisplayModes: ["inline"],
+      containerDimensions: { width: width, maxHeight: 600 },
+      platform: "desktop"
+    };
+    if (options.colors === "host") context.styles = { variables: HOST_COLORS };
+    var capabilities = { logging: {} };
+    if (state !== "read-only") capabilities.serverTools = {};
+    send({ id: m.id, result: {
+      protocolVersion: "2026-01-26",
+      hostInfo: { name: "test-host", version: "1" },
+      hostCapabilities: capabilities,
+      hostContext: context
+    } });
+  } else if (m.method === "ui/notifications/initialized") {
+    initialized = true;
+    send({ method: "ui/notifications/tool-input", params: { arguments: { id: "fav-jazz" } } });
+    send({ method: "ui/notifications/tool-result", params: firstResult });
+  } else if (m.method === "tools/call") {
+    calls.push({ name: m.params.name, arguments: m.params.arguments });
+    if (!answering) {
+      send({ id: m.id, error: { code: -32000, message: "Server not connected" } });
+    } else {
+      send({ id: m.id, result: callTool(m.params.name, m.params.arguments || {}) });
+    }
+  } else if (m.method === "ui/notifications/size-changed") {
+    sizes.push(m.params);
+    if (m.params.height != null) frame.style.height = m.params.height + "px";
+  } else if (m.id === tornDown && m.result) {
+    tornDown = "answered";
+  } else if (m.id !== undefined && m.method) {
+    send({ id: m.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+
+// ---- The checks (test=1) ---------------------------------------------------
+
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+async function until(what, check) {
+  for (var i = 0; i < 300; i++) {
+    try { if (check()) return; } catch (e) { /* not yet */ }
+    await sleep(20);
+  }
+  throw new Error("never: " + what);
+}
+
+function same(what, got, want) {
+  if (JSON.stringify(got) !== JSON.stringify(want)) {
+    throw new Error(what + ": got " + JSON.stringify(got) + ", want " + JSON.stringify(want));
+  }
+}
+
+function lastCall(name) {
+  for (var i = calls.length - 1; i >= 0; i--) if (calls[i].name === name) return calls[i];
+  return null;
+}
+
+async function runChecks() {
+  var doc = function () { return frame.contentDocument; };
+  var $ = function (id) { return doc().getElementById(id); };
+  var label = function (id) { return $(id).getAttribute("aria-label"); };
+
+  await until("the card starts", function () { return initialized && $("station").textContent === "Jazz FM"; });
+  // The handshake, as the spec has it
+  var hello = log[0];
+  same("first message", hello.method, "ui/initialize");
+  same("protocol", hello.params.protocolVersion, "2026-01-26");
+  same("app name", hello.params.appInfo.name, "radiotrope-player");
+  same("display modes", hello.params.appCapabilities.availableDisplayModes, ["inline"]);
+
+  same("song", $("song").textContent, "Miles Davis – So What");
+  same("toggle says", label("toggle"), "Stop");
+  same("volume", $("volume").value, "40");
+  same("volume text", $("volume").getAttribute("aria-valuetext"), "40%");
+  same("theme", doc().documentElement.getAttribute("data-theme"), theme);
+  // Every control is a real button or slider with a name
+  var controls = doc().querySelectorAll("button, input");
+  same("controls", controls.length, 5);
+  controls.forEach(function (c) {
+    if (!c.getAttribute("aria-label")) throw new Error("a control has no name: " + c.id);
+    if (c.tabIndex < 0) throw new Error("not reachable by keyboard: " + c.id);
+    if (c.disabled) throw new Error("disabled while playing: " + c.id);
+  });
+  same("status line role", $("note").getAttribute("role"), "status");
+  await until("a size report", function () { return sizes.length > 0 && sizes[sizes.length - 1].height > 60; });
+  if ("width" in sizes[0]) throw new Error("the card must not claim a width");
+
+  // Stop, then play again: a favorite is played by its id
+  $("toggle").click();
+  await until("stopped", function () { return $("song").textContent === "Stopped"; });
+  same("stop call", lastCall("stop").arguments, {});
+  same("toggle says", label("toggle"), "Play");
+  same("station stays", $("station").textContent, "Jazz FM");
+  $("toggle").click();
+  await until("playing again", function () { return $("song").textContent === "Miles Davis – So What"; });
+  same("play call", lastCall("play_favorite").arguments, { id: "fav-jazz", wait_seconds: 0 });
+
+  // Next and Previous step through the favorites
+  $("next").click();
+  await until("next favorite", function () { return $("station").textContent === "Blues Radio" && $("song").textContent === "Playing"; });
+  same("next call", lastCall("play_favorite").arguments, { id: "fav-blues", wait_seconds: 0 });
+  $("prev").click();
+  await until("previous favorite", function () { return $("station").textContent === "Jazz FM"; });
+  $("prev").click();
+  await until("wraps to the last", function () { return lastCall("play_favorite").arguments.id === "fav-long"; });
+  await until("settles", function () { return !$("card").hasAttribute("aria-busy"); });
+
+  // Mute and volume
+  $("mute").click();
+  await until("muted", function () { return $("mute").getAttribute("aria-pressed") === "true"; });
+  same("mute call", lastCall("set_muted").arguments, { muted: true });
+  $("volume").value = "70";
+  $("volume").dispatchEvent(new Event("input", { bubbles: true }));
+  await until("volume sent", function () { return lastCall("set_volume") && player.volume === 70; });
+  same("volume call", lastCall("set_volume").arguments, { volume: 70 });
+  await until("volume shown", function () { return $("volume").getAttribute("aria-valuetext") === "70%" && $("mute").getAttribute("aria-pressed") === "false"; });
+
+  // It asks again by itself while it is on screen
+  var before = calls.length;
+  await sleep(5600);
+  if (calls.length <= before) throw new Error("no poll in 5.6 s");
+  same("the poll", calls[calls.length - 1].name, "get_status");
+
+  // A station that is not a favorite is played by its address; its name is
+  // text, whatever it holds
+  player.playback = "stopped";
+  player.station = { name: "<img src=x onerror=alert(1)> Rock <b>FM</b>", url: "http://rock.test/stream", favorite_id: null };
+  player.title = player.artist = null;
+  send({ method: "ui/notifications/tool-result", params: callTool("get_status", {}) });
+  await until("the new station", function () { return $("station").textContent.indexOf("Rock") > 0; });
+  same("no markup from a name", doc().querySelectorAll("img, b").length, 0);
+  $("toggle").click();
+  await until("play_url", function () { return lastCall("play_url"); });
+  same("play_url call", lastCall("play_url").arguments,
+    { url: "http://rock.test/stream", wait_seconds: 0, name: "<img src=x onerror=alert(1)> Rock <b>FM</b>" });
+  await until("settles", function () { return !$("card").hasAttribute("aria-busy"); });
+
+  // A failed station shows why
+  player.playback = "stopped";
+  player.last_error = "Could not connect to the station";
+  send({ method: "ui/notifications/tool-result", params: callTool("get_status", {}) });
+  await until("the error", function () { return $("song").textContent === "Could not connect to the station"; });
+
+  // The theme follows the chat app
+  send({ method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
+  await until("dark", function () { return doc().documentElement.getAttribute("data-theme") === "dark"; });
+
+  // Radiotrope gone: the card says so, and comes back when it does
+  answering = false;
+  $("mute").click();
+  await until("says it is not answering", function () { return /isn’t answering/.test($("note").textContent); });
+  answering = true;
+  player.last_error = null;
+  $("toggle").click();
+  await until("back", function () { return $("note").textContent === "" && $("song").textContent === "Playing"; });
+
+  // Nothing but the seven tools, ever
+  calls.forEach(function (c) {
+    if (ALLOWED.indexOf(c.name) < 0) throw new Error("the card called " + c.name);
+  });
+  var used = {};
+  calls.forEach(function (c) { used[c.name] = true; });
+  same("tools used", Object.keys(used).sort(), ALLOWED.slice().sort());
+
+  // Teardown: it answers and goes quiet
+  tornDown = nextHostId++;
+  send({ id: tornDown, method: "ui/resource-teardown", params: { reason: "test" } });
+  await until("teardown answered", function () { return tornDown === "answered"; });
+  var after = calls.length;
+  await sleep(6000);
+  same("calls after teardown", calls.length, after);
+}
+
+if (testing) {
+  runChecks().then(function () {
+    document.getElementById("result").textContent = "PASS " + calls.length + " calls";
+  }, function (error) {
+    document.getElementById("result").textContent = "FAIL " + error.message +
+      "\ncalls: " + JSON.stringify(calls.slice(-6));
+  });
+}
+</script>
+</body>
+</html>

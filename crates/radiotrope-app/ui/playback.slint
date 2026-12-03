@@ -1,13 +1,99 @@
-import { Theme } from "defaults.slint";
+import { Theme, Defaults } from "defaults.slint";
 import { Visualization } from "visualization.slint";
-import { Chip, IconButton, Icon } from "components.slint";
+import { Chip, ChipVariant, IconButton, Icon, PopupCard } from "components.slint";
+import { StationLogo } from "station-row.slint";
+
+// A chip of the status row. The primary ones (`keep`: the status, REC)
+// always show their whole text; the others share the width that is left and
+// end in "…" only when it runs out. With the pointer or the keyboard focus
+// on it, a chip asks for a bubble: its `bubble` text (the details), or its
+// own text while that is cut. It takes the chip's place in the row.
+component RowChip inherits TouchArea {
+    in property <string> text;
+    in property <string> detail;
+    in property <ChipVariant> variant: ChipVariant.neutral;
+    in property <image> icon;
+    in property <bool> dot: false;
+    in property <bool> pulse: false;
+    in property <bool> steady: false;
+    in property <bool> keep: false;
+    in property <bool> clickable: false;
+    in property <bool> closable: false;
+    // What a screen reader is told when it changes ("" for nothing). The
+    // status passes its text without the running time, which changes every
+    // second.
+    in property <string> spoken;
+    // Said at once, over what is being read (an error)
+    in property <bool> urgent: false;
+    // How readily it gives way among the chips that may shorten: a layout
+    // takes width in proportion to this, so one with a small share keeps
+    // its text until the others can't shorten any more. A long text gives
+    // more than a short one.
+    in property <float> give: chip.preferred-width / 100px;
+    // More than the chip says, for its bubble ("" for none)
+    in property <string> bubble;
+    // The text doesn't fit and ends in "…"
+    out property <bool> cut: chip.cut;
+    // The chip has the keyboard focus (one that is a button)
+    out property <bool> focused: chip.has-focus;
+    // What the bubble says now ("" for no bubble)
+    out property <string> bubble-text: root.bubble != "" ? root.bubble : root.cut ? root.text : "";
+    // The pointer or the focus is on the chip and there is something to show
+    property <bool> wants-bubble: (root.has-hover || root.focused) && root.bubble-text != "";
+    // The bubble is wanted (with its text, and the chip's place in the
+    // window) or no longer
+    callback show-bubble(bool, string, length, length);
+    // A click on a chip that is a button
+    callback pressed-chip();
+
+    changed wants-bubble => {
+        root.show-bubble(root.wants-bubble, root.bubble-text, root.absolute-position.x, root.absolute-position.y);
+    }
+    changed bubble-text => {
+        if root.wants-bubble {
+            root.show-bubble(true, root.bubble-text, root.absolute-position.x, root.absolute-position.y);
+        }
+    }
+
+    preferred-width: chip.preferred-width;
+    max-width: chip.preferred-width;
+    min-width: root.keep ? chip.preferred-width : 40px;
+    horizontal-stretch: root.keep ? 0 : root.give;
+    height: chip.height;
+
+    chip := Chip {
+        width: 100%;
+        text: root.text;
+        detail: root.detail;
+        variant: root.variant;
+        icon: root.icon;
+        dot: root.dot;
+        pulse: root.pulse;
+        steady: root.steady;
+        keep: root.keep;
+        clickable: root.clickable;
+        closable: root.closable;
+        // `spoken` below is what a screen reader hears
+        silent: root.spoken != "";
+        clicked => { root.pressed-chip(); }
+    }
+
+    if root.spoken != "": Rectangle {
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.spoken;
+        accessible-live-region: root.urgent ? assertive : polite;
+    }
+}
 
 export component Playback inherits Rectangle {
     in property <string> station-name;
     in property <string> codec-info;
+    // Shown in the codec line's place while there is no live codec info
+    in property <string> station-country;
     in property <string> status-text;
     // Time on the current station, shown in the chip while playing
     in property <string> playtime;
+    in property <bool> is-playing;
     in property <bool> is-loading;
     in property <bool> is-error;
     in property <image> station-logo;
@@ -19,19 +105,38 @@ export component Playback inherits Rectangle {
     // Recording time and file size, shown apart so the size stays put
     in property <string> recording-text;
     in property <string> recording-size;
+    // What happened while nobody may have been watching: a recording saved
+    // or failed, a scheduled entry missed ("" for none)
     in property <string> recording-notice;
-    in property <bool> recording-notice-error;
+    // What the notice is about, for its icon and what a click does: "saved"
+    // opens the recordings folder, "scheduler" the Scheduler, "sleep" the
+    // Sleep Timer, and "error" only closes
+    in property <string> recording-notice-kind;
+    // The notice stays until it is clicked away (errors and missed entries)
+    in property <bool> recording-notice-stays;
+    // More about the notice, for its bubble: a saved recording's full path,
+    // what a missed entry was ("" for none)
+    in property <string> recording-notice-detail;
+    callback recording-notice-dismiss();
     // A "Saved ..." notice opens the recordings folder when clicked
     in property <bool> can-open-recordings;
     callback open-recordings-folder();
-    // Time left on the Timer, "23:12" ("" when none runs)
+    // The favorites or the settings can't be saved ("" once a save works)
+    in property <string> save-error;
+    // The REC chip stops the recording on a second press
+    callback stop-recording();
+    // Time left on the Sleep Timer, "23:12" ("" when none runs)
     in property <string> sleep-left;
+    // What the Sleep Timer will do and when, for the chip's bubble
+    in property <string> sleep-detail;
     // The Scheduler's label around an entry's start ("" when none), and
     // whether it is for the fallback sound
     in property <string> schedule-label;
     in property <bool> schedule-label-bell;
     // The label tells what just happened, and a click closes it
     in property <bool> schedule-label-closable;
+    // What the entry does and when, for the label's bubble
+    in property <string> schedule-detail;
     callback schedule-label-dismiss();
     callback open-sleep-timer();
     callback open-schedule();
@@ -39,6 +144,106 @@ export component Playback inherits Rectangle {
     in-out property <string> viz-mode: "wave";
     // Off (View > Visualizer), the tile is left out of the header
     in-out property <bool> show-visualizer: true;
+    // Off while a dialog is open: the visualizer tile leaves the Tab order
+    // (the window ignores keys behind a dialog; see app.slint)
+    in property <bool> enabled: true;
+
+    // Headless capture: "recording-confirm" arms the REC chip, "viz-name"
+    // shows the visualizer tile as on hover (with its hint), "chip-bubble" shows the bubble of
+    // the chip under the pointer without the wait
+    in property <string> snapshot-overlay;
+
+    // The visualizer tile's hint (VizHint, drawn by the window): open, and
+    // where, in the window: under the tile, its right edge on the tile's
+    property <bool> viz-hovered: false;
+    out property <bool> viz-hint-open: root.show-visualizer && root.has-station
+        && ((root.viz-hovered && root.enabled) || root.snapshot-overlay == "viz-name");
+    // The tile is the header's last item, centred in its height
+    out property <length> viz-hint-right: root.absolute-position.x + root.width - Theme.space-12;
+    out property <length> viz-hint-top: root.absolute-position.y + (root.height + 70px) / 2;
+
+    property <image> empty-image;
+    // The REC chip was pressed once and waits for a second press to stop
+    property <bool> confirm-stop-recording: false;
+    changed is-recording => { root.confirm-stop-recording = false; }
+    property <bool> stop-armed: root.is-recording
+        && (root.confirm-stop-recording || root.snapshot-overlay == "recording-confirm");
+
+    // A chip's bubble shows above it, styled like the title's in the bottom
+    // bar: after the pointer rests on the chip, when Tab reaches it, or on a
+    // tap where there is no pointer (a chip that isn't a button).
+    // The chip: 0 none, 1 the status, 2 the notice, 3 the save error, 4 the
+    // Sleep Timer, 5 the Scheduler's label.
+    property <int> hovered-chip: 0;
+    property <int> pinned-chip: 0;
+    property <bool> hover-ready: false;
+    property <length> bubble-x;
+    property <length> bubble-bottom;
+    property <string> bubble-text;
+    property <int> bubble-chip: root.pinned-chip != 0 ? root.pinned-chip
+        : root.hover-ready || root.snapshot-overlay == "chip-bubble"
+            || root.snapshot-overlay == "schedule-bubble" ? root.hovered-chip : 0;
+    // A chip can go away under the pointer, without telling that it left
+    changed status-text => { if root.pinned-chip == 1 { root.pinned-chip = 0; } }
+    changed recording-notice => { if root.recording-notice == "" { root.chip-gone(2); } }
+    changed save-error => { if root.save-error == "" { root.chip-gone(3); } }
+    changed sleep-left => { if root.sleep-left == "" { root.chip-gone(4); } }
+    changed schedule-label => { if root.schedule-label == "" { root.chip-gone(5); } }
+
+    function chip-gone(chip: int) {
+        if root.pinned-chip == chip {
+            root.pinned-chip = 0;
+        }
+        if root.hovered-chip == chip {
+            root.hovered-chip = 0;
+            root.hover-ready = false;
+        }
+    }
+
+    // A chip wants its bubble (`text`, with the chip at `x`, `y` in the
+    // window) or no longer
+    function bubble-wanted(chip: int, on: bool, text: string, x: length, y: length) {
+        if on {
+            root.hovered-chip = chip;
+            root.bubble-text = text;
+            root.bubble-x = x - root.absolute-position.x;
+            root.bubble-bottom = y - root.absolute-position.y;
+        } else {
+            if root.hovered-chip == chip {
+                root.hovered-chip = 0;
+                root.hover-ready = false;
+            }
+            // Nothing more to show (the chip fits again)
+            if root.pinned-chip == chip && text == "" {
+                root.pinned-chip = 0;
+            }
+        }
+    }
+
+    // A tap on a chip that isn't a button shows its bubble until the next
+    function chip-tapped(chip: int, text: string, x: length, y: length) {
+        if root.pinned-chip == chip || text == "" {
+            root.pinned-chip = 0;
+        } else {
+            root.pinned-chip = chip;
+            root.bubble-text = text;
+            root.bubble-x = x - root.absolute-position.x;
+            root.bubble-bottom = y - root.absolute-position.y;
+        }
+    }
+
+    hover-timer := Timer {
+        interval: Defaults.hover-delay;
+        running: root.hovered-chip != 0 && !root.hover-ready;
+        triggered => { root.hover-ready = true; }
+    }
+
+    // Disarms the REC chip when no second press follows
+    disarm-timer := Timer {
+        interval: 4s;
+        running: root.confirm-stop-recording;
+        triggered => { root.confirm-stop-recording = false; }
+    }
 
     height: 108px;
     // No background of its own: it sits on the header (app.slint), which
@@ -52,41 +257,18 @@ export component Playback inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding: 14px;
-        padding-left: 16px;
-        spacing: 14px;
+        padding: Theme.space-12;
+        padding-left: Theme.space-16;
+        spacing: Theme.space-16;
         alignment: stretch;
 
         // Station logo / placeholder
         VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: 76px;
-                height: 76px;
-                background: Theme.elevated;
-                border-radius: Theme.radius-md;
-                border-width: 1px;
-                border-color: Theme.hairline;
-                drop-shadow-blur: 14px;
-                drop-shadow-offset-y: 3px;
-                drop-shadow-color: Theme.shadow-soft;
-                clip: true;
-
-                if root.station-logo.width > 0: Image {
-                    source: root.station-logo;
-                    width: 76px;
-                    height: 76px;
-                    image-fit: contain;
-                }
-
-                if root.station-logo.width == 0: Icon {
-                    source: @image-url("icons/radio.svg");
-                    width: 30px;
-                    height: 30px;
-                    colorize: Theme.accent;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
+            StationLogo {
+                logo: root.station-logo;
+                size: 76px;
+                raised: true;
             }
         }
 
@@ -94,104 +276,250 @@ export component Playback inherits Rectangle {
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: center;
-            spacing: 5px;
+            spacing: Theme.space-6;
 
             Text {
                 text: root.station-name;
                 color: Theme.text-primary;
                 font-size: Theme.font-station;
-                font-weight: 600;
+                font-weight: Theme.weight-semibold;
                 overflow: elide;
             }
 
-            if root.codec-info != "": Text {
-                text: root.codec-info;
-                color: Theme.text-secondary;
+            // The live codec line, or the station's country until there is
+            // one. With no station chosen yet: what to do first, and no
+            // status chip (nothing is waiting or ready yet)
+            Text {
+                text: !root.has-station ? "Choose a station to start"
+                    : root.codec-info != "" ? root.codec-info
+                    : root.station-country != "" ? root.station-country : " ";
+                color: !root.has-station || root.codec-info != "" ? Theme.text-secondary : Theme.text-tertiary;
                 font-size: Theme.font-md;
                 overflow: elide;
             }
 
-            HorizontalLayout {
-                spacing: 6px;
+            // The row never asks the header for more width than it has. More
+            // chips than can fit even shortened (rare: a long recording with
+            // three notices in the smallest window) are cut at its end,
+            // instead of pushing the star and the visualizer out.
+            if root.has-station || root.is-recording || root.save-error != ""
+                || root.recording-notice != "" || root.sleep-left != ""
+                || root.schedule-label != "": Rectangle {
+                min-width: 0px;
+                height: 22px;
 
-                Chip {
-                    text: root.status-text == "Playing" && root.playtime != "--" && root.playtime != ""
-                        ? "Playing " + root.playtime : root.status-text;
-                    tone: root.is-error ? Theme.danger : Theme.accent-text;
-                    dot: true;
-                    pulse: root.status-text == "Playing" || root.is-loading;
-                    steady: true;
-                    // A long error may shorten like the others
-                    keep: !root.is-error;
-                }
+                Rectangle {
+                    // Room for the focus rings and the taller click areas
+                    x: -4px;
+                    y: -6px;
+                    width: parent.width + 4px;
+                    height: parent.height + 12px;
+                    clip: true;
 
-                // Recording progress, or what happened to the last recording
-                if root.is-recording || root.recording-notice != "": Chip {
-                    text: root.is-recording ? "REC " + root.recording-text : root.recording-notice;
-                    detail: root.is-recording ? root.recording-size : "";
-                    tone: root.is-recording || root.recording-notice-error ? Theme.danger : Theme.text-secondary;
-                    dot: root.is-recording;
-                    pulse: root.is-recording;
-                    steady: root.is-recording;
-                    keep: root.is-recording;
-                    clickable: !root.is-recording && !root.recording-notice-error && root.can-open-recordings;
-                    clicked => { root.open-recordings-folder(); }
-                }
+                    HorizontalLayout {
+                        x: 4px;
+                        y: 6px;
+                        width: max(parent.width - 4px, self.min-width);
+                        height: 22px;
+                        spacing: Theme.space-6;
 
-                if root.sleep-left != "": Chip {
-                    text: "Timer " + root.sleep-left;
-                    icon: @image-url("icons/moon.svg");
-                    tone: Theme.text-secondary;
-                    steady: true;
-                    keep: true;
-                    clickable: true;
-                    clicked => { root.open-sleep-timer(); }
-                }
-
-                if root.schedule-label != "": Chip {
-                    text: root.schedule-label;
-                    icon: root.schedule-label-bell ? @image-url("icons/bell.svg") : @image-url("icons/calendar-days.svg");
-                    tone: Theme.text-secondary;
-                    steady: true;
-                    clickable: true;
-                    // After an entry started it is only news: a click closes it
-                    closable: root.schedule-label-closable;
-                    clicked => {
-                        if root.schedule-label-closable {
-                            root.schedule-label-dismiss();
-                        } else {
-                            root.open-schedule();
+                        // Grey for Ready and Stopped, accent and pulsing while connecting
+                        // or playing, red for errors. The state comes from the player's
+                        // flags, never from the wording of the status text.
+                        // It is the row's first word, so it is always whole: only an
+                        // error too long for the row is cut (its bubble has the rest).
+                        if root.has-station: RowChip {
+                            text: root.is-playing && root.playtime != "—" && root.playtime != ""
+                                ? root.status-text + " " + root.playtime : root.status-text;
+                            variant: root.is-error ? ChipVariant.danger
+                                : self.pulse ? ChipVariant.accent : ChipVariant.neutral;
+                            dot: true;
+                            pulse: !root.is-error && (root.is-playing || root.is-loading);
+                            // Only the play time has digits that change
+                            steady: root.is-playing;
+                            // An error may be longer than the row. It is the last to
+                            // give way: the chips after it shorten first.
+                            keep: !root.is-error;
+                            give: 0.0001;
+                            // Without the time on the station
+                            spoken: root.status-text;
+                            show-bubble(on, text, x, y) => { root.bubble-wanted(1, on, text, x, y); }
+                            clicked => {
+                                root.chip-tapped(1, self.bubble-text, self.absolute-position.x, self.absolute-position.y);
+                            }
                         }
+
+                        // Recording progress. A press asks to confirm, the second stops it.
+                        if root.is-recording: RowChip {
+                            text: root.stop-armed ? "Press Again to Stop" : "REC " + root.recording-text;
+                            detail: !root.stop-armed ? root.recording-size : "";
+                            variant: ChipVariant.danger;
+                            dot: true;
+                            pulse: true;
+                            steady: true;
+                            keep: true;
+                            clickable: true;
+                            pressed-chip => {
+                                if root.confirm-stop-recording {
+                                    root.confirm-stop-recording = false;
+                                    root.stop-recording();
+                                } else {
+                                    root.confirm-stop-recording = true;
+                                }
+                            }
+                        }
+
+                        // A save that failed: it stays until a save works again
+                        if root.save-error != "": RowChip {
+                            text: root.save-error;
+                            variant: ChipVariant.danger;
+                            icon: @image-url("icons/circle-alert.svg");
+                            spoken: root.save-error;
+                            urgent: true;
+                            show-bubble(on, text, x, y) => { root.bubble-wanted(3, on, text, x, y); }
+                            clicked => {
+                                root.chip-tapped(3, self.bubble-text, self.absolute-position.x, self.absolute-position.y);
+                            }
+                        }
+
+                        // What happened to a recording or a scheduled entry. Only a
+                        // saved recording has the record icon and opens the folder;
+                        // the Scheduler's and the Sleep Timer's news open those. One
+                        // that stays has an x, and the click closes it.
+                        if root.recording-notice != "": RowChip {
+                            property <bool> is-error: root.recording-notice-kind == "error";
+                            text: root.recording-notice;
+                            variant: self.is-error ? ChipVariant.danger : ChipVariant.neutral;
+                            icon: self.is-error ? @image-url("icons/circle-alert.svg")
+                                : root.recording-notice-kind == "scheduler" ? @image-url("icons/calendar.svg")
+                                : root.recording-notice-kind == "sleep" ? @image-url("icons/moon.svg")
+                                : @image-url("icons/record.svg");
+                            closable: root.recording-notice-stays;
+                            clickable: root.recording-notice-stays
+                                || root.recording-notice-kind == "scheduler"
+                                || root.recording-notice-kind == "sleep"
+                                || (root.recording-notice-kind == "saved" && root.can-open-recordings);
+                            spoken: root.recording-notice;
+                            urgent: self.is-error;
+                            bubble: root.recording-notice-detail;
+                            show-bubble(on, text, x, y) => { root.bubble-wanted(2, on, text, x, y); }
+                            clicked => {
+                                if !self.clickable {
+                                    root.chip-tapped(2, self.bubble-text, self.absolute-position.x, self.absolute-position.y);
+                                }
+                            }
+                            pressed-chip => {
+                                if root.recording-notice-kind == "saved" {
+                                    root.open-recordings-folder();
+                                } else if root.recording-notice-kind == "sleep" {
+                                    root.open-sleep-timer();
+                                } else if root.recording-notice-kind == "scheduler" {
+                                    // Its row there says how the entry's last run went
+                                    root.open-schedule();
+                                }
+                                if root.recording-notice-stays {
+                                    root.recording-notice-dismiss();
+                                }
+                            }
+                        }
+
+                        if root.sleep-left != "": RowChip {
+                            text: "Sleep " + root.sleep-left;
+                            icon: @image-url("icons/moon.svg");
+                            steady: true;
+                            clickable: true;
+                            // Short and counting: a notice's long text shortens first
+                            give: 0.01;
+                            bubble: root.sleep-detail;
+                            show-bubble(on, text, x, y) => { root.bubble-wanted(4, on, text, x, y); }
+                            pressed-chip => { root.open-sleep-timer(); }
+                        }
+
+                        if root.schedule-label != "": RowChip {
+                            text: root.schedule-label;
+                            icon: root.schedule-label-bell ? @image-url("icons/bell.svg") : @image-url("icons/calendar.svg");
+                            steady: true;
+                            clickable: true;
+                            // After an entry started it is only news: a click closes it
+                            closable: root.schedule-label-closable;
+                            give: 0.01;
+                            bubble: root.schedule-detail;
+                            show-bubble(on, text, x, y) => { root.bubble-wanted(5, on, text, x, y); }
+                            pressed-chip => {
+                                if root.schedule-label-closable {
+                                    root.schedule-label-dismiss();
+                                } else {
+                                    root.open-schedule();
+                                }
+                            }
+                        }
+
+                        // Takes the spare width, so the chips stay as wide as their
+                        // texts
+                        Rectangle { horizontal-stretch: 1; }
                     }
                 }
-
-                // Takes the spare width, so a long status elides in the chip
-                // instead of capping the whole column
-                Rectangle { horizontal-stretch: 1; }
             }
         }
 
-        // Star (favorite) button, greyed out until a station is loaded
-        VerticalLayout {
+        // Star (favorite) button
+        if root.has-station: VerticalLayout {
             alignment: center;
             IconButton {
-                width: 36px;
-                height: 36px;
-                icon: @image-url("icons/star.svg");
-                label: root.is-station-favorited ? "Remove from favorites" : "Add to favorites";
-                icon-size: 20px;
-                enabled: root.has-station;
-                active: root.is-station-favorited;
+                width: Theme.control-field;
+                height: Theme.control-field;
+                // Outline when not a favorite, filled when it is, in the same
+                // colour as the star in Search
+                icon: root.is-station-favorited ? @image-url("icons/star.svg")
+                    : @image-url("icons/star-regular.svg");
+                label: root.is-station-favorited ? "Remove from Favorites" : "Add to Favorites";
+                icon-size: Theme.icon-lg;
+                icon-color: root.is-station-favorited ? Theme.accent-graphic : Theme.text-secondary;
+                hover-color: root.is-station-favorited ? Theme.accent-graphic : Theme.text-primary;
                 clicked => { root.toggle-favorite(); }
             }
         }
 
         // Visualization tile
-        if root.show-visualizer: VerticalLayout {
+        if root.show-visualizer && root.has-station: VerticalLayout {
             alignment: center;
             viz := Visualization {
                 viz-mode <=> root.viz-mode;
                 is-loading: root.is-loading;
+                enabled: root.enabled;
+                snapshot-name: root.snapshot-overlay == "viz-name";
+                hint-wanted(on) => { root.viz-hovered = on; }
+            }
+        }
+    }
+
+    // A chip's details (or its whole text) above it, styled like the title's
+    // bubble: short, two lines at most
+    chip-bubble := PopupCard {
+        property <bool> shown: root.bubble-chip != 0 && root.bubble-text != "";
+        visible: self.opacity > 0;
+        opacity: self.shown ? 1 : 0;
+        animate opacity { duration: Theme.fast; }
+        width: min(bubble-layout.preferred-width, root.width - 2 * Theme.space-12, 420px);
+        height: bubble-layout.preferred-height;
+        x: max(Theme.space-12, min(root.bubble-x, root.width - self.width - Theme.space-12));
+        y: root.bubble-bottom - self.height - Theme.space-6;
+
+        bubble-layout := VerticalLayout {
+            padding-left: Theme.space-12;
+            padding-right: Theme.space-12;
+            padding-top: Theme.space-8;
+            padding-bottom: Theme.space-8;
+
+            Text {
+                text: root.bubble-text;
+                font-size: Theme.font-md;
+                color: Theme.text-primary;
+                wrap: word-wrap;
+                max-lines: 2;
+                overflow: elide;
+                // The chip says it already
+                accessible-role: none;
             }
         }
     }

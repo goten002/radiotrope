@@ -43,7 +43,7 @@ impl Encoder {
             )
         };
         if ptr.is_null() || err != ffi::OPUS_OK {
-            return Err(format!("Could not create the Opus encoder ({err})"));
+            return Err(format!("Can't create the Opus encoder ({err})"));
         }
         let enc = Self(ptr);
         let bitrate = (kbps.clamp(MIN_KBPS, MAX_KBPS) * 1000) as i32;
@@ -114,21 +114,15 @@ pub(super) struct OpusPackets {
 }
 
 impl OpusPackets {
-    /// `loss_percent` is the packet loss to expect: above 0, each packet
-    /// also carries a rougher copy of the one before (in-band FEC)
-    pub(super) fn new(channels: u16, kbps: u32, loss_percent: i32) -> Result<Self, String> {
+    /// No in-band FEC, and no packet loss set, on purpose. Opus FEC exists
+    /// only in its SILK and Hybrid (speech) modes, and music at these
+    /// bitrates is all CELT, so FEC added nothing. Worse, a packet loss of 9 %
+    /// or more (libopus 1.6, with SIGNAL_MUSIC) moves the encoder to Hybrid
+    /// to make FEC possible, and Hybrid music sounds far worse (measured on
+    /// a station: spectral distance 3.5 -> 15.6 dB). Lost packets are covered
+    /// by RED instead (copies of earlier packets, see `remote/webrtc.rs`).
+    pub(super) fn new(channels: u16, kbps: u32) -> Result<Self, String> {
         let encoder = Encoder::new(channels, kbps)?;
-        if loss_percent > 0 {
-            // SAFETY: a live encoder; these requests take one opus_int32.
-            unsafe {
-                ffi::opus_encoder_ctl(encoder.0, ffi::OPUS_SET_INBAND_FEC_REQUEST, 1i32);
-                ffi::opus_encoder_ctl(
-                    encoder.0,
-                    ffi::OPUS_SET_PACKET_LOSS_PERC_REQUEST,
-                    loss_percent.clamp(0, 100),
-                );
-            }
-        }
         Ok(Self {
             encoder,
             channels,
@@ -147,6 +141,35 @@ impl OpusPackets {
         unsafe {
             ffi::opus_encoder_ctl(self.encoder.0, ffi::OPUS_SET_BITRATE_REQUEST, bitrate);
         }
+    }
+
+    /// Make every packet the same size (constant bitrate), or let the size
+    /// follow the sound around the bitrate (libopus's default, constrained
+    /// VBR). From the next packet on; the receiver needs no notice.
+    pub(super) fn set_constant(&mut self, constant: bool) {
+        // SAFETY: a live encoder; this request takes one opus_int32.
+        unsafe {
+            ffi::opus_encoder_ctl(
+                self.encoder.0,
+                ffi::OPUS_SET_VBR_REQUEST,
+                c_int::from(!constant),
+            );
+        }
+    }
+
+    /// Whether the packets are all the same size now
+    #[cfg(test)]
+    pub(super) fn constant(&self) -> bool {
+        let mut vbr: i32 = 1;
+        // SAFETY: a live encoder; this request takes an opus_int32 pointer.
+        unsafe {
+            ffi::opus_encoder_ctl(
+                self.encoder.0,
+                ffi::OPUS_GET_VBR_REQUEST,
+                &mut vbr as *mut i32,
+            );
+        }
+        vbr == 0
     }
 
     /// Samples per channel in each packet
@@ -667,6 +690,155 @@ mod tests {
         // The frames the last granule counts: all three seconds
         let frames = encoder.state.as_ref().map(|s| s.frames);
         assert_eq!(frames, Some(3 * 48_000));
+    }
+
+    /// Packet sizes of `seconds` of white noise then a quiet tone, which
+    /// make a variable bitrate swing the most
+    fn packet_sizes(encoder: &mut OpusPackets, seconds: usize) -> Vec<usize> {
+        let mut seed = 7u32;
+        let mut sizes = Vec::new();
+        for second in 0..seconds {
+            let pcm: Vec<f32> = (0..OPUS_RATE as usize)
+                .flat_map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let noise = (seed as f32 / u32::MAX as f32 - 0.5) * 0.8;
+                    let tone = (i as f32 * 0.05).sin() * 0.05;
+                    let v = if second % 2 == 0 { noise } else { tone };
+                    [v, -v]
+                })
+                .collect();
+            encoder
+                .encode(OPUS_RATE, 2, &pcm, |packet| sizes.push(packet.len()))
+                .unwrap();
+        }
+        sizes
+    }
+
+    #[test]
+    fn a_constant_bitrate_makes_every_packet_the_same_size() {
+        let mut encoder = OpusPackets::new(2, 256).unwrap();
+        assert!(!encoder.constant(), "libopus starts variable");
+        let variable = packet_sizes(&mut encoder, 4);
+        assert!(variable.iter().any(|&n| n != variable[0]));
+        encoder.set_constant(true);
+        assert!(encoder.constant());
+        // 256 kbps in 20 ms packets: 256000 / 8 / 50 = 640 bytes
+        let constant = packet_sizes(&mut encoder, 4);
+        assert_eq!(constant.len(), 200);
+        assert!(constant.iter().all(|&n| n == 640), "{constant:?}");
+        // And back
+        encoder.set_constant(false);
+        assert!(!encoder.constant());
+        let variable = packet_sizes(&mut encoder, 4);
+        assert!(variable.iter().any(|&n| n != 640));
+    }
+
+    /// Decodes Opus packets, as a phone does
+    struct Decoder(*mut ffi::OpusDecoder);
+
+    impl Decoder {
+        fn new() -> Self {
+            let mut error: c_int = 0;
+            // SAFETY: plain arguments; the pointer is checked below.
+            let decoder = unsafe { ffi::opus_decoder_create(OPUS_RATE as i32, 2, &mut error) };
+            assert!(error == 0 && !decoder.is_null());
+            Self(decoder)
+        }
+
+        fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) {
+            let mut pcm = vec![0f32; FRAME * 2];
+            // SAFETY: a live decoder; `pcm` holds FRAME stereo frames.
+            let frames = unsafe {
+                ffi::opus_decode_float(
+                    self.0,
+                    packet.as_ptr(),
+                    packet.len() as i32,
+                    pcm.as_mut_ptr(),
+                    FRAME as c_int,
+                    0,
+                )
+            };
+            assert_eq!(frames, FRAME as c_int);
+            out.extend_from_slice(&pcm);
+        }
+    }
+
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            // SAFETY: created by opus_decoder_create, destroyed once.
+            unsafe { ffi::opus_decoder_destroy(self.0) }
+        }
+    }
+
+    /// The bitrate changes in the middle of the sound, between the three a
+    /// phone can get (128 variable, 192 and 256 constant): what the phone
+    /// decodes stays as close to the sound across each change as away from
+    /// it. A click would stand out by far.
+    #[test]
+    fn a_bitrate_change_in_the_middle_leaves_no_click() {
+        // Two steady notes a channel: all a decoder can add is error
+        let tone = |i: usize| {
+            let t = i as f32 / OPUS_RATE as f32;
+            let note = |hz: f32| (t * hz * std::f32::consts::TAU).sin();
+            [
+                0.3 * note(440.0) + 0.2 * note(3_000.0),
+                0.3 * note(554.0) + 0.2 * note(5_000.0),
+            ]
+        };
+        let steps = [128, 192, 256, 192, 128, 256, 128, 192];
+        // Half a second, 25 packets, at each
+        let step = OPUS_RATE as usize / 2;
+        let mut encoder = OpusPackets::new(2, steps[0]).unwrap();
+        let mut decoder = Decoder::new();
+        let mut decoded = Vec::new();
+        for (n, &kbps) in steps.iter().enumerate() {
+            encoder.set_bitrate(kbps);
+            encoder.set_constant(kbps >= 192);
+            let pcm: Vec<f32> = (n * step..(n + 1) * step).flat_map(tone).collect();
+            let mut sizes = Vec::new();
+            encoder
+                .encode(OPUS_RATE, 2, &pcm, |packet| {
+                    sizes.push(packet.len());
+                    decoder.decode(packet, &mut decoded);
+                })
+                .unwrap();
+            assert_eq!(sizes.len(), 25);
+            if kbps >= 192 {
+                let bytes = kbps as usize * 1000 / 8 / 50;
+                assert!(sizes.iter().all(|&b| b == bytes), "{kbps}: {sizes:?}");
+            }
+        }
+        // The decoded sound is late by the encoder's look-ahead
+        let delay = usize::from(encoder.encoder.lookahead());
+        let error: Vec<f32> = (delay..steps.len() * step)
+            .map(|i| {
+                let [left, right] = tone(i - delay);
+                (decoded[2 * i] - left)
+                    .abs()
+                    .max((decoded[2 * i + 1] - right).abs())
+            })
+            .collect();
+        // The largest error in the 40 ms around each change, and in the
+        // rest (but the start, where the encoder has nothing before it)
+        let near = |i: usize| (i + delay + FRAME) % step < 2 * FRAME;
+        let peak = |around: bool| {
+            error
+                .iter()
+                .enumerate()
+                .skip(4 * FRAME)
+                .filter(|&(i, _)| near(i) == around)
+                .map(|(_, &e)| e)
+                .fold(0.0, f32::max)
+        };
+        let (at_changes, elsewhere) = (peak(true), peak(false));
+        // (Opus keeps the sound, not the waveform: some error is usual)
+        assert!(elsewhere < 0.1, "{elsewhere}");
+        assert!(
+            at_changes <= elsewhere * 1.5,
+            "{at_changes} against {elsewhere}"
+        );
     }
 
     #[test]

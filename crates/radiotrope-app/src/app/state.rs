@@ -10,10 +10,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use radiotrope::audio::{
-    HissLevel, HumReadout, LevelReadout, LevelTarget, Listen, PlaybackState, RecordingFormat,
-    SharedStats,
+    CrackleLevel, HissLevel, HumReadout, LevelReadout, LevelTarget, Listen, PlaybackState,
+    RecordingFormat, SharedStats,
 };
-use radiotrope_app::data::schedule::{Action, Entry};
+use radiotrope_app::data::schedule::{Action, Entry, LastRun};
 use radiotrope_app::data::settings::Settings;
 
 /// Told whether a schedule change was made, or why not
@@ -23,7 +23,11 @@ pub type ScheduleReply<T> = Option<tokio::sync::oneshot::Sender<Result<T, String
 pub enum AppCommand {
     // Playback
     Play {
+        /// The station's default stream
         url: String,
+        /// The station's other streams, tried in order when `url`
+        /// doesn't connect
+        backups: Vec<String>,
         name: Option<String>,
         /// The station's logo, for the header while it plays
         logo_url: Option<String>,
@@ -33,6 +37,23 @@ pub enum AppCommand {
         /// the command up, so an agent's play follows its own station and
         /// not one started just before or after it
         taken: Option<tokio::sync::oneshot::Sender<u64>>,
+    },
+    /// Play a station stepped to with Next or Previous: it is the current
+    /// one at once and is connected to a moment later, so stepping past
+    /// stations starts only the last
+    Step {
+        url: String,
+        backups: Vec<String>,
+        name: Option<String>,
+        logo_url: Option<String>,
+        country: Option<String>,
+    },
+    /// The directory lists streams the station that just failed didn't
+    /// have (see `controller::fresh_streams`): they are tried, if the
+    /// station of `play_seq` is still the one that failed
+    MoreStreams {
+        play_seq: u64,
+        streams: Vec<String>,
     },
     Stop,
     SetVolume(f32),
@@ -56,6 +77,7 @@ pub enum AppCommand {
     SetMatchVolume(bool),
     SetLevelTarget(LevelTarget),
     SetHissReducer(HissLevel),
+    SetCrackleFilter(CrackleLevel),
     SetHumFilter(bool),
     SetRumbleFilter(bool),
     SetSmoothSwitching(bool),
@@ -139,6 +161,9 @@ impl AppCommand {
             AppCommand::SetHissReducer(
                 HissLevel::parse(&settings.hiss_reducer).unwrap_or_default(),
             ),
+            AppCommand::SetCrackleFilter(
+                CrackleLevel::parse(&settings.crackle_filter).unwrap_or_default(),
+            ),
             AppCommand::SetHumFilter(settings.hum_filter),
             AppCommand::SetRumbleFilter(settings.rumble_filter),
             AppCommand::SetSmoothSwitching(settings.smooth_switching),
@@ -151,7 +176,15 @@ impl AppCommand {
 pub struct AppSnapshot {
     pub playback: PlaybackState,
     pub station_name: Option<String>,
+    /// The station's address: its default stream's, whichever plays
     pub station_url: Option<String>,
+    /// The stream tried or playing: `station_url`, or one of the
+    /// station's backups after the default didn't connect
+    pub stream_url: Option<String>,
+    /// Which of the station's streams that is, in the order they are
+    /// tried (0: the default), and how many the station has
+    pub stream_index: usize,
+    pub stream_count: usize,
     /// Logo of the station being played, as given with its Play: the GUI
     /// shows it whoever started the station (the UI or an agent)
     pub station_logo_url: Option<String>,
@@ -203,6 +236,7 @@ pub struct AppSnapshot {
     pub match_volume: bool,
     pub level_target: LevelTarget,
     pub hiss: HissLevel,
+    pub crackle: CrackleLevel,
     pub hum_filter: bool,
     pub rumble_filter: bool,
     pub smooth_switching: bool,
@@ -219,8 +253,8 @@ pub struct AppSnapshot {
     // Recording
     /// Progress of the running recording, `None` when not recording
     pub recording: Option<RecordingProgress>,
-    /// Last message for the window to show briefly: a recording saved or
-    /// failed, or a scheduled entry missed or skipped
+    /// Last message for the window to show under the station: a recording
+    /// saved or failed, or a scheduled entry missed or skipped
     pub recording_notice: Option<RecordingNotice>,
     /// The recording settings as the window has them, for an agent's
     /// start_recording
@@ -232,6 +266,9 @@ pub struct AppSnapshot {
     /// Counts the changes to `schedule`, so the window redraws its list
     /// only when it changed
     pub schedule_seq: u64,
+    /// How each entry's last run went, for its row. A change counts in
+    /// `schedule_seq` too.
+    pub schedule_results: Vec<LastRun>,
     /// The running sleep timer
     pub sleep: Option<SleepTimerInfo>,
     /// The entry playing or recording now
@@ -242,6 +279,84 @@ pub struct AppSnapshot {
     // Listening on phones
     /// Phones listening to the station; `None` until the audio engine runs
     pub listen: Option<Listen>,
+}
+
+/// What the player is doing, worked out from the state's flags: the
+/// window, the tray and phones ask this instead of reading the status
+/// line, whose wording is free to change
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayerPhase {
+    /// Nothing was played yet
+    #[default]
+    Idle,
+    /// The station's stream is being found
+    Connecting,
+    /// The engine has the stream and fills its buffer; nothing is heard yet
+    Buffering,
+    Playing,
+    /// The station went away and is tried again (a recording waits for it)
+    Reconnecting,
+    Paused,
+    Stopped,
+    /// The station didn't start, or ended with an error
+    Failed,
+}
+
+impl PlayerPhase {
+    /// On its way to playing: the status chip pulses and Play reads Stop
+    pub fn is_loading(self) -> bool {
+        matches!(
+            self,
+            PlayerPhase::Connecting | PlayerPhase::Buffering | PlayerPhase::Reconnecting
+        )
+    }
+
+    /// Playing or on its way to: a Stop has something to stop
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub fn is_active(self) -> bool {
+        self == PlayerPhase::Playing || self.is_loading()
+    }
+}
+
+impl AppSnapshot {
+    /// What the player is doing now
+    pub fn phase(&self) -> PlayerPhase {
+        if self.playback == PlaybackState::Playing {
+            return PlayerPhase::Playing;
+        }
+        if self.playback == PlaybackState::Paused {
+            return PlayerPhase::Paused;
+        }
+        if self.waits_to_reconnect() {
+            return PlayerPhase::Reconnecting;
+        }
+        if self.is_resolving {
+            return PlayerPhase::Connecting;
+        }
+        if self.is_connecting {
+            return PlayerPhase::Buffering;
+        }
+        if self.is_error {
+            return PlayerPhase::Failed;
+        }
+        if self.play_seq == 0 {
+            PlayerPhase::Idle
+        } else {
+            PlayerPhase::Stopped
+        }
+    }
+
+    /// The station isn't heard and is tried again. The controller has no
+    /// flag for this: a recording that goes on while nothing plays is one
+    /// waiting for its station, and otherwise the status is the one constant
+    /// the controller sets while it retries (compared as that constant, never
+    /// as its wording).
+    fn waits_to_reconnect(&self) -> bool {
+        self.playback == PlaybackState::Stopped
+            && !self.is_error
+            && (self.recording.is_some()
+                || self.status_text == radiotrope_app::text::status::RECONNECTING)
+    }
 }
 
 /// The running sleep timer
@@ -346,13 +461,61 @@ pub struct RecordingProgress {
     pub bytes: u64,
 }
 
-/// A message about a recording for the UI to show briefly
+/// What a notice is about. It decides the notice's icon, what a click
+/// on it does, and whether it stays until it is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// A recording was saved: a click opens the recordings folder
+    Saved,
+    /// The Scheduler's news (an entry missed or skipped): a click opens
+    /// the Scheduler
+    Scheduler,
+    /// The Sleep Timer's news: a click opens the Sleep Timer
+    SleepTimer,
+    /// Something went wrong
+    Error,
+}
+
+impl NoticeKind {
+    /// Stays on screen until closed. What fails or is missed mostly
+    /// happens with nobody watching; "Saved" answers a press and passes.
+    pub fn stays(self) -> bool {
+        matches!(self, NoticeKind::Scheduler | NoticeKind::Error)
+    }
+
+    /// The kind as the window's `recording-notice-kind` takes it
+    pub fn id(self) -> &'static str {
+        match self {
+            NoticeKind::Saved => "saved",
+            NoticeKind::Scheduler => "scheduler",
+            NoticeKind::SleepTimer => "sleep",
+            NoticeKind::Error => "error",
+        }
+    }
+}
+
+/// A message for the UI to show under the station: about a recording,
+/// or from the Scheduler or the Sleep Timer
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingNotice {
     /// Increases with every notice, so the UI can tell a new one apart
     pub seq: u64,
     pub text: String,
+    pub kind: NoticeKind,
+    /// `kind` is [`NoticeKind::Error`], for those who only ask that
+    /// (agents and phones)
     pub is_error: bool,
+}
+
+impl RecordingNotice {
+    pub fn new(seq: u64, text: impl Into<String>, kind: NoticeKind) -> Self {
+        Self {
+            seq,
+            text: text.into(),
+            kind,
+            is_error: kind == NoticeKind::Error,
+        }
+    }
 }
 
 impl Default for AppSnapshot {
@@ -361,6 +524,9 @@ impl Default for AppSnapshot {
             playback: PlaybackState::default(),
             station_name: None,
             station_url: None,
+            stream_url: None,
+            stream_index: 0,
+            stream_count: 0,
             station_logo_url: None,
             station_country: None,
             title: String::new(),
@@ -389,6 +555,7 @@ impl Default for AppSnapshot {
             match_volume: true,
             level_target: LevelTarget::default(),
             hiss: HissLevel::Off,
+            crackle: CrackleLevel::Off,
             hum_filter: true,
             rumble_filter: true,
             smooth_switching: true,
@@ -400,10 +567,139 @@ impl Default for AppSnapshot {
             recording_setup: RecordingSetup::default(),
             schedule: Vec::new(),
             schedule_seq: 0,
+            schedule_results: Vec::new(),
             sleep: None,
             scheduled: None,
             next_run: None,
             listen: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radiotrope_app::text::status;
+
+    /// One state per phase, as the controller leaves them
+    fn states() -> Vec<(PlayerPhase, AppSnapshot)> {
+        let played = || AppSnapshot {
+            play_seq: 1,
+            station_url: Some("http://jazz.test/stream".into()),
+            ..Default::default()
+        };
+        vec![
+            (PlayerPhase::Idle, AppSnapshot::default()),
+            (
+                PlayerPhase::Connecting,
+                AppSnapshot {
+                    is_resolving: true,
+                    status_text: status::CONNECTING.into(),
+                    ..played()
+                },
+            ),
+            (
+                PlayerPhase::Buffering,
+                AppSnapshot {
+                    is_connecting: true,
+                    status_text: "Buffering 40%".into(),
+                    ..played()
+                },
+            ),
+            (
+                PlayerPhase::Playing,
+                AppSnapshot {
+                    playback: PlaybackState::Playing,
+                    status_text: status::PLAYING.into(),
+                    ..played()
+                },
+            ),
+            (
+                PlayerPhase::Paused,
+                AppSnapshot {
+                    playback: PlaybackState::Paused,
+                    status_text: status::PAUSED.into(),
+                    ..played()
+                },
+            ),
+            (
+                PlayerPhase::Stopped,
+                AppSnapshot {
+                    status_text: status::STOPPED.into(),
+                    ..played()
+                },
+            ),
+            (
+                PlayerPhase::Failed,
+                AppSnapshot {
+                    is_error: true,
+                    status_text: "Can't connect".into(),
+                    ..played()
+                },
+            ),
+            // A recording waits for its station, between two tries
+            (
+                PlayerPhase::Reconnecting,
+                AppSnapshot {
+                    recording: Some(RecordingProgress {
+                        path: PathBuf::from("jazz.mp3"),
+                        duration: Duration::from_secs(90),
+                        bytes: 1,
+                    }),
+                    status_text: status::RECONNECTING.into(),
+                    ..played()
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_phase_follows_the_flags() {
+        for (phase, state) in states() {
+            assert_eq!(state.phase(), phase, "{}", state.status_text);
+        }
+    }
+
+    #[test]
+    fn rewording_the_status_keeps_the_phase() {
+        // Every status as some other wording: the phase is the same.
+        // Reconnecting is told by its waiting recording here.
+        for (phase, mut state) in states() {
+            state.status_text = format!("{} (reworded)", state.status_text).into();
+            assert_eq!(state.phase(), phase);
+        }
+        // Without a recording, a retry is known by the constant the
+        // controller sets, whatever it reads
+        let retrying = AppSnapshot {
+            play_seq: 1,
+            is_resolving: true,
+            status_text: status::RECONNECTING.into(),
+            ..Default::default()
+        };
+        assert_eq!(retrying.phase(), PlayerPhase::Reconnecting);
+    }
+
+    #[test]
+    fn loading_is_connecting_buffering_and_reconnecting() {
+        use PlayerPhase::*;
+        for phase in [Connecting, Buffering, Reconnecting] {
+            assert!(phase.is_loading() && phase.is_active(), "{phase:?}");
+        }
+        for phase in [Idle, Paused, Stopped, Failed] {
+            assert!(!phase.is_loading() && !phase.is_active(), "{phase:?}");
+        }
+        assert!(Playing.is_active() && !Playing.is_loading());
+    }
+
+    #[test]
+    fn a_stall_while_playing_is_still_playing() {
+        // "Waiting for data…" is shown as an error, with the station on
+        let stalled = AppSnapshot {
+            playback: PlaybackState::Playing,
+            is_error: true,
+            status_text: status::WAITING_FOR_DATA.into(),
+            ..Default::default()
+        };
+        assert_eq!(stalled.phase(), PlayerPhase::Playing);
     }
 }

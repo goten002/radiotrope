@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crossbeam_channel::{never, select, tick, Receiver, Sender};
+use crossbeam_channel::{at, never, select, tick, Receiver, Sender};
 
 use radiotrope::audio::{
     AudioAnalysis, AudioEngine, AudioEvent, EngineEvent, PlaybackState, RecordingFormat,
@@ -19,10 +19,14 @@ use radiotrope::stream::metadata::StreamMetadata;
 use radiotrope::stream::{StreamCancel, StreamResolver, StreamType};
 use radiotrope_app::data::levels::Levels;
 use radiotrope_app::data::recordings;
+use radiotrope_app::text::{self, status};
 
-use super::state::{AppCommand, AppSnapshot, RecordingNotice, RecordingProgress};
+use super::state::{AppCommand, AppSnapshot, NoticeKind, RecordingNotice, RecordingProgress};
 
 mod alarm_tone;
+pub mod fallback;
+pub mod fresh_streams;
+pub mod play_report;
 mod resume;
 mod scheduling;
 
@@ -43,9 +47,20 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(RESOLVE_TIMEOUT_SECS + 3);
 /// it about as often)
 const RECORDING_POLL: Duration = Duration::from_millis(200);
 
+/// How long a station stepped to (Next, Previous) is shown before it is
+/// connected to: stepping on within this time starts only the last one
+const STEP_SETTLE: Duration = Duration::from_millis(300);
+
 /// The status while the output device's driver is stuck in an open. Nothing
 /// plays until it returns, and if it never does only a restart helps.
-pub const OUTPUT_NOT_RESPONDING: &str = "Audio device not responding, restart if it stays";
+pub const OUTPUT_NOT_RESPONDING: &str =
+    "Audio device not responding. Restart Radiotrope if this continues.";
+
+/// The status of a station that plays nothing
+const NO_AUDIO: &str = "The station sends no audio";
+
+/// The error of a station whose threads the system didn't start
+const CANT_START: &str = "Can't start the station";
 
 pub struct AppController {
     cmd_rx: Receiver<AppCommand>,
@@ -79,6 +94,10 @@ pub struct AppController {
     schedule: Vec<radiotrope_app::data::schedule::Entry>,
     /// Where the entries are saved; `None` keeps them in memory (tests)
     schedule_path: Option<std::path::PathBuf>,
+    /// How each entry's last run went, saved with the entries
+    schedule_results: Vec<radiotrope_app::data::schedule::LastRun>,
+    /// The scheduled run the running recording was started for
+    recording_for: Option<scheduling::RunId>,
     /// The entry the schedule started, while it plays
     active: Option<scheduling::ActiveEntry>,
     sleep: Option<scheduling::SleepTimer>,
@@ -92,11 +111,48 @@ pub struct AppController {
     /// A recording kept open while its station, which failed, is started
     /// again
     resume: Option<resume::Resume>,
+    /// The station that was playing when its reader gave up (the network
+    /// was gone for too long), while it is started again and again
+    outage: Option<resume::Outage>,
+    /// The station stepped to and when it is connected to, while it is
+    /// only shown (see [`STEP_SETTLE`])
+    settling: Option<(std::time::Instant, String)>,
+    /// The time the outage's retries and a step's wait go by, when a test
+    /// sets it
+    #[cfg(test)]
+    fake_now: Option<std::time::Instant>,
     /// How loud the stations played were, for volume matching
     levels: Levels,
     /// The station whose loudness the engine is measuring
     level_url: Option<String>,
+    /// Counts a play in the directory (see [`play_report`])
+    play_reporter: Option<play_report::PlayReporter>,
+    /// The station started last, until it first plays: its play is
+    /// counted then, once, and not again for a reconnect or retry
+    unreported: Option<String>,
+    /// The current station's streams: the one tried or playing, and the
+    /// ones to fall back to (see [`fallback`])
+    streams: fallback::StreamList,
+    /// The backups that came with a Play or Step, until its station is
+    /// made the current one
+    new_backups: Option<Vec<String>>,
+    /// Asked for more streams when every one of a station's failed (see
+    /// [`fresh_streams`])
+    stream_finder: Option<fresh_streams::StreamFinder>,
+    /// The `play_seq` of the station it was last asked about: it is asked
+    /// once a start
+    stream_finder_asked: Option<u64>,
+    /// The backups of a station started by its address alone (a scheduled
+    /// entry): see [`fallback::favorite_backups`]
+    backups_of: Option<fallback::BackupsOf>,
+    /// Told the state after every change the controller makes (see
+    /// [`AppController::with_observer`])
+    observer: Option<StateObserver>,
 }
+
+/// Something that follows the player's state: called on the controller's
+/// thread, with the state locked, so it only copies what it needs
+pub type StateObserver = Box<dyn FnMut(&AppSnapshot) + Send>;
 
 impl AppController {
     pub fn new(
@@ -123,6 +179,8 @@ impl AppController {
             output_hang: None,
             schedule: Vec::new(),
             schedule_path: None,
+            schedule_results: Vec::new(),
+            recording_for: None,
             active: None,
             sleep: None,
             fade_in: None,
@@ -130,8 +188,38 @@ impl AppController {
             cover_source: None,
             engine_volume: None,
             resume: None,
+            outage: None,
+            settling: None,
+            #[cfg(test)]
+            fake_now: None,
             levels: Levels::default(),
             level_url: None,
+            play_reporter: None,
+            unreported: None,
+            streams: fallback::StreamList::default(),
+            new_backups: None,
+            stream_finder: None,
+            stream_finder_asked: None,
+            backups_of: None,
+            observer: None,
+        }
+    }
+
+    /// Tell `observer` the state once the controller starts and again each
+    /// time it has handled something (a command, an engine event, song
+    /// info, a tick of its own): every change the controller makes is
+    /// followed by a call, with no timer of the observer's own
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub fn with_observer(mut self, observer: StateObserver) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Show the observer the state as it is now
+    fn tell_observer(&mut self) {
+        if let Some(observer) = self.observer.as_mut() {
+            let state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            observer(&state);
         }
     }
 
@@ -166,7 +254,7 @@ impl AppController {
                 // nothing will play
                 eprintln!("Failed to initialize audio engine: {e}");
                 let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
-                state.status_text = format!("Error: {e}").into();
+                state.status_text = format!("Can't start audio: {e}").into();
                 state.is_error = true;
                 return;
             }
@@ -186,8 +274,13 @@ impl AppController {
         let mut recording = false;
         let mut scheduled = self.schedule_armed();
         let mut fading = false;
+        self.tell_observer();
         loop {
             let metadata = self.metadata_rx.clone().unwrap_or_else(never);
+            // Wakes when the station an outage stopped is due again
+            let outage_due = self.outage_due().map(at).unwrap_or_else(never);
+            // Wakes when the station stepped to is to be connected to
+            let step_due = self.step_due().map(at).unwrap_or_else(never);
             select! {
                 recv(commands) -> cmd => match cmd {
                     Ok(cmd) => {
@@ -210,7 +303,11 @@ impl AppController {
                 recv(if recording { &recording_tick } else { &no_tick }) -> _ => {}
                 recv(if scheduled { &schedule_tick } else { &no_tick }) -> _ => {}
                 recv(if fading { &fade_tick } else { &no_tick }) -> _ => {}
+                recv(outage_due) -> _ => {}
+                recv(step_due) -> _ => {}
             }
+            self.connect_settled();
+            self.retry_outage();
             if scheduled || self.schedule_armed() {
                 let now = chrono::Local::now();
                 self.run_schedule(now);
@@ -224,6 +321,7 @@ impl AppController {
                 self.retry_resume();
             }
             self.keep_hang_showing();
+            self.tell_observer();
         }
 
         // Finish any recording before the engine goes away
@@ -261,6 +359,7 @@ impl AppController {
 
             AppCommand::Play {
                 url,
+                backups,
                 name,
                 logo_url,
                 country,
@@ -268,13 +367,32 @@ impl AppController {
             } => {
                 // The schedule's entry is over: the user picked a station
                 self.release_schedule();
-                let seq = self.start_stream(&url, name, logo_url, country);
+                self.new_backups = Some(backups);
+                let seq = self.start_new(&url, name, logo_url, country);
                 if let Some(taken) = taken {
                     // An agent that stopped waiting has dropped its end
                     let _ = taken.send(seq);
                 }
             }
+
+            AppCommand::Step {
+                url,
+                backups,
+                name,
+                logo_url,
+                country,
+            } => {
+                // The schedule's entry is over: the user picked a station
+                self.release_schedule();
+                self.new_backups = Some(backups);
+                self.count_start(&url);
+                self.step_to(&url, name, logo_url, country);
+            }
+            AppCommand::MoreStreams { play_seq, streams } => {
+                self.take_more_streams(play_seq, streams);
+            }
             AppCommand::Stop => {
+                self.unreported = None;
                 self.stopped_by_user();
                 self.stop_playback();
             }
@@ -398,6 +516,15 @@ impl AppController {
                     .unwrap_or_else(|e| e.into_inner())
                     .hiss = level;
             }
+            AppCommand::SetCrackleFilter(level) => {
+                if let Some(engine) = &self.engine {
+                    engine.set_crackle(level);
+                }
+                self.shared_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .crackle = level;
+            }
             AppCommand::SetHumFilter(on) => {
                 if let Some(engine) = &self.engine {
                     engine.set_hum_filter(on);
@@ -465,6 +592,8 @@ impl AppController {
 
     /// Stop the station, and the recording of it
     fn stop_playback(&mut self) {
+        // Nothing starts it again
+        self.outage = None;
         // Before the engine stops measuring it
         self.remember_level();
         self.stop_recording();
@@ -480,7 +609,7 @@ impl AppController {
         state.is_connecting = false;
         let was_beeping = std::mem::take(&mut state.alarm_beep);
         state.playback = PlaybackState::Stopped;
-        state.status_text = "Stopped".into();
+        state.status_text = status::STOPPED.into();
         state.is_error = false;
         state.title.clear();
         state.artist.clear();
@@ -488,6 +617,107 @@ impl AppController {
         // The beep's volume floor is gone
         if was_beeping {
             self.apply_volume(&chrono::Local::now());
+        }
+    }
+
+    /// Find the backups of a station started by its address alone (see
+    /// [`fallback::favorite_backups`])
+    pub fn with_backups_of(mut self, backups_of: fallback::BackupsOf) -> Self {
+        self.backups_of = Some(backups_of);
+        self
+    }
+
+    /// The backups of the station at `url`, as far as is known
+    pub(super) fn backups_of(&self, url: &str) -> Vec<String> {
+        self.backups_of
+            .as_ref()
+            .map(|backups_of| backups_of(url))
+            .unwrap_or_default()
+    }
+
+    /// Ask `finder` for more streams when every one of a station's
+    /// failed (see [`fresh_streams`])
+    pub fn with_stream_finder(mut self, finder: fresh_streams::StreamFinder) -> Self {
+        self.stream_finder = Some(finder);
+        self
+    }
+
+    /// Every stream of the station failed before any played: the
+    /// directory may list others by now. The finder answers, if it finds
+    /// any, with [`AppCommand::MoreStreams`]; the failure shows meanwhile.
+    fn find_more_streams(&mut self) {
+        let Some(finder) = self.stream_finder.clone() else {
+            return;
+        };
+        if !self.streams.all_failed() {
+            return;
+        }
+        let play_seq = self
+            .shared_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .play_seq;
+        if self.stream_finder_asked.replace(play_seq) == Some(play_seq) {
+            return;
+        }
+        let tried = self.streams.urls().to_vec();
+        if let Some(url) = tried.first().cloned() {
+            finder(fresh_streams::FailedStation {
+                url,
+                tried,
+                play_seq,
+            });
+        }
+    }
+
+    /// The streams the directory lists now for the station that failed:
+    /// the ones it didn't have are tried, in order. Nothing happens when
+    /// the station was changed, stopped or started again meanwhile.
+    fn take_more_streams(&mut self, play_seq: u64, streams: Vec<String>) {
+        {
+            let state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.play_seq != play_seq || !state.is_error || state.is_resolving {
+                return;
+            }
+        }
+        if self.streams.extend_after_failure(streams) > 0 {
+            self.try_next_stream("every stream it had failed");
+        }
+    }
+
+    /// Count a play in the directory with `reporter` (see [`play_report`])
+    pub fn with_play_reporter(mut self, reporter: play_report::PlayReporter) -> Self {
+        self.play_reporter = Some(reporter);
+        self
+    }
+
+    /// A station is started anew (not reconnected, retried or kept for a
+    /// recording waiting for it): its play is counted once it plays
+    pub(super) fn count_start(&mut self, url: &str) {
+        self.unreported = (!self.resumes(url)).then(|| url.to_string());
+    }
+
+    /// [`Self::start_stream`] for a station started anew: its play is
+    /// counted once it plays
+    pub(super) fn start_new(
+        &mut self,
+        url: &str,
+        name: Option<String>,
+        logo_url: Option<String>,
+        country: Option<String>,
+    ) -> u64 {
+        self.count_start(url);
+        self.start_stream(url, name, logo_url, country)
+    }
+
+    /// The station started last first plays: its play is counted
+    fn report_play(&mut self, url: Option<String>) {
+        let Some(url) = url.filter(|url| self.unreported.as_deref() == Some(url.as_str())) else {
+            return;
+        };
+        self.unreported = None;
+        if let Some(reporter) = &self.play_reporter {
+            reporter(&url);
         }
     }
 
@@ -500,6 +730,8 @@ impl AppController {
         logo_url: Option<String>,
         country: Option<String>,
     ) -> u64 {
+        // A station picked takes over from one an outage stopped
+        self.outage = None;
         // Playing the station a recording waits for keeps the recording
         if self.resumes(url) {
             return self.resume_station_now();
@@ -509,13 +741,68 @@ impl AppController {
         self.open_stream(url, name, logo_url, country)
     }
 
-    /// Resolve the stream on a worker thread, then send the result back.
+    /// Step to a station (Next, Previous): it is the current one at once,
+    /// with the one before stopped, and is connected to [`STEP_SETTLE`]
+    /// later. A step, a Play or a Stop in between takes its place, so
+    /// stepping past stations connects to none of them.
+    /// Returns the station's `play_seq`.
+    fn step_to(
+        &mut self,
+        url: &str,
+        name: Option<String>,
+        logo_url: Option<String>,
+        country: Option<String>,
+    ) -> u64 {
+        self.outage = None;
+        // A recording waits for this very station: nothing to step past
+        if self.resumes(url) {
+            return self.resume_station_now();
+        }
+        self.stop_recording();
+        let seq = self.show_stream(url, name, logo_url, country);
+        self.settling = Some((self.now() + STEP_SETTLE, url.to_string()));
+        seq
+    }
+
+    /// When the station stepped to is connected to
+    fn step_due(&self) -> Option<std::time::Instant> {
+        self.settling.as_ref().map(|(due, _)| *due)
+    }
+
+    /// Connect to the station stepped to, once nothing took its place for
+    /// [`STEP_SETTLE`]
+    fn connect_settled(&mut self) {
+        let now = self.now();
+        if !self.step_due().is_some_and(|due| now >= due) {
+            return;
+        }
+        if self.settling.take().is_some() {
+            self.connect_current();
+        }
+    }
+
+    /// Make a station the current one and connect to it.
     /// Returns the station's `play_seq`. A running recording carries on
     /// with the new stream's audio.
+    fn open_stream(
+        &mut self,
+        url: &str,
+        name: Option<String>,
+        logo_url: Option<String>,
+        country: Option<String>,
+    ) -> u64 {
+        let seq = self.show_stream(url, name, logo_url, country);
+        self.connect_current();
+        seq
+    }
+
+    /// Make a station the current one, as connecting, with the one before
+    /// stopped: [`Self::connect`] then connects to it.
+    /// Returns the station's `play_seq`.
     ///
     /// Each call increments `resolve_generation`; stale results from earlier
     /// calls are discarded in `handle_stream_resolved`.
-    fn open_stream(
+    fn show_stream(
         &mut self,
         url: &str,
         name: Option<String>,
@@ -532,14 +819,20 @@ impl AppController {
 
         self.stream_failed = false;
 
-        let generation = self.resolve_generation;
-        let cancel = StreamCancel::new();
-        self.stream_cancel = Some(cancel.clone());
+        // A station picked comes with its streams, and starts with its
+        // default. One started again (a reconnect, a retry) keeps the
+        // streams it has and starts with the one that last played.
+        match self.new_backups.take() {
+            Some(backups) => self.streams = fallback::StreamList::new(url, backups),
+            None if self.streams.is_station(url) => self.streams.restart(),
+            None => self.streams = fallback::StreamList::new(url, Vec::new()),
+        }
 
-        let seq = {
+        {
             let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
             state.play_seq += 1;
             state.station_url = Some(url.to_string());
+            fallback::show(&self.streams, &mut state);
             state.station_name = name;
             state.station_logo_url = logo_url.filter(|logo| !logo.is_empty());
             state.station_country = country.filter(|country| !country.is_empty());
@@ -554,49 +847,116 @@ impl AppController {
             state.sample_rate = 0;
             state.channels = 0;
             state.bitrate = None;
-            state.status_text = "Resolving...".into();
+            state.status_text = status::CONNECTING.into();
             state.is_error = false;
             // The old station was stopped above. Its own Stopped is ignored
             // like the rest of its events.
             state.playback = PlaybackState::Stopped;
             state.play_seq
+        }
+    }
+
+    /// Connect to the current station's stream: its default, or the
+    /// backup whose turn it is
+    fn connect_current(&mut self) {
+        let url = self.streams.current().to_string();
+        self.connect(&url);
+    }
+
+    /// The stream being tried didn't connect: try the station's next one.
+    /// False when there is none (or the stream had played already), and
+    /// the failure is the station's.
+    fn try_next_stream(&mut self, error: &str) -> bool {
+        let failed = self.streams.current().to_string();
+        let Some(next) = self.streams.next_stream().map(str::to_string) else {
+            self.find_more_streams();
+            return false;
         };
+        eprintln!("Stream {failed} didn't connect ({error}); trying {next}");
+        // The failed stream's last words (its Stopped) change nothing
+        let handed_over = self.stream_id.is_some();
+        let settling = self.settling.take();
+        self.cancel_stream();
+        self.settling = settling;
+        // The engine lets go of a stream it was given
+        if let Some(engine) = self.engine.as_ref().filter(|_| handed_over) {
+            engine.stop();
+        }
+        self.metadata_rx = None;
+        self.stream_failed = false;
+        {
+            let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            fallback::show(&self.streams, &mut state);
+            state.is_resolving = true;
+            state.is_connecting = false;
+            state.codec_name.clear();
+            state.stream_type.clear();
+            state.sample_rate = 0;
+            state.channels = 0;
+            state.bitrate = None;
+            // Started again after an outage, it is still reconnecting
+            state.status_text = if self.outage.is_some() {
+                resume::RECONNECTING.into()
+            } else {
+                status::CONNECTING.into()
+            };
+            state.is_error = false;
+        }
+        self.connect(&next);
+        true
+    }
+
+    /// Resolve a stream of the current station on a worker thread, which
+    /// sends the result back
+    fn connect(&mut self, url: &str) {
+        let generation = self.resolve_generation;
+        let cancel = StreamCancel::new();
+        self.stream_cancel = Some(cancel.clone());
 
         let url: Arc<str> = Arc::from(url);
         let cmd_tx = self.cmd_tx.clone();
 
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("stream-resolve".into())
             .spawn(move || {
                 // Run the actual resolve on a nested thread so we can enforce a timeout
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 let url_inner = Arc::clone(&url);
                 let cancel_inner = cancel.clone();
-                std::thread::Builder::new()
+                let inner = std::thread::Builder::new()
                     .name("stream-resolve-inner".into())
                     .spawn(move || {
                         let result = StreamResolver::resolve_cancellable(&url_inner, &cancel_inner)
                             .map_err(|e| e.to_string());
                         let _ = tx.send(result);
-                    })
-                    .expect("Failed to spawn stream-resolve-inner thread");
+                    });
 
-                let result = match rx.recv_timeout(RESOLVE_TIMEOUT) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        // Stop the resolve, which would otherwise carry on
-                        cancel.cancel();
-                        Err(format!(
-                            "Stream resolution timed out after {}s for: {url}",
-                            RESOLVE_TIMEOUT.as_secs()
-                        ))
+                let result = match inner {
+                    Ok(_) => match rx.recv_timeout(RESOLVE_TIMEOUT) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // Stop the resolve, which would otherwise carry on
+                            cancel.cancel();
+                            Err(format!(
+                                "Stream resolution timed out after {}s for: {url}",
+                                RESOLVE_TIMEOUT.as_secs()
+                            ))
+                        }
+                    },
+                    // The system is out of threads: the station fails, the
+                    // player carries on
+                    Err(e) => {
+                        eprintln!("Can't start the stream-resolve-inner thread: {e}");
+                        Err(CANT_START.to_string())
                     }
                 };
 
                 let _ = cmd_tx.send(AppCommand::InternalStreamResolved { generation, result });
-            })
-            .expect("Failed to spawn stream-resolve thread");
-        seq
+            });
+        if let Err(e) = spawned {
+            eprintln!("Can't start the stream-resolve thread: {e}");
+            self.handle_stream_resolved(generation, Err(CANT_START.to_string()));
+        }
     }
 
     /// Stop the station being resolved or played, and make any resolve
@@ -607,6 +967,8 @@ impl AppController {
         }
         self.resolve_generation += 1;
         self.stream_id = None;
+        // A station stepped to and not connected to yet never is
+        self.settling = None;
     }
 
     /// Handle the resolved stream — start playback (or store error).
@@ -637,7 +999,12 @@ impl AppController {
                         StreamType::Hls => "HLS".to_string(),
                     };
                     state.bitrate = resolved.info.bitrate;
-                    state.status_text = "Connecting...".into();
+                    // Started again after an outage, it is still reconnecting
+                    state.status_text = if self.outage.is_some() {
+                        resume::RECONNECTING.into()
+                    } else {
+                        status::CONNECTING.into()
+                    };
                     state.is_error = false;
                     state.is_connecting = true;
                     state.station_url.clone().unwrap_or_default()
@@ -661,6 +1028,10 @@ impl AppController {
             }
             Err(e) => {
                 eprintln!("Stream resolution failed: {e}");
+                // The station's next stream may still connect
+                if self.try_next_stream(&e) {
+                    return;
+                }
                 {
                     let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
                     state.playback = PlaybackState::Stopped;
@@ -669,11 +1040,13 @@ impl AppController {
                     // error on the one played before (a favorite, say)
                     state.last_error = Some(e.clone());
                     state.is_resolving = false;
-                    state.status_text = format!("Error: {e}").into();
+                    state.status_text = text::playback_error(&e).into();
                     state.is_error = true;
                 }
                 // A recording waiting for the station tries again
                 self.resume_failed(&e);
+                // And so does a station an outage stopped
+                self.outage_try_failed();
             }
         }
     }
@@ -685,11 +1058,22 @@ impl AppController {
         if event.stream.is_some() && event.stream != self.stream_id {
             return;
         }
+        let about_station = event.stream.is_some();
         let event = event.event;
+
+        // A stream that fails before it plays gives way to the station's
+        // next one; the failure counts only when the last has failed too
+        match &event {
+            AudioEvent::Error(e) if about_station && self.try_next_stream(e) => return,
+            AudioEvent::NoAudioTimeout if about_station && self.try_next_stream(NO_AUDIO) => return,
+            _ => {}
+        }
 
         // The stream ended or failed: a recording waits for the station to
         // be started again, or keeps what was recorded
         self.recording_station_event(&event);
+        // The station's reader gave up: it is started again until it plays
+        self.outage_station_event(&event);
 
         // The output was gone so long that the station would play minutes
         // behind live: start it again, to catch up
@@ -706,7 +1090,10 @@ impl AppController {
                 })
             };
             if let Some((url, name, logo_url, country)) = station {
-                self.start_stream(&url, name, logo_url, country);
+                self.start_stream(&url, name.clone(), logo_url.clone(), country.clone());
+                // With the network still away (a laptop just woken), the
+                // start fails: it is tried again like after an outage
+                self.expect_outage(url, name, logo_url, country);
             }
             return;
         }
@@ -734,10 +1121,14 @@ impl AppController {
                 if state.bitrate.is_none() {
                     state.bitrate = codec_info.bitrate;
                 }
-                state.status_text = "Playing".into();
+                state.status_text = status::PLAYING.into();
                 state.is_error = false;
                 self.stream_failed = false;
+                // This is the stream a reconnect starts with
+                self.streams.played();
+                let url = state.station_url.clone();
                 drop(state);
+                self.report_play(url);
                 // An alarm's fade starts once it is heard
                 self.entry_station_plays();
                 self.apply_volume(&chrono::Local::now());
@@ -745,61 +1136,78 @@ impl AppController {
             // AAC and AAC+, or a chained Ogg stream's next codec
             AudioEvent::CodecChanged(codec_info) => {
                 state.codec_name = codec_info.codec_name;
+                // Measured as the station plays, when it gave none (or,
+                // for HLS, only a guess from its playlist)
+                if codec_info.bitrate.is_some() {
+                    state.bitrate = codec_info.bitrate;
+                }
             }
             AudioEvent::Stopped => {
                 state.playback = PlaybackState::Stopped;
                 state.is_connecting = false;
                 // A stream that failed stops with its error still showing
                 if !std::mem::take(&mut self.stream_failed) {
-                    state.status_text = "Stopped".into();
+                    state.status_text = status::STOPPED.into();
                     state.is_error = false;
                 }
-                // A recording that waits for the station says so
-                if self.resume.is_some() {
+                // A recording that waits for the station says so, and a
+                // station that is started again after an outage
+                if self.resume.is_some() || self.outage.is_some() {
                     state.status_text = resume::RECONNECTING.into();
                     state.is_error = false;
+                }
+                // Not heard yet, and on its way: a phone shows it starting
+                if self.outage.is_some() {
+                    state.is_connecting = true;
                 }
             }
             AudioEvent::Paused => {
                 state.playback = PlaybackState::Paused;
                 state.is_connecting = false;
-                state.status_text = "Paused".into();
+                state.status_text = status::PAUSED.into();
                 state.is_error = false;
                 self.stream_failed = false;
             }
             AudioEvent::Resumed => {
                 state.playback = PlaybackState::Playing;
-                state.status_text = "Playing".into();
+                state.status_text = status::PLAYING.into();
                 state.is_error = false;
                 self.stream_failed = false;
             }
             AudioEvent::Error(ref e) => {
                 eprintln!("Engine error: {e}");
                 state.last_error = Some(e.clone());
-                state.status_text = format!("Error: {e}").into();
+                state.status_text = text::playback_error(e).into();
                 state.is_error = true;
                 state.is_connecting = false;
                 self.stream_failed = true;
+                // The error is for agents and the log: the station is
+                // started again
+                if self.outage.is_some() {
+                    state.status_text = resume::RECONNECTING.into();
+                    state.is_error = false;
+                    state.is_connecting = true;
+                }
             }
             AudioEvent::Buffering(pct) => {
                 state.status_text = if pct < 100 {
                     format!("Buffering {}%", pct).into()
                 } else {
-                    "Playing".into()
+                    status::PLAYING.into()
                 };
                 state.is_error = false;
             }
             AudioEvent::StreamStalled => {
-                state.status_text = "Stalled".into();
+                state.status_text = status::WAITING_FOR_DATA.into();
                 state.is_error = true;
             }
             AudioEvent::StreamRecovered => {
-                state.status_text = "Playing".into();
+                state.status_text = status::PLAYING.into();
                 state.is_error = false;
             }
             AudioEvent::OutputLost => {
                 // The station stays loaded, and so does a recording
-                state.status_text = "Audio output lost, waiting for a device".into();
+                state.status_text = "Audio output lost. Waiting for a device\u{2026}".into();
                 state.is_error = true;
             }
             AudioEvent::OutputNotResponding => {
@@ -821,29 +1229,35 @@ impl AppController {
             }
             AudioEvent::OutputRestored => {
                 state.status_text = match state.playback {
-                    PlaybackState::Playing => "Playing",
-                    PlaybackState::Paused => "Paused",
-                    PlaybackState::Stopped => "Stopped",
+                    PlaybackState::Playing => status::PLAYING,
+                    PlaybackState::Paused => status::PAUSED,
+                    PlaybackState::Stopped => status::STOPPED,
                 }
                 .into();
                 state.is_error = false;
             }
             AudioEvent::ProbeTimeout => {
-                state.status_text = "Probe timeout".into();
+                state.status_text = "Station not responding".into();
                 state.is_error = true;
             }
             AudioEvent::NoAudioTimeout => {
-                state.status_text = "No audio".into();
+                state.status_text = NO_AUDIO.into();
                 state.is_error = true;
                 state.is_connecting = false;
                 self.stream_failed = true;
+                if self.outage.is_some() {
+                    state.status_text = resume::RECONNECTING.into();
+                    state.is_error = false;
+                    state.is_connecting = true;
+                }
             }
             // Handled above
             AudioEvent::FellBehind => {}
         }
     }
 
-    /// Start recording the playing station into `folder`.
+    /// Start recording the playing station into `folder`, and say so
+    /// when it can't be
     fn start_recording(
         &mut self,
         folder: &Path,
@@ -852,10 +1266,28 @@ impl AppController {
         with_eq: bool,
         cover: Option<Vec<u8>>,
     ) {
-        let Some(engine) = &self.engine else { return };
+        if let Err(e) = self.try_start_recording(folder, format, bitrate, with_eq, cover) {
+            self.notify(&e, NoticeKind::Error);
+        }
+    }
+
+    /// Start recording the playing station into `folder`, or say why not
+    /// (a sentence for the user). Nothing to do is fine: no audio engine
+    /// yet, or a recording already running.
+    fn try_start_recording(
+        &mut self,
+        folder: &Path,
+        format: RecordingFormat,
+        bitrate: Option<u32>,
+        with_eq: bool,
+        cover: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
         let recorder = engine.recorder();
         if recorder.is_recording() {
-            return;
+            return Ok(());
         }
 
         let (station, url, playing, station_kbps) = {
@@ -868,14 +1300,9 @@ impl AppController {
             )
         };
         if !playing {
-            self.notify("Start a station before recording", true);
-            return;
+            return Err("Start a station before recording".into());
         }
-
-        if let Err(e) = recordings::prepare_dir(folder) {
-            self.notify(&format!("Recording folder not available. {e}"), true);
-            return;
-        }
+        recordings::prepare_dir(folder)?;
 
         let now = chrono::Local::now();
         let path = recordings::new_file_path(folder, &station, now, format.extension());
@@ -910,8 +1337,9 @@ impl AppController {
                     duration: Duration::ZERO,
                     bytes: 0,
                 });
+                Ok(())
             }
-            Err(e) => self.notify(&format!("Could not start recording: {e}"), true),
+            Err(e) => Err(format!("Can't start recording: {e}")),
         }
     }
 
@@ -969,19 +1397,22 @@ impl AppController {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         match &status.error {
-            Some(e) => self.notify(&format!("Recording stopped: {e}. Saved {name}"), true),
-            None => self.notify(&format!("Saved {name}"), false),
+            Some(e) => self.notify(
+                &format!("Recording stopped: {e}. Saved {name}"),
+                NoticeKind::Error,
+            ),
+            None => self.notify(&format!("Saved {name}"), NoticeKind::Saved),
         }
+        // A scheduled recording: its entry's row says how it went
+        self.scheduled_recording_finished(status);
     }
 
-    fn notify(&mut self, text: &str, is_error: bool) {
+    /// Tell the user `text` under the station. The kind says what it is
+    /// about: its icon, what a click does, and whether it stays until closed.
+    fn notify(&mut self, text: &str, kind: NoticeKind) {
         self.notice_seq += 1;
         let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
-        state.recording_notice = Some(RecordingNotice {
-            seq: self.notice_seq,
-            text: text.to_string(),
-            is_error,
-        });
+        state.recording_notice = Some(RecordingNotice::new(self.notice_seq, text, kind));
     }
 
     /// Show the station's song info: `meta`, or a newer one already waiting
@@ -1230,6 +1661,7 @@ mod tests {
                 match_volume: false,
                 match_level: "loud".into(),
                 hiss_reducer: "strong".into(),
+                crackle_filter: "light".into(),
                 hum_filter: false,
                 rumble_filter: false,
                 smooth_switching: false,
@@ -1242,6 +1674,7 @@ mod tests {
             assert!(!s.match_volume);
             assert_eq!(s.level_target, radiotrope::audio::LevelTarget::Loud);
             assert_eq!(s.hiss, radiotrope::audio::HissLevel::Strong);
+            assert_eq!(s.crackle, radiotrope::audio::CrackleLevel::Light);
             assert!(!s.hum_filter && !s.rumble_filter && !s.smooth_switching);
         }
 
@@ -1287,6 +1720,7 @@ mod tests {
             // The window starts one first: it asks for nothing back
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                backups: Vec::new(),
                 name: None,
                 logo_url: None,
                 country: None,
@@ -1295,6 +1729,7 @@ mod tests {
             let (taken, mut seq) = tokio::sync::oneshot::channel();
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                backups: Vec::new(),
                 name: Some("Agent FM".into()),
                 logo_url: None,
                 country: None,
@@ -1311,6 +1746,7 @@ mod tests {
             let (mut controller, state) = controller();
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                backups: Vec::new(),
                 name: Some("Silent FM".into()),
                 logo_url: Some("http://silent.test/logo.png".into()),
                 country: Some("Greece".into()),
@@ -1327,6 +1763,7 @@ mod tests {
             // The next station without one doesn't keep it
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                backups: Vec::new(),
                 name: None,
                 logo_url: None,
                 country: Some(String::new()),
@@ -1402,6 +1839,123 @@ mod tests {
             // The engine ends it after its fade-out, not the stop
             controller.cancel_stream();
             assert!(!cancel.is_cancelled());
+            controller.handle_command(AppCommand::Stop);
+        }
+
+        /// A step to `url`, as the N and P keys send it
+        fn step(controller: &mut AppController, url: &str, name: &str) {
+            controller.handle_command(AppCommand::Step {
+                url: url.into(),
+                backups: Vec::new(),
+                name: Some(name.into()),
+                logo_url: None,
+                country: None,
+            });
+        }
+
+        /// A controller whose clock a test moves, and that clock
+        fn stepping() -> (AppController, Arc<Mutex<AppSnapshot>>, std::time::Instant) {
+            let (mut controller, state) = controller();
+            let now = std::time::Instant::now();
+            controller.fake_now = Some(now);
+            (controller, state, now)
+        }
+
+        /// `ms` later: what is due by then is done
+        fn later(controller: &mut AppController, ms: u64) {
+            controller.fake_now = Some(controller.fake_now.unwrap() + Duration::from_millis(ms));
+            controller.connect_settled();
+        }
+
+        #[test]
+        fn stepping_three_times_starts_only_the_last_station() {
+            let (mut controller, state, _) = stepping();
+            controller.stream_id = Some(StreamId(1));
+            controller.handle_engine_event(on(1, playing()));
+            let station = silent_station();
+
+            step(&mut controller, "http://first.test/live", "First");
+            // It is the current station at once, with the old one stopped,
+            // and nothing is connected to yet
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.station_name.as_deref(), Some("First"));
+                assert_eq!(state.playback, PlaybackState::Stopped);
+                assert!(state.is_resolving);
+                assert_eq!(state.status_text, "Connecting…");
+            }
+            assert_eq!(controller.stream_id, None);
+            assert!(controller.stream_cancel.is_none());
+
+            later(&mut controller, 100);
+            step(&mut controller, "http://second.test/live", "Second");
+            later(&mut controller, 100);
+            step(&mut controller, &station, "Third");
+            // Each step waits its own time: the first two are long past
+            later(&mut controller, 299);
+            assert!(controller.stream_cancel.is_none());
+            assert!(controller.cmd_rx.is_empty(), "a skipped station started");
+
+            later(&mut controller, 1);
+            assert!(controller.stream_cancel.is_some(), "the last one starts");
+            assert_eq!(controller.step_due(), None);
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.station_name.as_deref(), Some("Third"));
+                assert_eq!(state.station_url.as_deref(), Some(station.as_str()));
+                assert!(state.is_resolving);
+                // Three steps, three stations: the window counts on it
+                assert_eq!(state.play_seq, 3);
+            }
+            // Only the third was resolved: nothing else comes back
+            controller.handle_command(AppCommand::Stop);
+            let resolved = cancelled_resolve(&controller);
+            assert!(controller.cmd_rx.is_empty());
+            controller.handle_command(resolved);
+            assert_eq!(state.lock().unwrap().status_text, "Stopped");
+        }
+
+        #[test]
+        fn a_stop_before_a_step_connects_starts_nothing() {
+            let (mut controller, state, _) = stepping();
+            step(&mut controller, &silent_station(), "Silent FM");
+            assert!(controller.step_due().is_some());
+
+            controller.handle_command(AppCommand::Stop);
+            assert_eq!(controller.step_due(), None);
+            later(&mut controller, 1_000);
+            assert!(controller.stream_cancel.is_none());
+            assert!(controller.cmd_rx.is_empty(), "the station started");
+            let state = state.lock().unwrap();
+            assert!(!state.is_resolving);
+            assert_eq!(state.status_text, "Stopped");
+            assert_eq!(state.station_name.as_deref(), Some("Silent FM"));
+        }
+
+        #[test]
+        fn a_play_takes_the_place_of_a_step_still_waiting() {
+            let (mut controller, state, _) = stepping();
+            step(&mut controller, "http://skipped.test/live", "Skipped");
+            // A station clicked starts at once
+            controller.start_stream(&silent_station(), Some("Clicked".into()), None, None);
+            assert_eq!(controller.step_due(), None);
+            let clicked = controller.stream_cancel.clone().unwrap();
+            later(&mut controller, 1_000);
+            assert!(!clicked.is_cancelled());
+            assert_eq!(
+                state.lock().unwrap().station_name.as_deref(),
+                Some("Clicked")
+            );
+            controller.handle_command(AppCommand::Stop);
+        }
+
+        #[test]
+        fn a_step_cancels_the_station_still_connecting() {
+            let (mut controller, _state, _) = stepping();
+            controller.start_stream(&silent_station(), Some("First".into()), None, None);
+            let first = controller.stream_cancel.clone().unwrap();
+            step(&mut controller, "http://second.test/live", "Second");
+            assert!(first.is_cancelled());
             controller.handle_command(AppCommand::Stop);
         }
 
@@ -1504,7 +2058,7 @@ mod tests {
         controller.handle_engine_event(device(AudioEvent::OutputResponding));
         let state = state.lock().unwrap();
         assert!(!state.is_error);
-        assert_eq!(state.status_text, "Resolving...");
+        assert_eq!(state.status_text, status::CONNECTING);
         assert_eq!(state.last_error, None);
     }
 
@@ -1519,10 +2073,10 @@ mod tests {
     #[test]
     fn a_failed_stream_stops_with_its_error_showing() {
         let (mut controller, state) = controller_playing();
-        // What the engine sends when a station goes down for good
+        // What the engine sends when a station's audio can't be read
         controller.handle_engine_event(on(
             1,
-            AudioEvent::Error("Stream error: No audio for 2 min: HTTP 404 Not Found".into()),
+            AudioEvent::Error("Stream error: HTTP 404 Not Found".into()),
         ));
         controller.handle_engine_event(on(1, AudioEvent::Stopped));
 
@@ -1555,6 +2109,31 @@ mod tests {
     }
 
     #[test]
+    fn the_bitrate_measured_while_playing_is_shown() {
+        let (mut controller, state) = controller_playing();
+        state.lock().unwrap().bitrate = None;
+        let info = |kbps| radiotrope::audio::CodecInfo {
+            codec_name: "MP3".into(),
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: None,
+            bitrate: Some(kbps),
+        };
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(info(96))));
+        assert_eq!(state.lock().unwrap().bitrate, Some(96));
+
+        // A codec change that carries no bitrate keeps it
+        let mut renamed = info(0);
+        renamed.bitrate = None;
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(renamed)));
+        assert_eq!(state.lock().unwrap().bitrate, Some(96));
+
+        // An HLS playlist's guess is replaced by the measurement
+        controller.handle_engine_event(on(1, AudioEvent::CodecChanged(info(32))));
+        assert_eq!(state.lock().unwrap().bitrate, Some(32));
+    }
+
+    #[test]
     fn no_audio_stays_showing_after_the_stop() {
         let (mut controller, state) = controller_playing();
         controller.handle_engine_event(on(1, AudioEvent::NoAudioTimeout));
@@ -1563,7 +2142,7 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.playback, PlaybackState::Stopped);
         assert!(state.is_error);
-        assert_eq!(state.status_text, "No audio");
+        assert_eq!(state.status_text, NO_AUDIO);
     }
 
     /// What `start_stream` does while the next station resolves
@@ -1572,7 +2151,7 @@ mod tests {
         let mut state = state.lock().unwrap();
         state.is_resolving = true;
         state.is_connecting = false;
-        state.status_text = "Resolving...".into();
+        state.status_text = status::CONNECTING.into();
         state.is_error = false;
         state.playback = PlaybackState::Stopped;
     }
@@ -1583,7 +2162,318 @@ mod tests {
         let mut state = state.lock().unwrap();
         state.is_resolving = false;
         state.is_connecting = true;
-        state.status_text = "Connecting...".into();
+        state.status_text = status::CONNECTING.into();
+    }
+
+    mod stream_fallback {
+        use super::*;
+
+        // Nothing listens at these, so a resolve fails at once
+        const DEFAULT: &str = "http://127.0.0.1:1/default.mp3";
+        const SECOND: &str = "http://127.0.0.1:1/second.mp3";
+        const THIRD: &str = "http://127.0.0.1:1/third.mp3";
+
+        /// Play a station with three streams
+        fn play(controller: &mut AppController) {
+            controller.handle_command(AppCommand::Play {
+                url: DEFAULT.into(),
+                backups: vec![SECOND.into(), THIRD.into()],
+                name: Some("Three Streams FM".into()),
+                logo_url: None,
+                country: None,
+                taken: None,
+            });
+        }
+
+        /// Take up the result of the resolve under way, which fails
+        fn resolve_fails(controller: &mut AppController) {
+            let resolved = controller
+                .cmd_rx
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the resolve must fail");
+            assert!(matches!(
+                resolved,
+                AppCommand::InternalStreamResolved { result: Err(_), .. }
+            ));
+            controller.handle_command(resolved);
+        }
+
+        /// (the stream tried, its place, how many, resolving, failed)
+        fn tried(state: &Arc<Mutex<AppSnapshot>>) -> (String, usize, usize, bool, bool) {
+            let state = state.lock().unwrap();
+            assert_eq!(
+                state.station_url.as_deref(),
+                Some(DEFAULT),
+                "the station is known by its default stream, whichever is tried"
+            );
+            (
+                state.stream_url.clone().unwrap_or_default(),
+                state.stream_index,
+                state.stream_count,
+                state.is_resolving,
+                state.is_error,
+            )
+        }
+
+        #[test]
+        fn streams_that_dont_resolve_are_tried_in_order_before_the_error_shows() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            let seq = state.lock().unwrap().play_seq;
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, true, false));
+
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (SECOND.into(), 1, 3, true, false));
+            assert_eq!(state.lock().unwrap().status_text, status::CONNECTING);
+            assert_eq!(state.lock().unwrap().last_error, None);
+
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, true, false));
+
+            // The last one fails too: now the station has failed
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, false, true));
+            let state = state.lock().unwrap();
+            assert!(state.last_error.is_some());
+            assert_eq!(state.playback, PlaybackState::Stopped);
+            assert_eq!(state.play_seq, seq, "one station, started once");
+            assert_eq!(state.station_name.as_deref(), Some("Three Streams FM"));
+        }
+
+        #[test]
+        fn a_stream_the_engine_cant_play_gives_way_to_the_next() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            // The default resolved and was handed to the engine, which
+            // finds nothing it can play
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(on(1, AudioEvent::Error("Probe failed".into())));
+            assert_eq!(tried(&state), (SECOND.into(), 1, 3, true, false));
+            // Its Stopped is an earlier stream's last word
+            controller.handle_engine_event(on(1, AudioEvent::Stopped));
+            assert_eq!(tried(&state), (SECOND.into(), 1, 3, true, false));
+            assert_eq!(state.lock().unwrap().status_text, status::CONNECTING);
+
+            // The second sends no audio
+            connecting(&mut controller, &state, 2);
+            controller.handle_engine_event(on(2, AudioEvent::NoAudioTimeout));
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, true, false));
+
+            // The third plays
+            connecting(&mut controller, &state, 3);
+            controller.handle_engine_event(on(3, playing()));
+            let state = state.lock().unwrap();
+            assert_eq!(state.playback, PlaybackState::Playing);
+            assert_eq!(state.stream_url.as_deref(), Some(THIRD));
+            assert_eq!((state.stream_index, state.stream_count), (2, 3));
+            assert!(!state.is_error);
+        }
+
+        /// A controller whose finder notes what it is asked
+        /// What a test's finder was asked
+        type Asked = Arc<Mutex<Vec<fresh_streams::FailedStation>>>;
+
+        fn with_finder() -> (AppController, Arc<Mutex<AppSnapshot>>, Asked) {
+            let (controller, state) = controller();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let noted = asked.clone();
+            let controller = controller.with_stream_finder(Arc::new(
+                move |failed: fresh_streams::FailedStation| noted.lock().unwrap().push(failed),
+            ));
+            (controller, state, asked)
+        }
+
+        const FOURTH: &str = "http://127.0.0.1:1/fourth.mp3";
+
+        #[test]
+        fn a_station_whose_streams_all_failed_tries_the_ones_the_directory_lists_now() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            resolve_fails(&mut controller);
+            // Streams left to try: the directory isn't asked yet
+            assert!(asked.lock().unwrap().is_empty());
+            resolve_fails(&mut controller);
+            resolve_fails(&mut controller);
+            // The station failed, and shows it while the directory is asked
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, false, true));
+            let failed = asked.lock().unwrap().pop().expect("the finder was asked");
+            assert!(asked.lock().unwrap().is_empty(), "asked once");
+            assert_eq!(failed.url, DEFAULT);
+            assert_eq!(failed.tried, [DEFAULT, SECOND, THIRD]);
+            assert_eq!(failed.play_seq, state.lock().unwrap().play_seq);
+
+            // The directory lists a stream the station didn't have
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![SECOND.into(), FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, true, false));
+            // It plays
+            let _ = controller.cmd_rx.recv_timeout(Duration::from_secs(20));
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(on(1, playing()));
+            let state = state.lock().unwrap();
+            assert_eq!(state.playback, PlaybackState::Playing);
+            assert_eq!(state.stream_url.as_deref(), Some(FOURTH));
+            assert_eq!(state.station_url.as_deref(), Some(DEFAULT));
+        }
+
+        #[test]
+        fn a_new_stream_that_fails_too_is_the_stations_failure_and_isnt_asked_about_again() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            for _ in 0..3 {
+                resolve_fails(&mut controller);
+            }
+            let failed = asked.lock().unwrap().pop().unwrap();
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, false, true));
+            assert!(asked.lock().unwrap().is_empty(), "once a start");
+            // Nothing new the second time: the failure stays
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (FOURTH.into(), 3, 4, false, true));
+        }
+
+        #[test]
+        fn streams_found_for_a_station_stopped_or_changed_meanwhile_are_dropped() {
+            let (mut controller, state, asked) = with_finder();
+            play(&mut controller);
+            for _ in 0..3 {
+                resolve_fails(&mut controller);
+            }
+            let failed = asked.lock().unwrap().pop().unwrap();
+
+            // Stopped by the user
+            controller.handle_command(AppCommand::Stop);
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            {
+                let state = state.lock().unwrap();
+                assert!(!state.is_resolving);
+                assert_eq!(state.playback, PlaybackState::Stopped);
+                assert_eq!(state.stream_count, 3);
+            }
+
+            // Picked again: a late answer about the earlier start is not
+            // this one's
+            play(&mut controller);
+            controller.handle_command(AppCommand::MoreStreams {
+                play_seq: failed.play_seq,
+                streams: vec![FOURTH.into()],
+            });
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, true, false));
+            controller.handle_command(AppCommand::Stop);
+        }
+
+        #[test]
+        fn a_stream_that_played_fails_as_the_station_not_to_the_next_stream() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(on(1, playing()));
+
+            controller.handle_engine_event(on(
+                1,
+                AudioEvent::Error("Stream error: HTTP 404 Not Found".into()),
+            ));
+            controller.handle_engine_event(on(1, AudioEvent::Stopped));
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, false, true));
+        }
+
+        #[test]
+        fn a_device_error_isnt_the_streams_failure() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(device(AudioEvent::Error("No device".into())));
+            assert_eq!(state.lock().unwrap().stream_url.as_deref(), Some(DEFAULT));
+        }
+
+        #[test]
+        fn a_station_started_again_begins_with_the_stream_that_last_played() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            resolve_fails(&mut controller);
+            // The second stream plays (its resolve here fails; the test
+            // stands in for the engine)
+            let _ = controller.cmd_rx.recv_timeout(Duration::from_secs(20));
+            connecting(&mut controller, &state, 1);
+            controller.handle_engine_event(on(1, playing()));
+            assert_eq!(state.lock().unwrap().stream_url.as_deref(), Some(SECOND));
+
+            // A reconnect (an outage's retry, a recording that waits)
+            controller.start_stream(DEFAULT, None, None, None);
+            assert_eq!(tried(&state), (SECOND.into(), 1, 3, true, false));
+            // And from there the others get their turn again
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (THIRD.into(), 2, 3, true, false));
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, true, false));
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, false, true));
+
+            // Picked again by the user: from its default
+            play(&mut controller);
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 3, true, false));
+            controller.handle_command(AppCommand::Stop);
+        }
+
+        #[test]
+        fn another_station_started_without_streams_has_only_its_own() {
+            let (mut controller, state) = controller();
+            play(&mut controller);
+            // The schedule starts a station: just its address
+            let other = "http://127.0.0.1:1/other.mp3";
+            controller.start_new(other, None, None, None);
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(state.stream_url.as_deref(), Some(other));
+                assert_eq!((state.stream_index, state.stream_count), (0, 1));
+            }
+            // The first station's resolve is stale; the other's fails
+            loop {
+                let resolved = controller
+                    .cmd_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the resolve must fail");
+                controller.handle_command(resolved);
+                if !state.lock().unwrap().is_resolving {
+                    break;
+                }
+            }
+            let state = state.lock().unwrap();
+            assert!(state.is_error);
+            assert_eq!(state.stream_url.as_deref(), Some(other));
+        }
+
+        #[test]
+        fn a_step_connects_to_the_default_and_falls_back_like_a_play() {
+            let (mut controller, state) = controller();
+            controller.fake_now = Some(std::time::Instant::now());
+            controller.handle_command(AppCommand::Step {
+                url: DEFAULT.into(),
+                backups: vec![SECOND.into()],
+                name: None,
+                logo_url: None,
+                country: None,
+            });
+            assert_eq!(tried(&state), (DEFAULT.into(), 0, 2, true, false));
+            controller.fake_now = controller.fake_now.map(|now| now + STEP_SETTLE);
+            controller.connect_settled();
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (SECOND.into(), 1, 2, true, false));
+            resolve_fails(&mut controller);
+            assert_eq!(tried(&state), (SECOND.into(), 1, 2, false, true));
+        }
     }
 
     #[test]
@@ -1593,7 +2483,7 @@ mod tests {
         resolving(&mut controller, &state);
         controller.handle_engine_event(on(1, AudioEvent::Stopped));
         assert_eq!(state.lock().unwrap().playback, PlaybackState::Stopped);
-        assert_eq!(state.lock().unwrap().status_text, "Resolving...");
+        assert_eq!(state.lock().unwrap().status_text, status::CONNECTING);
 
         // The new station fails to start
         connecting(&mut controller, &state, 2);
@@ -1602,7 +2492,11 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.playback, PlaybackState::Stopped);
         assert!(state.is_error);
-        assert!(state.status_text.contains("Probe failed"));
+        assert!(
+            state.status_text.contains("probe failed"),
+            "{}",
+            state.status_text
+        );
     }
 
     #[test]
@@ -1639,7 +2533,7 @@ mod tests {
         }
         {
             let state = state.lock().unwrap();
-            assert_eq!(state.status_text, "Resolving...");
+            assert_eq!(state.status_text, status::CONNECTING);
             assert!(!state.is_error);
             assert_eq!(state.playback, PlaybackState::Stopped);
         }
@@ -1665,7 +2559,7 @@ mod tests {
         controller.handle_engine_event(on(1, AudioEvent::Stopped));
         {
             let state = state.lock().unwrap();
-            assert_eq!(state.status_text, "Connecting...");
+            assert_eq!(state.status_text, status::CONNECTING);
             assert!(!state.is_error);
         }
 
@@ -1683,7 +2577,7 @@ mod tests {
         {
             let state = state.lock().unwrap();
             assert!(state.is_error);
-            assert!(state.status_text.contains("waiting for a device"));
+            assert!(state.status_text.contains("Waiting for a device"));
         }
         controller.handle_engine_event(device(AudioEvent::OutputRestored));
         let state = state.lock().unwrap();
@@ -1712,7 +2606,7 @@ mod tests {
         {
             let state = state.lock().unwrap();
             assert!(state.is_resolving);
-            assert_eq!(state.status_text, "Resolving...");
+            assert_eq!(state.status_text, status::CONNECTING);
             assert!(!state.is_error);
             assert_eq!(state.play_seq, play_seq + 1);
             assert_eq!(

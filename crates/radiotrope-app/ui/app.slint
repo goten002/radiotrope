@@ -3,17 +3,17 @@ import { KeyboardShortcutsDialog } from "dialogs/keyboard-shortcuts.slint";
 export { DesktopShortcuts, ShortcutAction, ShortcutRow } from "shortcuts.slint";
 import "fonts/Inter/static/Inter_18pt-Regular.ttf";
 import "fonts/Inter/static/Inter_18pt-SemiBold.ttf";
-import { MenuBar } from "menu-bar.slint";
+import { MenuBar, ConnectedPhone, PhonesBubble } from "menu-bar.slint";
 import { Playback } from "playback.slint";
-import { Favorites, FavoriteStation } from "favorites.slint";
+import { Favorites, FavoriteStation, StationStream, FavoritesFind } from "favorites.slint";
 import { Controls } from "controls.slint";
-import { Theme, Defaults } from "defaults.slint";
+import { Theme, Defaults, ViewOptions } from "defaults.slint";
 import { NetworkStreamDialog } from "dialogs/network-stream.slint";
 import { ImportFavoritesDialog } from "dialogs/import-favorites.slint";
-import { StatisticsDialog } from "dialogs/statistics.slint";
+import { StatisticsDialog, StatsData, StreamHealth } from "dialogs/statistics.slint";
 import { StationBrowserDialog, BrowseStation } from "dialogs/station-browser.slint";
-import { FilterPickerDialog, FilterEntry } from "dialogs/filter-picker.slint";
-import { EditFavoriteDialog } from "dialogs/edit-favorite.slint";
+import { FilterEntry } from "filter-dropdown.slint";
+import { EditFavoriteDialog, StreamEdit } from "dialogs/edit-favorite.slint";
 import { RecordingSettingsDialog } from "dialogs/recording.slint";
 import { AgentsDialog } from "dialogs/agents.slint";
 import { RemoteControlDialog, PairingCodeDialog, PairingQrDialog, RemoteDevice } from "dialogs/remote-control.slint";
@@ -23,13 +23,38 @@ import { EqualizerDialog, EqPresetGroup } from "dialogs/equalizer.slint";
 import { FiltersDialog } from "dialogs/filters.slint";
 import { AccentColorDialog } from "dialogs/accent-color.slint";
 import { WifiSettingsDialog, WifiNetworkEntry, Platform } from "@platform/wifi.slint";
+import { PlatformWindow, NativeMenu } from "@platform/window.slint";
 import { AboutDialog, AboutInfo } from "dialogs/about.slint";
-import { TextUtil, AgentsBubble, AgentRow, ListenersBubble, Motion } from "components.slint";
-import { VizData, VizStyle } from "visualization.slint";
-export { AboutInfo, Defaults, TextUtil, VizData, VizStyle, BrowseStation, FilterEntry, FavoriteStation, WifiNetworkEntry, AgentRow, EqPresetGroup, ScheduleRow, ScheduleDraft, RemoteDevice }
+import { Updates } from "updates.slint";
+import { QuitDialog } from "dialogs/quit.slint";
+import { ReportPlaysDialog } from "dialogs/report-plays.slint";
+import { TextUtil, AgentsBubble, AgentRow, Motion, FocusMode } from "components.slint";
+import { KeyboardSize } from "virtual-keyboard.slint";
+import { VizData, VizStyle, VizHint } from "visualization.slint";
+export { FavoritesFind, StreamEdit }
+export { HexColor } from "dialogs/accent-color.slint";
+export { Platform, NativeMenu, FocusMode }
+export { AboutInfo, Updates, StatsData, StreamHealth, Defaults, ViewOptions, TextUtil, VizData, VizStyle, BrowseStation, FilterEntry, FavoriteStation, StationStream, WifiNetworkEntry, AgentRow, EqPresetGroup, ScheduleRow, ScheduleDraft, RemoteDevice, ConnectedPhone }
 
-export component App inherits Window {
-    title: "Radiotrope";
+// Hands the window's corner shape to Theme.round-surfaces: a global
+// property can't take a binding from the window, but one linked to it
+// here can (a `changed` handler would miss what Rust sets before the
+// event loop runs). `in-out`, as the property it is linked to: the two are
+// one property, so a plain `in` here would say less than what it is.
+component SurfaceCorners {
+    in-out property <bool> round <=> Theme.round-surfaces;
+}
+
+// A PlatformWindow is a Window; on macOS it has the system's menu bar
+export component App inherits PlatformWindow {
+    // The system's menu bar, where the menus are there (macOS): its items
+    // show the state of the bar in the window and run its commands
+    menu-state: menu-bar.state;
+    menu-command(command) => { menu-bar.run(command); }
+
+    // The station in the taskbar and window lists while one is loaded
+    title: root.station-url != "" && root.station-name != ""
+        ? root.station-name + " · Radiotrope" : "Radiotrope";
 
     // Headless capture drives the same dialogs and popups as the live app.
     in property <bool> snapshot-mode;
@@ -43,24 +68,13 @@ export component App inherits Window {
         if screen == "menu" { menu-bar.open-menu(detail, ""); }
         if screen == "view-group" { menu-bar.open-menu("view", detail); }
         if screen == "tools-group" { menu-bar.open-menu("tools", detail); }
-        if screen == "main" && detail == "empty" {
-            favorites.snapshot-empty-height = root.height - menu-bar.height - playback.height - controls.height;
-        }
         if screen == "favorite-stats" { favorites.pinned-stats-id = root.favorites-list[0].id; }
-        if screen == "search" {
-            browser-dialog.search-query = detail == "empty" ? "no such station" : "jazz";
-            if detail == "filtered" || detail == "next-loading" || detail == "next-error" {
-                browser-dialog.country-code = "GB";
-                browser-dialog.country-name = "United Kingdom";
-                browser-dialog.genre-code = "jazz";
-                browser-dialog.genre-name = "Jazz";
-            }
-            browser-dialog.show-dialog = true;
+        if screen == "main" && detail == "find" {
+            favorites.open-find();
+            favorites.find-text = "ra";
         }
-        if screen == "picker" {
-            root.show-filter-picker(detail == "genre" ? "genre" : "country");
-            picker-dialog.selected-code = detail == "genre" ? "jazz" : "GB";
-        }
+        if screen == "main" && detail == "armed" { favorites.confirm-switch(root.favorites-list[2].url); }
+        if screen == "search" { browser-dialog.stage(detail); }
         if screen == "network-stream" {
             if detail == "filled" {
                 stream-dialog.url = root.station-url;
@@ -69,15 +83,27 @@ export component App inherits Window {
                 stream-dialog.country = root.station-country;
             }
             stream-dialog.show-dialog = true;
+            if detail == "armed" {
+                root.is-recording = true;
+                stream-dialog.url = "https://stream.example.com/radio";
+                stream-dialog.confirm-switch(stream-dialog.url);
+            }
         }
         if screen == "edit-favorite" {
-            edit-dialog.open(root.favorites-list[0]);
+            edit-dialog.open(root.favorites-list[detail == "streams" || detail == "edit-stream" || detail == "stream-taken" ? 1 : 0]);
             edit-dialog.confirm-remove = detail == "remove";
+            if detail == "edit-stream" || detail == "stream-taken" {
+                edit-dialog.edit-address(1);
+            }
+            if detail == "stream-taken" {
+                edit-dialog.stream-draft = edit-dialog.edit-streams[2].url;
+            }
         }
         if screen == "statistics" { stats-dialog.show-dialog = true; }
         if screen == "equalizer" { eq-dialog.show-dialog = true; }
         if screen == "filters" {
             filters-dialog.show-leveler-info = detail == "info";
+            filters-dialog.show-crackle-info = detail == "crackle-info";
             filters-dialog.show-dialog = true;
         }
         if screen == "recording" { recording-dialog.open(); }
@@ -98,6 +124,8 @@ export component App inherits Window {
         if screen == "about" { about-dialog.show-dialog = true; }
         if screen == "accent" { accent-dialog.show-dialog = true; }
         if screen == "shortcuts" { shortcuts-dialog.show-dialog = true; }
+        if screen == "quit" { root.quit-shown = true; }
+        if screen == "report-plays" { ViewOptions.report-plays-asking = true; }
     }
     // Taskbar / Alt+Tab icon on X11 and Windows (Wayland uses the app_id)
     icon: @image-url("../../../assets/icons/icon-256.png");
@@ -111,11 +139,11 @@ export component App inherits Window {
 
     // Own title bar in place of the system frame (desktop; saved in settings)
     in-out property <bool> custom-frame: Platform.has-window-frame;
-    in-out property <bool> keep-on-top: false;
     no-frame: root.custom-frame;
     // Edges to grab for resizing, since there is no system frame
     resize-border-width: root.custom-frame && !root.maximized ? Defaults.resize-border : 0px;
-    always-on-top: root.keep-on-top;
+    // Ctrl+W: hide the window (to the tray, else minimized), never quit
+    callback hide-window();
     // Rounded window corners with our title bar (desktop; saved in
     // settings). Rust sets corners-available: false where they can't be
     // shown (Windows 10, X11 without a compositor), and draw-corners:
@@ -128,7 +156,20 @@ export component App inherits Window {
     callback rounded-corners-changed();
     out property <length> corner-radius: root.custom-frame && root.rounded-corners && root.corners-available
         && root.draw-corners && !root.maximized && !root.full-screen ? Defaults.window-radius : 0px;
+    // Whether the window's corners are round, whatever its size: our title
+    // bar with Rounded Corners on where they can be shown, or the system
+    // frame where the system rounds it (Windows 11). Menus, popups and
+    // dialogs follow it through Theme.round-surfaces. Not when maximized:
+    // they'd change shape with the window's size.
+    out property <bool> window-rounded: root.custom-frame
+        ? root.rounded-corners && root.corners-available
+        : !root.draw-corners && root.corners-available;
+    SurfaceCorners {
+        round: root.window-rounded;
+    }
     callback minimize-window();
+    // macOS: Window > Bring All to Front
+    callback bring-all-to-front();
     // Use our title bar (true) or the system one; Rust keeps the content size
     callback switch-title-bar(bool);
     // The OS window menu on right-click; false when there is none
@@ -141,8 +182,24 @@ export component App inherits Window {
     in-out property <bool> start-in-tray;
     in-out property <bool> hide-on-minimize;
     in property <bool> tray-available: true;
+    // Media keys and the system's media controls (desktop; saved in
+    // settings): the switch in Keyboard Shortcuts
+    in-out property <bool> media-controls: true;
+    callback media-controls-toggled(bool);
     // End the app (Quit in the Open menu, Ctrl+Q); closing may only hide
     callback quit-app();
+    // "Quit Radiotrope?", asked by Rust when closing would stop a
+    // recording or skip a Scheduler entry: what will stop, one line each
+    in-out property <bool> quit-shown;
+    in property <string> quit-recording-line;
+    in property <string> quit-schedule-line;
+    in property <bool> quit-can-keep-running;
+    callback quit-confirmed();
+    callback quit-keep-running();
+    // View > System Tray > Start at Login (desktop). Rust reads it from
+    // the autostart file or the Run key, not from the settings.
+    in-out property <bool> start-at-login;
+    callback start-at-login-changed(bool);
     // Power Off and Restart in the Open menu (the Pi): true means restart
     callback power-requested(bool);
     // The play button, for the tray icon's menu and middle click
@@ -157,8 +214,17 @@ export component App inherits Window {
     callback volume-changed(float);
     callback mute-clicked();
     // Station search: name query, country code, genre slug (each may be
-    // empty)
-    callback search-stations(string, string, string);
+    // empty) and the order
+    callback search-stations(string, string, string, string);
+    // The same while a name is typed (search as you type)
+    callback search-typed(string, string, string, string);
+    // A key was typed there: how long to wait for the next before the
+    // text is searched, given the shortest wait (the typist's pace)
+    callback search-typing-wait(duration) -> duration;
+    // The order of Search Stations' results ("popular", "name" or
+    // "most-played"), kept in the settings, and a new one picked
+    in-out property <string> search-order <=> browser-dialog.sort-order;
+    callback search-order-changed(string);
     callback load-more-stations();
     callback play-station(BrowseStation);
     callback toggle-favorite();
@@ -171,6 +237,15 @@ export component App inherits Window {
     callback reset-favorite-stats(string);
     callback reorder-favorites(/* from */ int, /* to */ int);
     callback move-favorite(FavoriteStation, /* to-top */ bool);
+    // A favorite was just removed and can be put back (0: no): the offer
+    // under the list, and taking it
+    in-out property <int> favorite-undo <=> favorites.undo-offer;
+    callback undo-remove-favorite();
+    // Whether to switch to this station now: while recording, the first
+    // press on another favorite only arms its row
+    public function confirm-switch(url: string) -> bool {
+        return favorites.confirm-switch(url);
+    }
     // Listening stats on favorites rows (View menu)
     in-out property <bool> show-station-stats: true;
     in-out property <bool> show-visualizer <=> playback.show-visualizer;
@@ -193,6 +268,7 @@ export component App inherits Window {
     callback match-volume-toggled(bool);
     callback level-target-changed(string);
     callback hiss-reducer-changed(string);
+    callback crackle-filter-changed(string);
     callback hum-filter-toggled(bool);
     callback rumble-filter-toggled(bool);
     callback smooth-switching-toggled(bool);
@@ -209,12 +285,25 @@ export component App inherits Window {
     in-out property <bool> is-recording;
     in-out property <bool> can-record;
     property <bool> can-toggle-recording: root.can-record || root.is-recording;
-    // Phones listening over Remote Control, for the chip in the menu bar
-    in property <[string]> listeners;
+    // Phones with the Remote app connected, for the chip in the menu bar,
+    // and how many of them listen
+    in property <[ConnectedPhone]> remote-phones;
+    in property <int> remote-phones-listening;
     in-out property <string> recording-text;
     in-out property <string> recording-size;
     in-out property <string> recording-notice;
-    in-out property <bool> recording-notice-error;
+    // What the notice is about ("saved", "scheduler", "sleep" or "error")
+    // and whether it stays until it is clicked away
+    in-out property <string> recording-notice-kind: "saved";
+    in-out property <bool> recording-notice-stays;
+    // More about the notice, for its bubble ("" for none)
+    in-out property <string> recording-notice-detail;
+    callback dismiss-recording-notice();
+    // The Recording Settings dialog is open (it shows its folder's errors)
+    out property <bool> recording-dialog-open: recording-dialog.show-dialog;
+    // A save of the favorites or settings that failed ("Can't save
+    // favorites: permission denied"); empty once a save works
+    in property <string> save-error;
     in-out property <string> recording-folder <=> recording-dialog.folder;
     in-out property <string> recording-default-folder <=> recording-dialog.default-folder;
     in-out property <string> recording-folder-error <=> recording-dialog.error;
@@ -257,6 +346,8 @@ export component App inherits Window {
     in-out property <bool> schedule-label-bell;
     // It says what started or the fallback sound: a click closes it
     in-out property <bool> schedule-label-closable;
+    // What the label's entry does and when, for its bubble
+    in-out property <string> schedule-detail;
     callback schedule-label-dismiss();
 
     // Agents (MCP)
@@ -288,6 +379,8 @@ export component App inherits Window {
     in-out property <[string]> agents-auths <=> agents-dialog.auths;
     in-out property <int> agents-auth <=> agents-dialog.auth;
     callback agents-auth-changed(int);
+    in-out property <string> agents-token-error <=> agents-dialog.token-error;
+    in-out property <string> agents-connected <=> agents-dialog.connected;
     // Remote Control (Radiotrope Remote)
     callback remote-opened();
     callback remote-toggled(bool);
@@ -301,16 +394,20 @@ export component App inherits Window {
     in-out property <bool> remote-on <=> remote-dialog.enabled-on;
     in-out property <string> remote-status <=> remote-dialog.status;
     in-out property <bool> remote-status-error <=> remote-dialog.status-error;
+    // A short form of an error status for its row ("Can't start")
+    in-out property <string> remote-status-short <=> remote-dialog.status-short;
     in-out property <string> remote-address <=> remote-dialog.address;
     in-out property <string> remote-address-note <=> remote-dialog.address-note;
     in-out property <string> remote-name <=> remote-dialog.name;
     in-out property <string> remote-edit-name <=> remote-dialog.edit-name;
     in-out property <string> remote-name-placeholder <=> remote-dialog.name-placeholder;
     in-out property <[RemoteDevice]> remote-devices <=> remote-dialog.devices;
+    in-out property <string> remote-app-url <=> remote-dialog.app-url;
     // A phone is pairing: the code to show, and for how long
     in-out property <bool> pairing-shown;
     in-out property <string> pairing-device;
     in-out property <string> pairing-code;
+    in-out property <string> pairing-code-spoken;
     in-out property <int> pairing-seconds;
     in-out property <bool> pairing-qr-shown;
     in-out property <image> pairing-qr;
@@ -361,15 +458,54 @@ export component App inherits Window {
     in-out property <string> search-error <=> browser-dialog.search-error;
     in-out property <int> search-retry-in <=> browser-dialog.retry-in;
     in-out property <bool> has-more <=> browser-dialog.has-more;
+    // How many stations the directory has for the search (-1: not said)
+    in property <int> search-total <=> browser-dialog.total;
+    out property <string> browse-count: browser-dialog.count-label;
+    // The keyboard's row in the results, whether they have the focus, and
+    // whether the line of a slow answer shows
+    out property <int> browse-active-row: browser-dialog.active-row;
+    out property <bool> browse-list-focused: browser-dialog.list-focused;
+    out property <bool> browse-reload-hint: browser-dialog.reload-hint;
+    out property <bool> browse-open: browser-dialog.show-dialog;
+    // How far the station browser's list is scrolled
+    in-out property <length> browse-scroll <=> browser-dialog.list-scroll;
     // Rows of the station browser on screen, and when they change
     out property <int> browse-visible-first: browser-dialog.visible-first;
     out property <int> browse-visible-count: browser-dialog.visible-count;
     callback browse-rows-changed();
     callback browse-closed();
+    callback browse-opened();
+    // What is typed in the search field and the filters in force (codes)
+    in-out property <string> browse-query <=> browser-dialog.search-query;
+    in-out property <string> browse-country <=> browser-dialog.country-code;
+    in-out property <string> browse-genre <=> browser-dialog.genre-code;
+
+    // Search Stations opens as it was left in this session: the text, the
+    // filters, the list and its place. The first time, on the most played
+    // stations.
+    // A screen as low as the kiosk's small ones: the on-screen keyboard
+    // stands closer
+    property <bool> low-window: root.height <= 480px;
+    changed low-window => { KeyboardSize.compact = self.low-window; }
+    init => { KeyboardSize.compact = self.low-window; }
+
+    // An answer of the directory is on screen: the new list, or none
+    public function browse-answered() {
+        browser-dialog.list-answered();
+    }
+
+    public function open-search() {
+        if browser-dialog.search-results.length == 0 && !browser-dialog.search-loading {
+            browser-dialog.run-search();
+        }
+        browser-dialog.show-dialog = true;
+    }
     // Try the station browser's failed request again
     callback retry-browse();
     // Star on a search result: add it to favorites or remove it
     callback toggle-browse-favorite(BrowseStation);
+    // A stream was picked from a search result's menu (row, stream)
+    callback pick-browse-stream(int, int);
 
     // Favorites to and from a file
     callback export-favorites();
@@ -383,13 +519,23 @@ export component App inherits Window {
     in-out property <string> import-message <=> import-dialog.message;
     in-out property <bool> import-message-error <=> import-dialog.message-error;
     in-out property <string> import-message-detail <=> import-dialog.message-detail;
+    in-out property <bool> import-can-undo <=> import-dialog.can-undo;
+    callback import-favorites-undo();
 
-    // Filter picker proxy properties (for Rust access)
-    in-out property <string> filter-kind <=> picker-dialog.kind;
-    in-out property <[FilterEntry]> filter-entries <=> picker-dialog.entries;
-    in-out property <string> filter-entries-text <=> picker-dialog.filter-text;
-    in-out property <bool> filter-entries-loading <=> picker-dialog.loading;
-    in-out property <string> filter-entries-error <=> picker-dialog.error;
+    // The station browser's open filter list (for Rust access)
+    in-out property <string> filter-kind <=> browser-dialog.filter-kind;
+    in-out property <[FilterEntry]> filter-entries <=> browser-dialog.filter-entries;
+    in-out property <string> filter-entries-text <=> browser-dialog.filter-text;
+    in-out property <bool> filter-entries-loading <=> browser-dialog.filter-loading;
+    in-out property <string> filter-entries-error <=> browser-dialog.filter-error;
+    // The picks of its side panel (wide windows): the countries and the
+    // genres with the most stations, loading or failed, and the request
+    // that fills them
+    in-out property <[FilterEntry]> top-countries <=> browser-dialog.top-countries;
+    in-out property <[FilterEntry]> top-genres <=> browser-dialog.top-genres;
+    in-out property <bool> top-filters-loading <=> browser-dialog.top-loading;
+    in-out property <string> top-filters-error <=> browser-dialog.top-error;
+    callback load-top-filters();
 
     // Equalizer proxy properties
     in-out property <bool> eq-enabled <=> eq-dialog.eq-enabled;
@@ -413,6 +559,7 @@ export component App inherits Window {
     in-out property <bool> match-volume <=> filters-dialog.leveler-on;
     in-out property <string> level-target <=> filters-dialog.level-target;
     in-out property <string> hiss-reducer <=> filters-dialog.hiss-reducer;
+    in-out property <string> crackle-filter <=> filters-dialog.crackle-filter;
     in-out property <bool> hum-filter <=> filters-dialog.hum-filter;
     in-out property <bool> rumble-filter <=> filters-dialog.rumble-filter;
     in-out property <bool> smooth-switching <=> filters-dialog.smooth-switching;
@@ -447,42 +594,10 @@ export component App inherits Window {
     in-out property <color> accent-color <=> Theme.accent-base;
     in-out property <bool> panel-gradient <=> Theme.panel-gradient;
 
-    in-out property <string> stat-health;
-    in-out property <string> stat-playtime;
-    in-out property <string> stat-codec;
-    in-out property <string> stat-bitrate;
-    in-out property <string> stat-sample-rate;
-    in-out property <string> stat-channels;
-    in-out property <string> stat-received;
-    in-out property <string> stat-segments;
-    in-out property <string> stat-throughput;
-    in-out property <string> stat-buffer-level;
-    in-out property <string> stat-buffer-capacity;
-    in-out property <string> stat-frames-played;
-    in-out property <string> stat-decode-errors;
-    in-out property <string> stat-underruns;
-    in-out property <string> stat-hum;
-    in-out property <string> stat-leveler;
-    in-out property <string> stat-hiss;
-
     // Shortcuts in the main window: Space plays or stops, Ctrl+F searches
     // stations, M mutes. Keys reach it only when the focused control
     // doesn't use them (text fields keep theirs), and dialogs sit outside
     // it, so it is quiet while one is open.
-    // The filter picker for one of the station browser's filters, in place
-    // of the browser until something is picked or it is closed
-    function show-filter-picker(kind: string) {
-        browser-dialog.show-dialog = false;
-        picker-dialog.kind = kind;
-        picker-dialog.selected-code = kind == "genre" ? browser-dialog.genre-code
-            : browser-dialog.country-code;
-        picker-dialog.entries = [];
-        picker-dialog.error = "";
-        picker-dialog.loading = true;
-        picker-dialog.filter-text = "";
-        picker-dialog.show-dialog = true;
-        root.load-filter-entries(kind);
-    }
     forward-focus: shortcuts;
     // The whole window inside one box, so that with rounded corners
     // everything is cut to them (dialog scrims and bubbles too)
@@ -494,20 +609,46 @@ export component App inherits Window {
         shortcuts := FocusScope {
             // Not a Tab stop itself: Tab goes round the controls only
             focus-on-tab-navigation: false;
+            // Behind an open dialog no key acts on the window: if the focus
+            // ever slips out of the dialog, Space and Enter can't press an
+            // unseen button. Tab still moves, so the focus can get back.
+            capture-key-pressed(event) => {
+                FocusMode.key-pressed(event);
+                if root.dialog-open && event.text != Key.Tab && event.text != Key.Backtab {
+                    return accept;
+                }
+                return reject;
+            }
             key-pressed(event) => {
                 if root.dialog-open {
                     return reject;
+                }
+                // F10: to the menu bar (Shift+F10 is a favorite's menu)
+                if event.text == Key.F10 && !event.modifiers.shift && !event.modifiers.control && !event.modifiers.alt {
+                    menu-bar.focus-menus();
+                    return accept;
                 }
                 let action = DesktopShortcuts.match-key(event);
                 if action == ShortcutAction.favorite-up || action == ShortcutAction.favorite-down
                     || action == ShortcutAction.favorite-first || action == ShortcutAction.favorite-last
                     || action == ShortcutAction.favorite-page-up || action == ShortcutAction.favorite-page-down {
+                    // The list takes the focus itself, on the highlighted row
                     if !favorites.move-highlight(action) {
                         return reject;
                     }
-                    self.focus();
-                } else if action == ShortcutAction.favorite-clear && favorites.has-highlight {
-                    favorites.clear-highlight();
+                } else if action == ShortcutAction.favorite-clear && (favorites.has-highlight || favorites.find-open) {
+                    favorites.escape();
+                } else if action == ShortcutAction.favorite-move-up || action == ShortcutAction.favorite-move-down {
+                    if !favorites.move-highlighted(action == ShortcutAction.favorite-move-up ? -1 : 1) {
+                        return reject;
+                    }
+                } else if action == ShortcutAction.find-favorites {
+                    favorites.open-find();
+                } else if action == ShortcutAction.undo-remove {
+                    if !favorites.can-undo {
+                        return reject;
+                    }
+                    root.undo-remove-favorite();
                 } else if action == ShortcutAction.favorite-play && favorites.has-highlight {
                     favorites.play-highlight();
                 } else if action == ShortcutAction.favorite-menu && favorites.has-highlight {
@@ -534,8 +675,8 @@ export component App inherits Window {
                     menu-bar.open-station-search();
                 } else if action == ShortcutAction.network-stream {
                     menu-bar.open-network-stream();
-                } else if action == ShortcutAction.close-window {
-                    root.close();
+                } else if action == ShortcutAction.hide-window {
+                    root.hide-window();
                 } else if action == ShortcutAction.quit {
                     root.quit-app();
                 } else if action == ShortcutAction.help {
@@ -551,26 +692,32 @@ export component App inherits Window {
                 // soft accent glow from the left running through both
                 Rectangle {
                     background: Theme.panel;
+                    accessible-role: banner;
+                    accessible-label: "Now playing";
 
+                    // Only with a station chosen: on its own the glow reads as a stain
                     Rectangle {
-                        visible: Theme.panel-gradient;
+                        visible: Theme.panel-gradient && root.station-url != "";
                         background: @linear-gradient(90deg, Theme.accent-glow 0%, Theme.accent.with-alpha(0) 45%);
                     }
 
                     VerticalLayout {
                     menu-bar := MenuBar {
                         snapshot-bubble: root.snapshot-bubble;
+                        window-height: root.height;
                         show-station-stats <=> root.show-station-stats;
                         show-visualizer <=> root.show-visualizer;
                         custom-frame: root.custom-frame;
                         maximized <=> root.maximized;
-                        always-on-top <=> root.keep-on-top;
                         minimize => { root.minimize-window(); }
+                        bring-all-to-front => { root.bring-all-to-front(); }
                         show-system-menu(x, y, pressed) => { return root.show-system-menu(x, y, pressed); }
                         close-window => { root.close(); }
                         tray-icon <=> root.tray-icon;
                         close-to-tray <=> root.close-to-tray;
                         start-in-tray <=> root.start-in-tray;
+                        start-at-login <=> root.start-at-login;
+                        start-at-login-changed(on) => { root.start-at-login-changed(on); }
                         hide-on-minimize <=> root.hide-on-minimize;
                         tray-available: root.tray-available;
                         quit-app => { root.quit-app(); }
@@ -588,14 +735,9 @@ export component App inherits Window {
                         open-network-stream => {
                             stream-dialog.show-dialog = true;
                         }
-                        open-station-search => {
-                            // Keep the last search and filters when reopening;
-                            // load the most played stations on first open
-                            if browser-dialog.search-results.length == 0 && !browser-dialog.search-loading {
-                                browser-dialog.run-search();
-                            }
-                            browser-dialog.show-dialog = true;
-                        }
+                        open-station-search => { root.open-search(); }
+                        has-favorites: root.favorites-list.length > 0;
+                        find-favorites => { favorites.open-find(); }
                         export-favorites => { root.export-favorites(); }
                         import-favorites => { root.import-favorites(); }
                         open-keyboard-shortcuts => {
@@ -630,14 +772,19 @@ export component App inherits Window {
                         open-schedule => { schedule-dialog.open(); }
                         menus-enabled: !root.dialog-open;
                         agent-count: root.agent-count;
-                        listeners: root.listeners;
+                        phones: root.remote-phones;
+                        phones-listening: root.remote-phones-listening;
                     }
                     playback := Playback {
                         station-name: root.station-name;
                         codec-info: root.codec-info;
+                        station-country: root.station-country;
                         status-text: root.status-text;
-                        playtime: root.stat-playtime;
+                        playtime: StatsData.playtime;
+                        is-playing: root.is-playing;
                         is-loading: root.is-loading;
+                        enabled: !root.dialog-open;
+                        snapshot-overlay: root.snapshot-overlay;
                         is-error: root.is-error;
                         station-logo: root.current-logo;
                         is-station-favorited: root.is-station-favorited;
@@ -646,13 +793,26 @@ export component App inherits Window {
                         recording-text: root.recording-text;
                         recording-size: root.recording-size;
                         recording-notice: root.recording-notice;
-                        recording-notice-error: root.recording-notice-error;
+                        recording-notice-kind: root.recording-notice-kind;
+                        recording-notice-stays: root.recording-notice-stays;
+                        recording-notice-detail: root.recording-notice-detail;
+                        recording-notice-dismiss => { root.dismiss-recording-notice(); }
+                        save-error: root.save-error;
                         can-open-recordings: Platform.has-file-manager;
                         open-recordings-folder => { root.open-recordings-folder(); }
+                        stop-recording => {
+                            if root.is-recording {
+                                root.toggle-recording();
+                            }
+                        }
                         sleep-left: root.sleep-active ? root.sleep-left : "";
+                        sleep-detail: root.sleep-until == "" ? ""
+                            : root.sleep-fade ? "Stops playback at " + root.sleep-until + ", fading out."
+                            : "Stops playback at " + root.sleep-until + ".";
                         schedule-label: root.schedule-label;
                         schedule-label-bell: root.schedule-label-bell;
                         schedule-label-closable: root.schedule-label-closable;
+                        schedule-detail: root.schedule-detail;
                         schedule-label-dismiss => { root.schedule-label-dismiss(); }
                         open-sleep-timer => { sleep-dialog.open(); }
                         open-schedule => { schedule-dialog.open(); }
@@ -661,12 +821,15 @@ export component App inherits Window {
                     }
                 }
                 favorites := Favorites {
+                    accessible-role: main;
+                    accessible-label: "Favorites";
                     snapshot-menu: root.snapshot-favorite-menu;
                     locate-favorite(model, highlight, playing, action, page) => {
                         return root.locate-favorite(model, highlight, playing, action, page);
                     }
                     vertical-stretch: 1;
                     favorites: root.favorites-list;
+                    edge-band: root.resize-border-width;
                     favorite-logos: root.favorite-logos;
                     current-station-url: root.station-url;
                     is-playing: root.is-playing;
@@ -674,6 +837,12 @@ export component App inherits Window {
                     play-error: root.is-error;
                     touch-scroll: root.touch-scroll;
                     show-stats: root.show-station-stats;
+                    enabled: !root.dialog-open;
+                    recording: root.is-recording;
+                    undo-requested => { root.undo-remove-favorite(); }
+                    release-focus => { shortcuts.focus(); }
+                    search-requested => { menu-bar.open-station-search(); }
+                    import-requested => { root.import-favorites(); }
                     favorite-move-requested(station, to-top) => { root.move-favorite(station, to-top); }
                     favorite-remove-requested(station) => { root.delete-favorite(station); }
                     favorite-reset-stats-requested(station) => { root.reset-favorite-stats(station.id); }
@@ -682,7 +851,10 @@ export component App inherits Window {
                     favorites-reordered(from, to) => { root.reorder-favorites(from, to); }
                 }
                 controls := Controls {
+                    accessible-role: content-info;
+                    accessible-label: "Playback controls";
                     snapshot-overlay: root.snapshot-overlay;
+                    enabled: !root.dialog-open;
                     is-playing: root.is-playing;
                     is-loading: root.is-loading;
                     has-station: root.station-url != "";
@@ -709,33 +881,19 @@ export component App inherits Window {
             import-dialog := ImportFavoritesDialog {
                 add-missing => { root.import-favorites-chosen(false); }
                 replace => { root.import-favorites-chosen(true); }
+                undo => { root.import-favorites-undo(); }
             }
 
             stream-dialog := NetworkStreamDialog {
+                recording: root.is-recording;
+                playing-url: root.station-url;
+                is-playing: root.is-playing;
                 accepted(url, name, logo, country) => {
                     root.play-stream(url, name, logo, country);
                 }
             }
 
-            stats-dialog := StatisticsDialog {
-                stat-health: root.stat-health;
-                stat-playtime: root.stat-playtime;
-                stat-codec: root.stat-codec;
-                stat-bitrate: root.stat-bitrate;
-                stat-sample-rate: root.stat-sample-rate;
-                stat-channels: root.stat-channels;
-                stat-received: root.stat-received;
-                stat-segments: root.stat-segments;
-                stat-throughput: root.stat-throughput;
-                stat-buffer-level: root.stat-buffer-level;
-                stat-buffer-capacity: root.stat-buffer-capacity;
-                stat-frames-played: root.stat-frames-played;
-                stat-decode-errors: root.stat-decode-errors;
-                stat-underruns: root.stat-underruns;
-                stat-leveler: root.stat-leveler;
-                stat-hum: root.stat-hum;
-                stat-hiss: root.stat-hiss;
-            }
+            stats-dialog := StatisticsDialog { }
 
             eq-dialog := EqualizerDialog {
                 show-preset-menu: root.snapshot-preset-menu;
@@ -751,28 +909,42 @@ export component App inherits Window {
                 leveler-toggled(on) => { root.match-volume-toggled(on); }
                 level-target-changed(id) => { root.level-target-changed(id); }
                 hiss-reducer-changed(id) => { root.hiss-reducer-changed(id); }
+                crackle-filter-changed(id) => { root.crackle-filter-changed(id); }
                 hum-filter-toggled(on) => { root.hum-filter-toggled(on); }
                 rumble-filter-toggled(on) => { root.rumble-filter-toggled(on); }
                 smooth-switching-toggled(on) => { root.smooth-switching-toggled(on); }
             }
 
             browser-dialog := StationBrowserDialog {
-                search-shortcut-enabled: !picker-dialog.show-dialog;
+                snapshot-overlay: root.snapshot-overlay;
+                can-undo: root.favorite-undo != 0;
+                undo-requested => { root.undo-remove-favorite(); }
+                undo-dismissed => { root.favorite-undo = 0; }
                 playing-url: root.station-url;
                 is-playing: root.is-playing;
                 play-loading: root.is-loading;
                 play-error: root.is-error;
                 play-status: root.status-text;
-                search-stations(query, country, genre) => {
-                    root.search-stations(query, country, genre);
+                recording: root.is-recording;
+                search-stations(query, country, genre, order) => {
+                    root.search-stations(query, country, genre, order);
                 }
-                pick-filter(kind) => { root.show-filter-picker(kind); }
+                search-typed(query, country, genre, order) => {
+                    root.search-typed(query, country, genre, order);
+                }
+                typing-wait(shortest) => { return root.search-typing-wait(shortest); }
+                sort-order-changed(order) => { root.search-order-changed(order); }
+                load-filter-entries(kind) => { root.load-filter-entries(kind); }
+                filter-filter-entries(text) => { root.filter-filter-entries(text); }
+                load-top-filters() => { root.load-top-filters(); }
                 load-more() => { root.load-more-stations(); }
                 retry() => { root.retry-browse(); }
                 station-selected(station) => { root.play-station(station); }
                 favorite-toggled(station) => { root.toggle-browse-favorite(station); }
+                stream-picked(row, stream) => { root.pick-browse-stream(row, stream); }
                 visible-rows-changed() => { root.browse-rows-changed(); }
                 closed() => { root.browse-closed(); }
+                opened() => { root.browse-opened(); }
             }
 
             edit-dialog := EditFavoriteDialog {
@@ -786,24 +958,6 @@ export component App inherits Window {
 
             accent-dialog := AccentColorDialog {
                 color-changed(color) => { root.accent-color-changed(color); }
-            }
-
-            picker-dialog := FilterPickerDialog {
-                entry-selected(entry) => {
-                    if self.kind == "genre" {
-                        browser-dialog.genre-name = entry.name;
-                        browser-dialog.genre-code = entry.code;
-                    } else {
-                        browser-dialog.country-name = entry.name;
-                        browser-dialog.country-code = entry.code;
-                        browser-dialog.country-flag = entry.flag;
-                    }
-                    browser-dialog.show-dialog = true;
-                    browser-dialog.run-search();
-                }
-                dismissed() => { browser-dialog.show-dialog = true; }
-                load-entries(kind) => { root.load-filter-entries(kind); }
-                filter-entries(text) => { root.filter-filter-entries(text); }
             }
 
             recording-dialog := RecordingSettingsDialog {
@@ -825,6 +979,7 @@ export component App inherits Window {
                 left-secs: root.sleep-left-secs;
                 length-minutes: root.sleep-length;
                 last: root.sleep-last;
+                playing: root.is-playing || root.is-loading;
                 start(minutes) => { root.sleep-start(minutes); }
                 turn-off() => { root.sleep-off(); }
                 fade-toggled(on) => { root.sleep-fade-toggled(on); }
@@ -842,6 +997,10 @@ export component App inherits Window {
                 save(draft) => { return root.schedule-save(draft); }
                 toggled(id, on) => { root.schedule-toggled(id, on); }
                 remove(id) => { root.schedule-remove(id); }
+                search-stations() => {
+                    self.show-dialog = false;
+                    menu-bar.open-station-search();
+                }
             }
 
             agents-dialog := AgentsDialog {
@@ -863,15 +1022,21 @@ export component App inherits Window {
                 remove-device(id) => { root.remote-remove-device(id); }
                 pair-qr => { root.remote-pair-qr(); }
                 share-toggled(on) => { root.remote-share-toggled(on); }
+                covered: root.pairing-shown || root.pairing-qr-shown;
+                open-url(url) => { root.open-url(url); }
             }
 
-            shortcuts-dialog := KeyboardShortcutsDialog {}
+            shortcuts-dialog := KeyboardShortcutsDialog {
+                has-media-controls: Platform.has-media-controls;
+                media-controls <=> root.media-controls;
+                media-controls-toggled(on) => { root.media-controls-toggled(on); }
+            }
 
             about-dialog := AboutDialog {
                 open-url(url) => { root.open-url(url); }
             }
 
-            // WiFi settings dialog (an empty stand-in on desktop builds)
+            // Wi-Fi settings dialog (an empty stand-in on desktop builds)
             wifi-dialog := WifiSettingsDialog {
                 show-dialog <=> root.show-wifi-settings;
                 scan-requested() => { root.wifi-scan-requested(); }
@@ -886,11 +1051,31 @@ export component App inherits Window {
                 touch-scroll: root.touch-scroll;
             }
 
+            quit-dialog := QuitDialog {
+                show-dialog <=> root.quit-shown;
+                recording-line: root.quit-recording-line;
+                schedule-line: root.quit-schedule-line;
+                can-keep-running: root.quit-can-keep-running;
+                quit => { root.quit-confirmed(); }
+                keep-running => { root.quit-keep-running(); }
+            }
+
+            // Stations > Report Play Count switched on: asks before it is
+            report-plays-dialog := ReportPlaysDialog {
+                show-dialog <=> ViewOptions.report-plays-asking;
+                allow => {
+                    ViewOptions.report-plays = true;
+                    ViewOptions.report-plays-changed(true);
+                }
+                open-url(url) => { root.open-url(url); }
+            }
+
             // Over every other dialog: a phone waits for this code
             PairingCodeDialog {
                 show-dialog: root.pairing-shown;
                 device-name: root.pairing-device;
                 code: root.pairing-code;
+                code-spoken: root.pairing-code-spoken;
                 seconds-left: root.pairing-seconds;
                 cancel => { root.remote-cancel-pairing(); }
             }
@@ -910,11 +1095,18 @@ export component App inherits Window {
             triggered => { Motion.tick += self.interval; }
         }
 
-        // The menu bar's listeners bubble, over the header below it
-        if menu-bar.listeners-bubble-open: ListenersBubble {
-            x: menu-bar.listeners-bubble-right - self.width;
-            y: menu-bar.listeners-bubble-top;
-            phones: root.listeners;
+        // The visualizer tile's hint, under the tile and over the list
+        if playback.viz-hint-open: VizHint {
+            x: playback.viz-hint-right - self.width;
+            y: playback.viz-hint-top;
+            viz-mode: root.viz-mode;
+        }
+
+        // The menu bar's phones bubble, over the header below it
+        if menu-bar.phones-bubble-open: PhonesBubble {
+            x: menu-bar.phones-bubble-right - self.width;
+            y: menu-bar.phones-bubble-top;
+            phones: root.remote-phones;
         }
 
         // The menu bar's agents bubble, over the header below it
@@ -927,12 +1119,14 @@ export component App inherits Window {
 
     // A dialog is open; when the last one closes, the main window takes
     // the keyboard back (its shortcuts work again)
-    property <bool> dialog-open: stream-dialog.show-dialog || stats-dialog.show-dialog
+    out property <bool> dialog-open: stream-dialog.show-dialog || stats-dialog.show-dialog
         || eq-dialog.show-dialog || filters-dialog.show-dialog || browser-dialog.show-dialog || edit-dialog.show-dialog
-        || accent-dialog.show-dialog || picker-dialog.show-dialog || recording-dialog.show-dialog
+        || import-dialog.show-dialog
+        || accent-dialog.show-dialog || recording-dialog.show-dialog
         || agents-dialog.show-dialog || about-dialog.show-dialog || shortcuts-dialog.show-dialog || root.show-wifi-settings
         || sleep-dialog.show-dialog || schedule-dialog.show-dialog || remote-dialog.show-dialog
-        || root.pairing-shown || root.pairing-qr-shown;
+        || root.pairing-shown || root.pairing-qr-shown || root.quit-shown
+        || report-plays-dialog.show-dialog;
     changed dialog-open => {
         if !self.dialog-open {
             shortcuts.focus();

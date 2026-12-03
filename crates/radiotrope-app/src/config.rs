@@ -2,6 +2,12 @@
 
 pub use radiotrope_library::config::{app, providers};
 
+/// The application's identity on Linux desktops: the Wayland app_id and X11
+/// WM_CLASS, the desktop file's and icon's name, the AppStream id and the
+/// tray item's id. It must match `packaging/linux/app.radiotrope.Radiotrope.*`.
+/// The config and cache folders keep the name `radiotrope`.
+pub const APP_ID: &str = "app.radiotrope.Radiotrope";
+
 /// The disk caches (API responses, logos)
 pub mod caches {
     use std::time::Duration;
@@ -79,6 +85,37 @@ pub mod ui {
     /// Search results page size
     pub const SEARCH_PAGE_SIZE: usize = 100;
 
+    /// The first page of a name searched as it is typed: a few screens of
+    /// rows, as the directory's paging advice has it for search as you
+    /// type. The next pages are [`SEARCH_PAGE_SIZE`] long.
+    pub const SEARCH_TYPED_PAGE_SIZE: usize = 20;
+
+    /// Search Stations sends a request at most this often (4 a second),
+    /// whatever comes from the window. The directory allows 10 a second
+    /// and bursts of 30.
+    pub const SEARCH_MIN_GAP: Duration = Duration::from_millis(250);
+
+    /// The longest Search Stations waits after a key before it searches
+    /// what is typed. The wait follows the typist (see
+    /// `text::TypingPace`): someone whose keys come 400 ms apart is not
+    /// searched between every two of them.
+    pub const SEARCH_TYPING_WAIT_MAX: Duration = Duration::from_millis(600);
+
+    /// Keys this far apart or more are a pause, not the typist's pace
+    pub const SEARCH_TYPING_PAUSE: Duration = Duration::from_secs(1);
+
+    /// The directory said it was busy (429) without saying for how long:
+    /// the newest search is sent again after this
+    pub const SEARCH_BUSY_WAIT: Duration = Duration::from_secs(2);
+
+    /// The longest Search Stations waits on a busy directory before the
+    /// next try, whatever its Retry-After says
+    pub const SEARCH_BUSY_MAX_WAIT: Duration = Duration::from_secs(30);
+
+    /// A busy directory is tried this many times for one search before it
+    /// is said on screen (the rows stay)
+    pub const SEARCH_BUSY_TRIES: u32 = 4;
+
     /// How often the menu bar's agents chip checks who uses the player
     pub const AGENTS_REFRESH: Duration = Duration::from_secs(1);
 
@@ -86,7 +123,8 @@ pub mod ui {
     /// player (one an agent started with `--mcp --standalone`)
     pub const FAVORITES_FOLLOW: Duration = Duration::from_secs(1);
 
-    /// How long "Saved ..." and recording errors stay on screen
+    /// How long "Saved ..." and the Sleep Timer's news stay on screen.
+    /// Errors and missed Scheduler entries stay until they are closed.
     pub const RECORDING_NOTICE_TIME: Duration = Duration::from_secs(6);
 
     /// Listening shorter than this does not count (tuning through stations)
@@ -157,6 +195,12 @@ pub mod mcp {
     /// ends this long after its last request, so clients that only say
     /// hello don't hold a place for [`SESSION_IDLE`]
     pub const UNUSED_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+    /// How long a 2026-07-28 client may keep the tool list (and what
+    /// `server/discover` says) before it asks again. Neither changes while
+    /// the player runs, so only an update of the player can make a kept
+    /// copy out of date, for this long at most.
+    pub const TOOL_LIST_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
     /// Most network sessions at once; one more is refused until one ends
     pub const MAX_SESSIONS: usize = 32;

@@ -17,7 +17,7 @@ use radiotrope::audio::{CodecInfo, DecoderStats};
 use radiotrope::error::RadioError;
 use radiotrope::stream::buffer::PlaybackPositionReader;
 use radiotrope::stream::{
-    MetadataSource, StreamCancel, StreamInfo, StreamMetadata, StreamResolver, StreamType,
+    HlsRates, MetadataSource, StreamCancel, StreamInfo, StreamMetadata, StreamResolver, StreamType,
 };
 
 use crate::classify::classify;
@@ -66,6 +66,8 @@ enum Step {
         info: StreamInfo,
         metadata: Option<Receiver<StreamMetadata>>,
         bytes: Option<Arc<AtomicU64>>,
+        /// An HLS stream's playlist bandwidth and segment sizes
+        hls_rates: Option<Arc<HlsRates>>,
     },
     Opened {
         codec: CodecInfo,
@@ -89,8 +91,6 @@ struct Shared {
 
 /// Check the station at `url`
 pub fn check(url: &str, options: &Options) -> Report {
-    // Ignored when the program already chose its own User-Agent
-    let _ = crate::set_user_agent(crate::USER_AGENT);
     let started = Instant::now();
     let mut report = Report::new(url, rfc3339(SystemTime::now()));
     match valid_url(url) {
@@ -108,9 +108,16 @@ pub fn check(url: &str, options: &Options) -> Report {
     report
 }
 
+/// The message for an address typed without its scheme, the most common slip
+const NO_SCHEME: &str = "Not a web address. Start it with http:// or https://";
+
 /// Only http and https addresses are stations
 fn valid_url(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Not a valid address: {e}"))?;
+    // "radio.example:8000/live" parses, with "radio.example" as its scheme
+    if !url.contains("://") {
+        return Err(NO_SCHEME.to_string());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("Not a valid web address ({e})"))?;
     match parsed.scheme() {
         "http" | "https" if parsed.host_str().is_some() => Ok(()),
         "http" | "https" => Err("The address has no host".to_string()),
@@ -135,7 +142,7 @@ fn run(url: &str, options: &Options, started: Instant, report: &mut Report) {
         report.error = Some(ErrorInfo {
             code: ErrorCode::StreamFailed,
             http_status: None,
-            message: format!("Could not start the check: {e}"),
+            message: format!("Can't start the check: {e}"),
         });
         return;
     }
@@ -162,6 +169,7 @@ fn work(url: &str, cancel: &StreamCancel, shared: &Shared, steps: &Sender<Step>)
         info: stream.info,
         metadata: stream.metadata_rx,
         bytes: stream.bytes_received,
+        hls_rates: stream.hls_rates,
     });
 
     // The readers hold song changes until the decoder reaches them, so the
@@ -227,11 +235,12 @@ fn follow(
 ) -> Result<(), ErrorInfo> {
     // The engine resolves once the first audio bytes are in
     let waited = || format!("No audio within {} s", options.timeout.as_secs());
-    let (metadata, bytes) = match next_step(steps, deadline, waited)? {
+    let (metadata, bytes, bitrate) = match next_step(steps, deadline, waited)? {
         Step::Resolved {
             info,
             metadata,
             bytes,
+            hls_rates,
         } => {
             report.timing_ms.resolve = Some(millis(started.elapsed()));
             report.stream = Some(StreamDetails {
@@ -244,9 +253,18 @@ fn follow(
             });
             report.station = Some(Station {
                 name: info.station_name,
-                advertised_kbps: info.bitrate,
+                // HLS has no `icy-br`: its master playlist says
+                advertised_kbps: match &hls_rates {
+                    Some(rates) => rates.advertised_kbps(),
+                    None => info.bitrate,
+                },
             });
-            (metadata, bytes)
+            // An HLS bitrate that its segments didn't give is a guess from
+            // the playlist, which the audio decoded corrects
+            let guessed = hls_rates
+                .as_ref()
+                .is_some_and(|rates| rates.measured_kbps() != info.bitrate);
+            (metadata, bytes, (info.bitrate, guessed))
         }
         Step::Failed(e) => return Err(classify(&e)),
         _ => return Err(out_of_order()),
@@ -276,16 +294,20 @@ fn follow(
     listen(options, deadline, steps, shared, bytes, metadata, report);
     if let Some(audio) = report.audio.as_mut() {
         audio.codec = lock(&label).clone();
+        // As the app does: the station's own bitrate, else the one measured
+        let (given, guessed) = bitrate;
+        audio.bitrate_kbps = match stats.bitrate_kbps() {
+            Some(measured) if given.is_none() || guessed => Some(measured),
+            _ => given,
+        };
+        audio.audio_kbps = audio_kbps(&stats);
         let (frames, errors) = stats.snapshot();
         audio.frames = frames;
         audio.decode_errors = errors;
         if errors > 0 && errors as f64 > (frames + errors) as f64 * MAX_DECODE_ERROR_SHARE {
             report.problems.push(Problem {
                 code: ProblemCode::DecodeErrors,
-                message: format!(
-                    "{errors} of {} frames could not be decoded",
-                    frames + errors
-                ),
+                message: format!("Can't decode {errors} of {} frames", frames + errors),
             });
         }
     }
@@ -345,7 +367,6 @@ fn listen(
 ) {
     let start = Instant::now();
     let end = (start + options.listen).min(deadline);
-    let bytes_at_start = bytes.as_ref().map(|b| b.load(Ordering::Relaxed));
     let mut player = Player::default();
     let mut songs = Songs::default();
     let mut ended = None;
@@ -388,13 +409,7 @@ fn listen(
     } else {
         0.0
     };
-    audio.measured_kbps = match (bytes, bytes_at_start) {
-        (Some(bytes), Some(at_start)) if listened > 0.0 => {
-            let got = bytes.load(Ordering::Relaxed).saturating_sub(at_start);
-            Some(round1(got as f64 * 8.0 / 1000.0 / listened))
-        }
-        _ => None,
-    };
+    audio.measured_kbps = bytes.and_then(|b| stream_kbps(b.load(Ordering::Relaxed), decoded));
     audio.stalls = player.stalls;
     audio.stalled_s = round2(player.stalled_secs);
     audio.rms_dbfs = levels.rms_dbfs().map(round1);
@@ -426,7 +441,7 @@ fn listen(
         report.problems.push(Problem {
             code: ProblemCode::Slow,
             message: format!(
-                "Only {decoded:.1} s of audio came in {listened:.1} s ({:.0} % of real time)",
+                "Only {decoded:.1} s of audio came in {listened:.1} s ({:.0}% of real time)",
                 decoded / listened * 100.0
             ),
         });
@@ -441,6 +456,24 @@ fn listen(
         });
     }
     report.metadata = songs.into_metadata();
+}
+
+/// Less decoded audio than this gives no bitrate: too few bytes to tell
+const MIN_KBPS_AUDIO_S: f64 = 0.5;
+
+/// The stream's real bitrate: every byte received over the audio decoded
+/// from them. The decoder here keeps up with the network, so the server's
+/// start-up burst counts on both sides and doesn't inflate the rate, as
+/// dividing by the time listened would.
+fn stream_kbps(bytes: u64, decoded_s: f64) -> Option<f64> {
+    (decoded_s >= MIN_KBPS_AUDIO_S).then(|| round1(bytes as f64 * 8.0 / 1000.0 / decoded_s))
+}
+
+/// The audio's own bitrate: the bytes of the packets decoded over the
+/// time they play for
+fn audio_kbps(stats: &DecoderStats) -> Option<f64> {
+    let (bytes, micros) = stats.audio_totals();
+    stream_kbps(bytes, micros as f64 / 1e6)
 }
 
 /// Song info seen during the listen
@@ -536,8 +569,31 @@ mod tests {
         assert!(valid_url("ftp://radio.example/live")
             .unwrap_err()
             .contains("ftp"));
-        assert!(valid_url("radio.example/live").is_err());
         assert!(valid_url("").is_err());
+    }
+
+    #[test]
+    fn a_missing_scheme_says_how_to_fix_it() {
+        for typed in [
+            "radio.example/live",
+            "radio.example:8000/live",
+            "localhost:8000",
+        ] {
+            assert_eq!(valid_url(typed).unwrap_err(), NO_SCHEME, "{typed}");
+        }
+        let message = valid_url("http://radio.example:99999/").unwrap_err();
+        assert!(
+            message.starts_with("Not a valid web address ("),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_bitrate_comes_from_the_audio_not_the_clock() {
+        // 128 kbps for 12 s: a 2 s burst, then 10 s listened
+        let bytes = 128_000 / 8 * 12;
+        assert_eq!(stream_kbps(bytes, 12.0), Some(128.0));
+        assert_eq!(stream_kbps(bytes, 0.1), None);
     }
 
     #[test]

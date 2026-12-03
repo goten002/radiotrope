@@ -12,14 +12,18 @@
 //! The taps never block playback: batches are handed over with `try_send`,
 //! and if the writer falls behind, batches are dropped and counted.
 //!
+//! The file is written under a hidden temporary name and gets its own name
+//! when it is complete (see [`recover_partial_recordings`] for one a crash
+//! left behind).
+//!
 //! The same taps also feed [`Listen`], which streams the station to phones.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::mem;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,14 +36,17 @@ use crate::error::RadioError;
 mod listen;
 mod mp3;
 mod opus;
+mod part;
 mod wav;
 
 pub use listen::{
-    listen_opus_kbps, Listen, ListenError, ListenStream, LISTEN_CHANNELS, LISTEN_OPUS_FRAME,
-    LISTEN_OPUS_RATE, MAX_LISTENERS,
+    listen_opus_kbps, Listen, ListenError, ListenStream, LISTEN_CHANNELS,
+    LISTEN_CONSTANT_FROM_KBPS, LISTEN_HIGH_KBPS, LISTEN_LOW_KBPS, LISTEN_MID_KBPS,
+    LISTEN_OPUS_FRAME, LISTEN_OPUS_RATE, MAX_LISTENERS,
 };
 #[cfg(test)]
 pub(crate) use opus::encode_ogg_opus;
+pub use part::{recover_partial_recordings, Recovered};
 
 /// Samples per batch sent to the writer (about 46 ms of 44.1 kHz stereo).
 const BATCH_SAMPLES: usize = 4096;
@@ -70,6 +77,61 @@ impl TapPoint {
         match self {
             TapPoint::BeforeEq => 1,
             TapPoint::AfterEq => 2,
+        }
+    }
+}
+
+/// Bits of a [`Running`] word below the generation: the tap's id
+const TAP_BITS: u32 = 8;
+
+/// A generation and the tap it takes its audio from, in one word, so a
+/// tap reads both at once: the generation above the tap's id.
+///
+/// Kept apart, a tap could read the tap point of a recording, and then,
+/// after that one stopped and the next started at the other tap point,
+/// the next one's generation: a batch from the wrong tap in the new file.
+///
+/// Generations count up from 1 and need 56 bits only after 2^56 starts:
+/// they can't run out.
+#[derive(Debug, Default)]
+struct Running(AtomicU64);
+
+impl Running {
+    fn pack(generation: u64, tap_id: u8) -> u64 {
+        generation << TAP_BITS | u64::from(tap_id)
+    }
+
+    fn load(&self) -> (u64, u8) {
+        let word = self.0.load(Ordering::SeqCst);
+        (word >> TAP_BITS, word as u8)
+    }
+
+    /// The generation if it takes audio from `tap`, else 0
+    fn generation_for(&self, tap: TapPoint, default_tap: TapPoint) -> u64 {
+        self.generation_for_with(tap, default_tap, || {})
+    }
+
+    /// [`generation_for`](Self::generation_for), with `between` run after
+    /// the read: the tests put a stop and a start there. Nothing is left
+    /// of it in `generation_for`.
+    #[inline(always)]
+    fn generation_for_with(
+        &self,
+        tap: TapPoint,
+        default_tap: TapPoint,
+        between: impl FnOnce(),
+    ) -> u64 {
+        let (generation, tap_id) = self.load();
+        between();
+        let at = if tap_id == 0 {
+            default_tap.id()
+        } else {
+            tap_id
+        };
+        if at == tap.id() {
+            generation
+        } else {
+            0
         }
     }
 }
@@ -111,7 +173,9 @@ pub struct RecordingTags {
 /// What to record and where
 #[derive(Debug, Clone)]
 pub struct RecordingOptions {
-    /// File to create. It must not exist yet.
+    /// File to create. It must not exist yet. It is written under a hidden
+    /// temporary name and gets this one when the recording ends (a
+    /// numbered one if this was taken meanwhile).
     pub path: PathBuf,
     pub format: RecordingFormat,
     /// Bitrate for MP3 and Opus, in kbps (clamped to what each supports);
@@ -124,6 +188,8 @@ pub struct RecordingOptions {
 /// Progress of the current (or just finished) recording
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordingStatus {
+    /// The recording's file: while it runs, the name it will get; once
+    /// stopped, where it is
     pub path: PathBuf,
     /// Bytes written to the file so far
     pub bytes_written: u64,
@@ -151,6 +217,8 @@ struct WriterStats {
     dropped_batches: AtomicU64,
     failed: AtomicBool,
     error: Mutex<Option<String>>,
+    /// Where the file went once complete, when not the path asked for
+    saved_as: Mutex<Option<PathBuf>>,
 }
 
 struct ActiveRecording {
@@ -210,10 +278,9 @@ impl ActiveRecording {
 #[derive(Default)]
 struct RecorderShared {
     active: Mutex<Option<ActiveRecording>>,
-    /// Generation of the running recording, 0 when idle
-    generation: AtomicU64,
-    /// `TapPoint::id()` of the running recording, 0 when idle
-    tap: AtomicU8,
+    /// Generation of the running recording and its `TapPoint::id()`, 0
+    /// when idle
+    running: Running,
     next_generation: AtomicU64,
 }
 
@@ -243,21 +310,19 @@ impl Recorder {
         if self.lock_active().is_some() {
             return Err(RadioError::Audio("Already recording".to_string()));
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&options.path)
-            .map_err(|e| {
-                RadioError::Audio(format!("Cannot create {}: {e}", options.path.display()))
-            })?;
-        self.start_writing(options, file)
+        let file = part::create(&options.path).map_err(|e| {
+            RadioError::Audio(format!("Can't create {}: {e}", options.path.display()))
+        })?;
+        self.start_writing(options, file, true)
     }
 
-    /// Start recording into `file` (created for `options.path`)
+    /// Start recording into `file` (created for `options.path`). With
+    /// `temporary`, `file` is the temporary file, named once complete.
     fn start_writing(
         &self,
         options: RecordingOptions,
         mut file: impl RecordingFile + Send + 'static,
+        temporary: bool,
     ) -> Result<(), RadioError> {
         let mut active = self.lock_active();
         if active.is_some() {
@@ -270,11 +335,16 @@ impl Recorder {
         // Header patches at the end need a file that can seek (a pipe can't)
         let seekable = file.stream_position().is_ok();
         let writer_stats = stats.clone();
+        let wanted = options.path.clone();
         let handle = thread::Builder::new()
             .name("recording-writer".to_string())
             .spawn(move || {
                 let encoder = new_encoder(format, tags, kbps, seekable);
-                writer_loop(file, encoder, rx, writer_stats)
+                // Returns once the file is complete and closed
+                writer_loop(file, encoder, rx, &writer_stats);
+                if temporary {
+                    name_finished_file(&wanted, &writer_stats);
+                }
             })
             .map_err(|e| RadioError::Audio(format!("Failed to spawn recording thread: {e}")))?;
 
@@ -286,8 +356,10 @@ impl Recorder {
             handle: Some(handle),
             stats,
         });
-        self.shared.tap.store(options.tap.id(), Ordering::SeqCst);
-        self.shared.generation.store(generation, Ordering::SeqCst);
+        self.shared.running.0.store(
+            Running::pack(generation, options.tap.id()),
+            Ordering::SeqCst,
+        );
         Ok(())
     }
 
@@ -304,8 +376,7 @@ impl Recorder {
     fn stop_within(&self, timeout: Duration) -> Option<RecordingStatus> {
         let mut active = {
             let mut guard = self.lock_active();
-            self.shared.generation.store(0, Ordering::SeqCst);
-            self.shared.tap.store(0, Ordering::SeqCst);
+            self.shared.running.0.store(0, Ordering::SeqCst);
             guard.take()?
         };
         let finished = active.finish(Instant::now() + timeout);
@@ -318,7 +389,7 @@ impl Recorder {
 
     /// Whether a recording is running
     pub fn is_recording(&self) -> bool {
-        self.shared.generation.load(Ordering::SeqCst) != 0
+        self.shared.running.load().0 != 0
     }
 
     /// Progress of the running recording, `None` when idle.
@@ -331,11 +402,8 @@ impl Recorder {
 
     /// Generation of the running recording if it records from `tap`, else 0.
     fn generation_for(&self, tap: TapPoint) -> u64 {
-        if self.shared.tap.load(Ordering::SeqCst) == tap.id() {
-            self.shared.generation.load(Ordering::SeqCst)
-        } else {
-            0
-        }
+        // Idle is 0: no tap's, whatever the default
+        self.shared.running.generation_for(tap, tap)
     }
 
     /// Hand a batch to the writer if recording `generation` is still running.
@@ -386,8 +454,13 @@ fn status_of(path: &Path, stats: &WriterStats) -> RecordingStatus {
     } else {
         None
     };
+    let saved_as = stats
+        .saved_as
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     RecordingStatus {
-        path: path.to_path_buf(),
+        path: saved_as.unwrap_or_else(|| path.to_path_buf()),
         bytes_written: stats.bytes_written.load(Ordering::Relaxed),
         duration: Duration::from_micros(stats.duration_micros.load(Ordering::Relaxed)),
         dropped_batches: stats.dropped_batches.load(Ordering::Relaxed),
@@ -662,11 +735,41 @@ fn writer_loop<F: RecordingFile>(
     file: F,
     encoder: Box<dyn AudioEncoder>,
     rx: Receiver<WriterMsg>,
-    stats: Arc<WriterStats>,
+    stats: &WriterStats,
 ) {
-    if let Err(e) = write_recording(file, encoder, &rx, &stats) {
-        *stats.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-        stats.failed.store(true, Ordering::SeqCst);
+    if let Err(e) = write_recording(file, encoder, &rx, stats) {
+        fail(stats, e);
+    }
+}
+
+/// Note that writing failed, unless it already had (the first reason is
+/// the one to tell)
+fn fail(stats: &WriterStats, error: String) {
+    let mut slot = stats.error.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(error);
+    }
+    stats.failed.store(true, Ordering::SeqCst);
+}
+
+/// Give the finished recording of `wanted` its name, also after a write
+/// error: what was written plays
+fn name_finished_file(wanted: &Path, stats: &WriterStats) {
+    match part::finish(wanted) {
+        Ok(saved) => {
+            if saved != wanted {
+                *stats.saved_as.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
+            }
+        }
+        Err(e) => {
+            // It stays under its temporary name, which is where it is
+            let temporary = part::part_path(wanted);
+            fail(
+                stats,
+                format!("Can't name the recording {}: {e}", wanted.display()),
+            );
+            *stats.saved_as.lock().unwrap_or_else(|e| e.into_inner()) = Some(temporary);
+        }
     }
 }
 
@@ -934,6 +1037,54 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_never_feeds_the_next_recording_at_another_tap_point() {
+        // The tap before the EQ checks what to record: a recording there.
+        // Then that one stops and the next starts after the EQ. Read as
+        // two values, the tap point and then the generation, the tap found
+        // its point and the next recording's generation, and handed it a
+        // batch from before the EQ.
+        let (first, second) = (temp_path("tap-race-1"), temp_path("tap-race-2"));
+        let recorder = Recorder::new();
+        recorder.start(options(&first, TapPoint::BeforeEq)).unwrap();
+        let old = recorder.generation_for(TapPoint::BeforeEq);
+        assert_ne!(old, 0);
+        let seen = recorder.shared.running.generation_for_with(
+            TapPoint::BeforeEq,
+            TapPoint::BeforeEq,
+            || {
+                recorder.stop().unwrap();
+                recorder.start(options(&second, TapPoint::AfterEq)).unwrap();
+            },
+        );
+        let new = recorder.generation_for(TapPoint::AfterEq);
+        assert_ne!(new, 0);
+        assert_eq!(seen, old, "the stopped one, which takes nothing more");
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
+
+        // What the tap gathered for the stopped one goes nowhere
+        recorder.submit(seen, 44_100, 2, vec![0.5; 4096]);
+        let status = recorder.stop().unwrap();
+        assert_eq!(status.duration, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_recordings_tap_point_and_generation_change_together() {
+        let path = temp_path("tap-word");
+        let recorder = Recorder::new();
+        assert!(!recorder.is_recording());
+        assert_eq!(recorder.shared.running.load(), (0, 0));
+        recorder.start(options(&path, TapPoint::AfterEq)).unwrap();
+        let (generation, tap) = recorder.shared.running.load();
+        assert_eq!(tap, TapPoint::AfterEq.id());
+        assert_eq!(recorder.generation_for(TapPoint::AfterEq), generation);
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
+        recorder.stop().unwrap();
+        assert_eq!(recorder.shared.running.load(), (0, 0));
+        assert_eq!(recorder.generation_for(TapPoint::AfterEq), 0);
+        assert_eq!(recorder.generation_for(TapPoint::BeforeEq), 0);
+    }
+
+    #[test]
     fn only_the_chosen_tap_records() {
         let path = temp_path("tap-choice");
         let recorder = Recorder::new();
@@ -1023,6 +1174,89 @@ mod tests {
         assert!(recorder.start(options(&third, TapPoint::BeforeEq)).is_err());
         recorder.stop().unwrap();
         assert!(recorder.stop().is_none());
+    }
+
+    const FORMATS: [RecordingFormat; 3] = [
+        RecordingFormat::Mp3,
+        RecordingFormat::Opus,
+        RecordingFormat::Wav,
+    ];
+
+    #[test]
+    fn recording_is_hidden_until_it_is_complete() {
+        for format in FORMATS {
+            let path = temp_path(&format!("hidden-{format:?}")).with_extension(format.extension());
+            let part = part::part_path(&path);
+            let recorder = Recorder::new();
+            let mut opts = options(&path, TapPoint::BeforeEq);
+            opts.format = format;
+            recorder.start(opts).unwrap();
+            play_through(
+                SamplesBuffer::new(
+                    NonZero::new(2).unwrap(),
+                    NonZero::new(44_100).unwrap(),
+                    sine(44_100, 2, 0.5),
+                ),
+                &recorder,
+                TapPoint::BeforeEq,
+            );
+            assert!(part.exists() && !path.exists(), "{format:?}");
+            // While it runs, the name it will get is the one to show
+            assert_eq!(recorder.status().unwrap().path, path);
+
+            let status = recorder.stop().unwrap();
+            assert_eq!(status.error, None);
+            assert_eq!(status.path, path);
+            assert!(path.exists() && !part.exists(), "{format:?}");
+            let (_, _, frames) = decode(&path, format.extension());
+            assert!(frames > 0, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_taken_meanwhile_gets_a_number() {
+        let path = temp_path("taken-meanwhile");
+        let recorder = Recorder::new();
+        recorder.start(options(&path, TapPoint::BeforeEq)).unwrap();
+        std::fs::write(&path, b"someone else's").unwrap();
+        let status = recorder.stop().unwrap();
+        assert_eq!(status.path, path.with_file_name("test (2).mp3"));
+        assert!(status.path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn leftovers_with_audio_are_saved_and_empty_ones_removed() {
+        for format in FORMATS {
+            let ext = format.extension();
+            // A crash leaves the temporary file as it was
+            let (with_audio, _) = record(&format!("left-{format:?}"), format, &[(44_100, 2, 1.0)]);
+            let dir = with_audio.parent().unwrap().to_path_buf();
+            std::fs::rename(&with_audio, part::part_path(&with_audio)).unwrap();
+
+            let empty = dir.join(format!("Empty FM.{ext}"));
+            let recorder = Recorder::new();
+            let mut opts = options(&empty, TapPoint::BeforeEq);
+            opts.format = format;
+            recorder.start(opts).unwrap();
+            recorder.stop().unwrap();
+            std::fs::rename(&empty, part::part_path(&empty)).unwrap();
+
+            let mut done = recover_partial_recordings(&dir);
+            done.sort_by_key(|r| matches!(r, Recovered::Removed(_)));
+            assert_eq!(
+                done,
+                [
+                    Recovered::Saved(with_audio.clone()),
+                    Recovered::Removed(part::part_path(&empty)),
+                ],
+                "{format:?}"
+            );
+            let (_, _, frames) = decode(&with_audio, ext);
+            assert!(frames > 0, "{format:?}");
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+            assert_eq!(left.len(), 1, "{format:?}");
+        }
     }
 
     #[test]
@@ -1581,7 +1815,11 @@ mod tests {
         let (release, released) = bounded::<()>(0);
         let recorder = Recorder::new();
         recorder
-            .start_writing(wav_options(Path::new("stuck")), StuckDisk { released })
+            .start_writing(
+                wav_options(Path::new("stuck")),
+                StuckDisk { released },
+                false,
+            )
             .unwrap();
         play_through(half_a_second(), &recorder, TapPoint::BeforeEq);
 
@@ -1600,7 +1838,7 @@ mod tests {
 
         // The stuck writer doesn't block the next recording
         recorder
-            .start_writing(wav_options(Path::new("next")), full_disk(usize::MAX))
+            .start_writing(wav_options(Path::new("next")), full_disk(usize::MAX), false)
             .unwrap();
         play_through(half_a_second(), &recorder, TapPoint::BeforeEq);
         let status = recorder.stop().unwrap();
@@ -1613,7 +1851,7 @@ mod tests {
     fn a_crashed_writer_is_not_reported_as_saved() {
         let recorder = Recorder::new();
         recorder
-            .start_writing(wav_options(Path::new("crash")), PanickingDisk)
+            .start_writing(wav_options(Path::new("crash")), PanickingDisk, false)
             .unwrap();
         play_through(half_a_second(), &recorder, TapPoint::BeforeEq);
 
@@ -1652,7 +1890,7 @@ mod tests {
         let recorder = Recorder::new();
         let opts = options(Path::new("pipe"), TapPoint::BeforeEq);
         recorder
-            .start_writing(opts, Unseekable(disk.clone()))
+            .start_writing(opts, Unseekable(disk.clone()), false)
             .unwrap();
         play_through(half_a_second(), &recorder, TapPoint::BeforeEq);
         let status = recorder.stop().unwrap();

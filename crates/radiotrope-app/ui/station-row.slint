@@ -1,0 +1,123 @@
+// The parts a station row is made of, shared by the favorites list and the
+// search results so the two can't drift apart: the background, the logo
+// and the playback mark after the name.
+
+import { Theme } from "defaults.slint";
+import { Icon, NowPlayingBars, Motion } from "components.slint";
+
+// What the player is doing with a row's station
+export enum StationState { none, loading, playing, failed }
+
+// Background of a station row in a list: the current station (playing,
+// connecting or failed) has a tint and a rail on the left. A failure shows
+// only in the danger alert mark, so the name stays neutral then. The list
+// decides what is highlighted (pointer or arrow keys, both look the same)
+// and what is lifted (dragged).
+export component StationRowSurface inherits Rectangle {
+    in property <bool> current;
+    in property <bool> failed;
+    in property <bool> highlighted;
+    in property <bool> lifted;
+    out property <color> name-color: root.current && !root.failed ? Theme.accent-text : Theme.text-primary;
+    // Faint text on this row: tertiary drops under 4.5:1 on the highlight
+    // and on the tint
+    out property <color> faint-color: root.current || root.highlighted || root.lifted
+        ? Theme.text-secondary : Theme.text-tertiary;
+
+    border-radius: Theme.radius-md;
+    // What the row is, the current station's tint, changes at once. A list
+    // that reuses its rows (the search results) hands a row another
+    // station as it scrolls or resizes: a fade would show the tint leaving
+    // a station that never had it (FIX-5).
+    background: root.current ? Theme.accent-tint : transparent;
+
+    // What the pointer and the keys do to the row fades in and out, over
+    // the tint: the current row gets the stronger tint while highlighted
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.lifted ? Theme.elevated
+            : !root.highlighted ? transparent
+            : root.current ? Theme.accent-tint-raise : Theme.pressed-bg;
+        animate background { duration: Theme.fast; }
+    }
+
+    if root.current: Rectangle {
+        x: 0;
+        y: Theme.space-8;
+        width: 3px;
+        height: parent.height - 2 * self.y;
+        background: Theme.accent-graphic;
+        border-radius: self.width / 2;
+    }
+}
+
+// A station's logo, or a radio in its place: the one tile of the header,
+// the favorites list and the search results. Always the same background,
+// hairline edge and corners; the radio is in the accent for graphics and
+// scales with the tile. Only the size differs, and the header's is raised.
+export component StationLogo inherits Rectangle {
+    in property <image> logo;
+    in property <bool> has-logo: root.logo.width > 0;
+    // Side of the square tile
+    in property <length> size: 40px;
+    // A soft shadow under the tile (the header's)
+    in property <bool> raised: false;
+
+    width: root.size;
+    height: root.size;
+    background: Theme.logo-tile;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    drop-shadow-blur: root.raised ? 14px : 0px;
+    drop-shadow-offset-y: root.raised ? 3px : 0px;
+    drop-shadow-color: root.raised ? Theme.shadow-soft : transparent;
+    clip: true;
+
+    if root.has-logo: Image {
+        source: root.logo;
+        width: parent.width;
+        height: parent.height;
+        image-fit: contain;
+        // Decoration: the station's name is the text beside it
+        accessible-role: none;
+    }
+
+    if !root.has-logo: Icon {
+        source: @image-url("icons/radio.svg");
+        // 18px in a row's 40px tile, 34px in the header's 76px one
+        width: Math.round(root.size * 0.44 / 2px) * 2px;
+        height: self.width;
+        colorize: Theme.accent-graphic;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+// The mark after a station's name: bars only while audio plays, a spinner
+// while connecting, a red alert on errors. Takes no room otherwise.
+export component StationStateMark inherits VerticalLayout {
+    in property <StationState> state;
+
+    alignment: center;
+    horizontal-stretch: 0;
+    visible: root.state != StationState.none;
+    width: root.state == StationState.none ? 0px : Theme.icon-compact;
+
+    if root.state == StationState.playing: NowPlayingBars {}
+
+    if root.state == StationState.loading: Icon {
+        source: @image-url("icons/spinner.svg");
+        width: Theme.icon-sm;
+        height: Theme.icon-sm;
+        colorize: Theme.accent-graphic;
+        rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
+    }
+
+    if root.state == StationState.failed: Icon {
+        source: @image-url("icons/circle-alert.svg");
+        width: Theme.icon-compact;
+        height: Theme.icon-compact;
+        colorize: Theme.danger-text;
+    }
+}

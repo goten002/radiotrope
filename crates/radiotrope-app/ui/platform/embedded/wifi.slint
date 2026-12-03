@@ -9,6 +9,8 @@ export global Platform {
     out property <bool> has-window-frame: false;
     // A system tray icon, and the View menu's tray options
     out property <bool> has-tray: false;
+    // Media keys and the system's media controls: not on the kiosk
+    out property <bool> has-media-controls: false;
     // The OS reports its light/dark setting: the View menu's System Theme
     // (no desktop to ask on the Pi)
     out property <bool> has-system-theme: false;
@@ -17,6 +19,15 @@ export global Platform {
     // The Open menu ends in Power Off and Restart instead of Quit: the
     // player is the whole screen, so quitting would only leave it black
     out property <bool> has-power-off: true;
+    // Finger-sized controls (44px targets) in the dialogs that have them.
+    // The kiosk has a touch screen only.
+    in property <bool> touch: true;
+    // The desktop's macOS choices (see ../desktop/wifi.slint): none here
+    in property <bool> macos: false;
+    out property <bool> has-frame-choice: false;
+    out property <bool> has-close-to-tray: false;
+    out property <bool> has-minimize-to-tray: false;
+    out property <bool> has-start-at-login: false;
 }
 
 export { WifiSettingsDialog, WifiNetworkEntry } from "../../dialogs/wifi-settings.slint";

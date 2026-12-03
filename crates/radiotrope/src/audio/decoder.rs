@@ -21,17 +21,22 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{BitReaderLtr, MediaSourceStream, ReadBitsLtr, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
-use symphonia_adapter_fdk_aac::AacDecoder as LibAacDecoder;
 use symphonia_adapter_libopus::OpusDecoder as LibOpusDecoder;
 
 use crate::config::timeouts::PROBE_TIMEOUT_SECS;
 use crate::error::RadioError;
 
+use super::aac::{self, AAC_SAMPLE_RATES, AOT_PS, AOT_SBR};
+use super::fmp4_restart::{Fmp4Restarts, FRAGMENTS_PER_DEMUXER};
 use super::stats::DecoderStats;
 use super::types::CodecInfo;
 
 /// The format reader produced by a successful probe
 pub type ProbedFormat = Box<dyn FormatReader>;
+
+/// Starts a new demuxer where a fragmented MP4 stream stopped for one (see
+/// [`super::fmp4_restart`]). `None` when the stream has ended.
+type Restart = Box<dyn FnMut() -> Option<Result<ProbedFormat, RadioError>> + Send + Sync>;
 
 /// Unreadable stretches the demuxer may report in a row before the stream
 /// counts as broken. A live stream can carry garbage: an ICY reconnect
@@ -57,21 +62,17 @@ pub fn codec_type_to_name(codec: AudioCodecId) -> String {
         CODEC_ID_PCM_ALAW => "PCM A-law".to_string(),
         CODEC_ID_PCM_MULAW => "PCM u-law".to_string(),
         CODEC_ID_ALAC => "ALAC".to_string(),
+        // Not decoded: named for the message that says so
+        CODEC_ID_AC3 => "AC-3".to_string(),
+        CODEC_ID_EAC3 => "E-AC-3".to_string(),
+        CODEC_ID_DCA => "DTS".to_string(),
         _ => "Audio".to_string(),
     }
 }
 
-/// Audio object types that name SBR outright: HE-AAC and HE-AAC v2
-const AOT_SBR: u32 = 5;
-const AOT_PS: u32 = 29;
 /// USAC (xHE-AAC). It has an SBR of its own, but it is not HE-AAC: it
 /// shows as plain AAC (only "AAC" and "AAC+" are shown)
 const AOT_USAC: u32 = 42;
-
-/// Sampling rates by `samplingFrequencyIndex` (ISO/IEC 14496-3, 1.6.3.3)
-const AAC_SAMPLE_RATES: [u32; 13] = [
-    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
-];
 
 /// Whether an AAC stream is AAC+ (HE-AAC v1 or v2), given the rate its
 /// first frame decoded at.
@@ -81,9 +82,14 @@ const AAC_SAMPLE_RATES: [u32; 13] = [
 /// declares that core rate in its header; MP4 gives it in the
 /// AudioSpecificConfig, or names SBR there outright. The rare single-rate
 /// SBR, which keeps the rate, reads as plain AAC, and so does USAC.
+///
+/// The name says what plays: without libfdk-aac only the AAC-LC core of
+/// an AAC+ stream does, at the rate it declares, and that is plain AAC.
 fn is_aac_plus(params: &AudioCodecParameters, decoded_rate: u32) -> bool {
     let core_rate = match params.extra_data.as_deref().and_then(audio_specific_config) {
-        Some((AOT_SBR | AOT_PS, _)) => return true,
+        Some((AOT_SBR | AOT_PS, core)) => {
+            return aac::active().decodes_he_aac() || decoded_rate > core
+        }
         Some((AOT_USAC, _)) => return false,
         Some((_, rate)) => Some(rate),
         None => params.sample_rate,
@@ -108,10 +114,10 @@ fn audio_specific_config(config: &[u8]) -> Option<(u32, u32)> {
 /// Create a codec registry with Opus support via libopus
 pub fn create_codec_registry() -> CodecRegistry {
     let mut registry = CodecRegistry::new();
-    // Register built-in codecs first (includes symphonia's AAC)
     symphonia::default::register_enabled_codecs(&mut registry);
-    // Override AAC with FDK AAC (supports HE-AAC v1/v2 with SBR)
-    registry.register_audio_decoder::<LibAacDecoder>();
+    // AAC: the system's FDK AAC if it is installed (HE-AAC v1/v2 with
+    // SBR), or the built-in AAC-LC decoder
+    aac::register(&mut registry);
     registry.register_audio_decoder::<LibOpusDecoder>();
     registry
 }
@@ -133,11 +139,58 @@ pub fn start_probe<R: Read + Seek + Send + Sync + 'static>(
 /// Building the source decodes the first packet, which reads from the
 /// stream and can block for as long as the station takes to send it. Doing
 /// that here keeps the caller (the engine's command loop) responsive.
+///
+/// An endless fragmented MP4 stream (an HLS station with fMP4 segments) is
+/// read by one demuxer after another: see [`super::fmp4_restart`].
 pub fn start_open<R: Read + Seek + Send + Sync + 'static>(
     reader: R,
     format_hint: Option<String>,
 ) -> Result<Receiver<Result<SymphoniaSource, RadioError>>, RadioError> {
-    spawn_probe(reader, format_hint, SymphoniaSource::from_probed)
+    start_open_restarting(reader, format_hint, FRAGMENTS_PER_DEMUXER)
+}
+
+/// [`start_open`], with a new demuxer every `fragments` fragments of a
+/// fragmented MP4 stream
+fn start_open_restarting<R: Read + Send + Sync + 'static>(
+    reader: R,
+    format_hint: Option<String>,
+    fragments: u32,
+) -> Result<Receiver<Result<SymphoniaSource, RadioError>>, RadioError> {
+    let reader = Fmp4Restarts::every(reader, fragments);
+    let stream = reader.clone();
+    let restart: Restart = Box::new(move || {
+        stream
+            .resume()
+            .then(|| probe(media_source(stream.clone()), Some("mp4")))
+    });
+    spawn_probe(reader, format_hint, move |format| {
+        let mut source = SymphoniaSource::from_probed(format)?;
+        source.restart = Some(restart);
+        Ok(source)
+    })
+}
+
+fn media_source<R: Read + Send + Sync + 'static>(reader: R) -> MediaSourceStream<'static> {
+    MediaSourceStream::new(Box::new(ReadOnlySource::new(reader)), Default::default())
+}
+
+/// Find the format of `mss` and make its demuxer
+fn probe(
+    mss: MediaSourceStream<'static>,
+    format_hint: Option<&str>,
+) -> Result<ProbedFormat, RadioError> {
+    let mut hint = Hint::new();
+    if let Some(ext) = format_hint {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| RadioError::Decode(format!("Probe error: {}", e)))
 }
 
 fn spawn_probe<R, T, F>(
@@ -146,30 +199,17 @@ fn spawn_probe<R, T, F>(
     finish: F,
 ) -> Result<Receiver<Result<T, RadioError>>, RadioError>
 where
-    R: Read + Seek + Send + Sync + 'static,
+    R: Read + Send + Sync + 'static,
     T: Send + 'static,
     F: FnOnce(ProbedFormat) -> Result<T, RadioError> + Send + 'static,
 {
-    let source = ReadOnlySource::new(reader);
-    let mss = MediaSourceStream::new(Box::new(source), Default::default());
-
-    let format_opts = FormatOptions::default();
-    let metadata_opts = MetadataOptions::default();
-    let mut hint = Hint::new();
-
-    if let Some(ref ext) = format_hint {
-        hint.with_extension(ext);
-    }
+    let mss = media_source(reader);
 
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("symphonia-probe".to_string())
         .spawn(move || {
-            let probe = symphonia::default::get_probe();
-            let result = probe
-                .probe(&hint, mss, format_opts, metadata_opts)
-                .map_err(|e| RadioError::Decode(format!("Probe error: {}", e)))
-                .and_then(finish);
+            let result = probe(mss, format_hint.as_deref()).and_then(finish);
             let _ = tx.send(result);
         })
         .map_err(|e| RadioError::Audio(format!("Failed to spawn probe thread: {}", e)))?;
@@ -177,21 +217,33 @@ where
     Ok(rx)
 }
 
+/// The first audio track of `format`
+fn audio_track(format: &dyn FormatReader) -> Option<(u32, &AudioCodecParameters)> {
+    format.tracks().iter().find_map(|t| match &t.codec_params {
+        Some(CodecParameters::Audio(params))
+            if params.codec != symphonia::core::codecs::audio::CODEC_ID_NULL_AUDIO =>
+        {
+            Some((t.id, params))
+        }
+        _ => None,
+    })
+}
+
+/// Whether a decoder made for `a` goes on with `b`: the same codec with the
+/// same setup
+fn same_setup(a: &AudioCodecParameters, b: &AudioCodecParameters) -> bool {
+    a.codec == b.codec
+        && a.sample_rate == b.sample_rate
+        && a.channels == b.channels
+        && a.extra_data == b.extra_data
+}
+
 /// Find the first audio track of `format` and make a decoder for it
 fn open_audio_track(
     format: &dyn FormatReader,
 ) -> Result<(u32, AudioCodecParameters, Box<dyn AudioDecoder>), RadioError> {
-    let (track_id, codec_params) = format
-        .tracks()
-        .iter()
-        .find_map(|t| match &t.codec_params {
-            Some(CodecParameters::Audio(params))
-                if params.codec != symphonia::core::codecs::audio::CODEC_ID_NULL_AUDIO =>
-            {
-                Some((t.id, params.clone()))
-            }
-            _ => None,
-        })
+    let (track_id, codec_params) = audio_track(format)
+        .map(|(id, params)| (id, params.clone()))
         .ok_or_else(|| RadioError::Decode("No audio track found".to_string()))?;
 
     let codec_name = codec_type_to_name(codec_params.codec);
@@ -228,6 +280,8 @@ pub struct SymphoniaSource {
     demux_errors: u32,
     /// Microseconds of audio decoded, for the stream buffer's byte rate
     decoded_time: Option<Arc<AtomicU64>>,
+    /// For a stream that is read by one demuxer after another
+    restart: Option<Restart>,
 }
 
 impl SymphoniaSource {
@@ -301,6 +355,7 @@ impl SymphoniaSource {
             decoder_stats: Arc::new(DecoderStats::new()),
             demux_errors: 0,
             decoded_time: None,
+            restart: None,
         };
 
         // Pre-decode the first frame to discover the actual output sample rate.
@@ -404,12 +459,39 @@ impl SymphoniaSource {
         Ok(())
     }
 
+    /// Go on with a new demuxer where the stream stopped for one: every
+    /// few fragments of an endless fragmented MP4, and at a new init
+    /// segment. The decoder plays on unless the new demuxer's track is set
+    /// up otherwise (the station changed its encoding). False when the
+    /// stream has ended, or can't be read any further.
+    fn restart_demuxer(&mut self) -> bool {
+        let format = match self.restart.as_mut().and_then(|restart| restart()) {
+            None => return false,
+            Some(Ok(format)) => format,
+            Some(Err(e)) => return self.fail(e.to_string()),
+        };
+        self.format = format;
+        match audio_track(self.format.as_ref()) {
+            Some((id, params)) if same_setup(params, &self.codec_params) => {
+                self.track_id = id;
+                true
+            }
+            _ => match self.reset_track() {
+                Ok(()) => true,
+                Err(e) => self.fail(e.to_string()),
+            },
+        }
+    }
+
     fn decode_next_packet(&mut self) -> bool {
         use symphonia::core::errors::Error;
 
         loop {
             match self.format.next_packet() {
                 Ok(None) => {
+                    if self.restart_demuxer() {
+                        continue;
+                    }
                     // Clean EOF — stream ended naturally, no error stored
                     return false;
                 }
@@ -419,6 +501,10 @@ impl SymphoniaSource {
                     }
 
                     match self.decoder.decode(&packet) {
+                        // A decoder that is still finding out what the
+                        // stream is (AudioToolbox, for a frame or two) has
+                        // nothing to play yet, and no format to go by
+                        Ok(decoded) if decoded.frames() == 0 => continue,
                         Ok(decoded) => {
                             let spec = decoded.spec();
                             let rate = spec.rate();
@@ -430,8 +516,9 @@ impl SymphoniaSource {
                             }
                             self.decoder_stats.record_frame();
                             self.demux_errors = 0;
+                            let micros = decoded.frames() as u64 * 1_000_000 / rate as u64;
+                            self.decoder_stats.record_audio(packet.data.len(), micros);
                             if let Some(time) = &self.decoded_time {
-                                let micros = decoded.frames() as u64 * 1_000_000 / rate as u64;
                                 time.fetch_add(micros, Ordering::Relaxed);
                             }
 
@@ -463,6 +550,9 @@ impl SymphoniaSource {
                     }
                 }
                 Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if self.restart_demuxer() {
+                        continue;
+                    }
                     // Clean EOF — stream ended naturally, no error stored
                     return false;
                 }
@@ -1429,6 +1519,74 @@ mod tests {
         }
     }
 
+    // --- Fragmented MP4: HLS with an init segment (`#EXT-X-MAP`) ---
+
+    mod fmp4 {
+        use super::*;
+        use crate::stream::fmp4_fixture::{init_segment, media_segment, Track};
+
+        /// AAC-LC, 48 kHz stereo
+        const CONFIG: [u8; 2] = [0x11, 0x90];
+
+        #[test]
+        fn an_aac_track_without_the_sl_config_is_read() {
+            // Stations' packagers leave the SLConfigDescriptor out of the
+            // `esds`, though the standard asks for one. Symphonia refused
+            // the whole stream for it ("missing sl config descriptor").
+            let frames: [&[u8]; 4] = [&[1; 300], &[2; 310], &[3; 290], &[4; 305]];
+            for sl_config in [false, true] {
+                let track = Track::Aac {
+                    config: &CONFIG,
+                    sl_config,
+                };
+                let stream = [
+                    init_segment(track, 48_000, 2, 1024),
+                    media_segment(1, 0, &frames[..2], &[]),
+                    media_segment(2, 2048, &frames[2..], &[]),
+                ]
+                .concat();
+                let mut format = start_probe(Cursor::new(stream), Some("mp4".to_string()))
+                    .unwrap()
+                    .recv()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("SL config {sl_config}: {e}"));
+                let Some(CodecParameters::Audio(params)) = &format.tracks()[0].codec_params else {
+                    panic!("no audio track");
+                };
+                assert_eq!(params.codec, CODEC_ID_AAC);
+                assert_eq!(params.sample_rate, Some(48_000));
+                // The AudioSpecificConfig, which the AAC decoders start from
+                assert_eq!(params.extra_data.as_deref(), Some(&CONFIG[..]));
+
+                // The frames of both segments, as they are and in order
+                let mut packets = Vec::new();
+                while let Ok(Some(packet)) = format.next_packet() {
+                    packets.push((packet.pts.get(), packet.data.to_vec()));
+                }
+                let expected: Vec<(i64, Vec<u8>)> = frames
+                    .iter()
+                    .enumerate()
+                    .map(|(n, frame)| (n as i64 * 1024, frame.to_vec()))
+                    .collect();
+                assert_eq!(packets, expected, "SL config {sl_config}");
+            }
+        }
+
+        #[test]
+        fn a_codec_that_is_not_decoded_is_named() {
+            let stream = [
+                init_segment(Track::Ac3, 48_000, 2, 1536),
+                media_segment(1, 0, &[&[0; 400]], &[]),
+            ]
+            .concat();
+            let error = SymphoniaSource::new_with_hint(Cursor::new(stream), Some("mp4"))
+                .err()
+                .expect("AC-3 is not decoded")
+                .to_string();
+            assert!(error.contains("Unsupported codec: AC-3"), "{error}");
+        }
+    }
+
     // --- Stream changes mid-playback ---
 
     /// `secs` of a 440 Hz stereo tone at 48 kHz, as Ogg Opus
@@ -1476,6 +1634,9 @@ mod tests {
 
     // --- AAC and AAC+ ---
 
+    // The samples are encoded with FDK, which doesn't build with MSVC for
+    // ARM64 (see Cargo.toml)
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
     mod aac_plus {
         use super::*;
         use fdk_aac::enc::{
@@ -1547,6 +1708,585 @@ mod tests {
                 .codec_info()
         }
 
+        /// Whether AAC+ plays in full here: on macOS always (AudioToolbox),
+        /// elsewhere if the system has a libfdk-aac with HE-AAC. The tests
+        /// that need it pass without it, saying so.
+        fn he_aac_plays() -> bool {
+            let plays = aac::aac_decoder().decodes_he_aac();
+            if !plays {
+                eprintln!("skipped: no AAC+ decoder (no libfdk-aac with HE-AAC on this system)");
+            }
+            plays
+        }
+
+        /// `stream` as a system without libfdk-aac plays it
+        fn open_built_in(stream: Vec<u8>) -> SymphoniaSource {
+            let format = start_probe(Cursor::new(stream), Some("aac".to_string()))
+                .unwrap()
+                .recv()
+                .unwrap()
+                .unwrap();
+            aac::with_built_in_only(|| SymphoniaSource::from_probed(format)).unwrap()
+        }
+
+        /// The length in seconds and the peak of what `source` plays
+        fn played(source: SymphoniaSource) -> (f32, f32) {
+            let (rate, channels) = (source.sample_rate().get(), source.channels().get());
+            let samples: Vec<f32> = source.collect();
+            let secs = samples.len() as f32 / (rate * channels as u32) as f32;
+            (secs, samples.iter().fold(0.0, |peak, s| peak.max(s.abs())))
+        }
+
+        // --- with a decoder for AAC+: the system's libfdk-aac, or
+        // AudioToolbox on macOS ---
+
+        #[test]
+        fn aac_and_aac_plus_play_whole_with_the_system_library() {
+            if !he_aac_plays() {
+                return;
+            }
+            for (object_type, bit_rate, stereo) in [
+                (AudioObjectType::Mpeg4LowComplexity, 128_000, true),
+                (AudioObjectType::Mpeg4HeAac, 64_000, true),
+                (AudioObjectType::Mpeg4HeAac, 32_000, false),
+                (AudioObjectType::Mpeg4HeAacV2, 32_000, true),
+            ] {
+                let stream = adts(object_type, bit_rate, 44_100, stereo);
+                let source =
+                    SymphoniaSource::new_with_hint(Cursor::new(stream), Some("aac")).unwrap();
+                let slot = source.error_slot();
+                let stats = source.decoder_stats();
+                // The full band and both channels, whatever the profile
+                assert_eq!(source.sample_rate().get(), 44_100, "{object_type:?}");
+                // (FDK plays mono AAC+ on two channels: such a stream may
+                // turn out to be HE-AAC v2, whose stereo is signalled late)
+                let channels = source.channels().get();
+                assert!(channels == 2 || !stereo, "{object_type:?}: {channels}");
+                let (secs, peak) = played(source);
+                assert!((1.4..1.7).contains(&secs), "{object_type:?}: {secs} s");
+                assert!(peak > 0.2, "{object_type:?}: peak {peak}");
+                assert_eq!(*slot.lock().unwrap(), None, "{object_type:?}");
+                assert_eq!(stats.snapshot().1, 0, "{object_type:?}");
+            }
+        }
+
+        #[test]
+        fn the_system_library_rebuilds_the_top_of_the_band() {
+            if !he_aac_plays() {
+                return;
+            }
+            // The test audio has a 9 kHz tone: above the 5.5 kHz that the
+            // 22.05 kHz core of HE-AAC at 44.1 kHz can carry, so only SBR
+            // brings it back
+            let stream = adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true);
+            let whole = SymphoniaSource::new_with_hint(Cursor::new(stream.clone()), Some("aac"))
+                .unwrap()
+                .step_by(2)
+                .collect::<Vec<f32>>();
+            let core = open_built_in(stream);
+            assert_eq!(core.sample_rate().get(), 22_050);
+            let core = core.step_by(2).collect::<Vec<f32>>();
+            assert!(tone(&whole, 44_100, 9000.0) > 0.01, "SBR's 9 kHz");
+            // Both have the 220 Hz of the core
+            assert!(tone(&whole, 44_100, 220.0) > 0.02);
+            assert!(tone(&core, 22_050, 220.0) > 0.02);
+        }
+
+        /// How much of `samples` is a tone at `freq` (its amplitude)
+        fn tone(samples: &[f32], rate: u32, freq: f32) -> f32 {
+            // Past the decoder's start-up
+            let samples = &samples[samples.len() / 4..];
+            let step = 2.0 * std::f32::consts::PI * freq / rate as f32;
+            let (sin, cos) =
+                samples
+                    .iter()
+                    .enumerate()
+                    .fold((0.0f64, 0.0f64), |(sin, cos), (i, s)| {
+                        let phase = step * i as f32;
+                        (
+                            sin + (s * phase.sin()) as f64,
+                            cos + (s * phase.cos()) as f64,
+                        )
+                    });
+            (2.0 * (sin * sin + cos * cos).sqrt() / samples.len() as f64) as f32
+        }
+
+        // --- fMP4: HLS with an init segment (`#EXT-X-MAP`) ---
+
+        /// The AudioSpecificConfig of an MP4 track for `stream` (ADTS):
+        /// `object_type` 2 for AAC, or 5 (SBR) and 29 (PS) for AAC+, which
+        /// then names the rate SBR puts out, twice that of the core
+        fn config_of(stream: &[u8], object_type: u32) -> Vec<u8> {
+            let rate_index = u32::from(stream[2] >> 2) & 0x0F;
+            let channels = (u32::from(stream[2] & 0x01) << 2) | u32::from(stream[3] >> 6);
+            if object_type == 2 {
+                let config = (object_type << 11) | (rate_index << 7) | (channels << 3);
+                return (config as u16).to_be_bytes().to_vec();
+            }
+            let config = (object_type << 27)
+                | (rate_index << 23)
+                | (channels << 19)
+                | ((rate_index - 3) << 15)
+                | (2 << 10);
+            config.to_be_bytes().to_vec()
+        }
+
+        /// `stream` (ADTS, to play at `rate`) as an HLS station sends it in
+        /// fMP4: an init segment whose `esds` has no SLConfigDescriptor,
+        /// and media segments of `per_segment` frames, each with `extra`
+        /// bytes of other boxes
+        fn fmp4(
+            stream: &[u8],
+            object_type: u32,
+            rate: u32,
+            per_segment: usize,
+            extra: usize,
+        ) -> Vec<Vec<u8>> {
+            use crate::stream::fmp4_fixture::{
+                adts_frames, init_segment, media_segment, mp4_box, Track,
+            };
+            // A frame of AAC+ is 1024 samples of the core: 2048 played
+            let frame_duration = if object_type == 2 { 1024 } else { 2048 };
+            let track = Track::Aac {
+                config: &config_of(stream, object_type),
+                sl_config: false,
+            };
+            let mut parts = vec![init_segment(track, rate, 2, frame_duration)];
+            let event = mp4_box(b"emsg", &vec![0; extra]);
+            for (n, frames) in adts_frames(stream).chunks(per_segment).enumerate() {
+                let start = (n * per_segment) as u64 * u64::from(frame_duration);
+                parts.push(media_segment(n as u32 + 1, start, frames, &event));
+            }
+            parts
+        }
+
+        #[test]
+        fn fmp4_aac_and_aac_plus_play_whole() {
+            let he_aac_plays = he_aac_plays();
+            for (encoded, object_type, bit_rate, name) in [
+                (AudioObjectType::Mpeg4LowComplexity, 2, 128_000, "AAC"),
+                (AudioObjectType::Mpeg4HeAac, 5, 64_000, "AAC+"),
+                (AudioObjectType::Mpeg4HeAacV2, 29, 32_000, "AAC+"),
+            ] {
+                if object_type != 2 && !he_aac_plays {
+                    continue;
+                }
+                let stream = adts(encoded, bit_rate, 44_100, true);
+                let mut parts = fmp4(&stream, object_type, 44_100, 10, 24).into_iter();
+                // As the HLS reader gets them: the init segment with the
+                // first media segment, then one segment at a time
+                let first = [parts.next().unwrap(), parts.next().unwrap()].concat();
+                let (sender, receiver) = crossbeam_channel::unbounded();
+                let (reader, _cancel) =
+                    crate::stream::hls::HlsReader::from_test_channel(receiver, first);
+                parts.for_each(|part| sender.send(part).unwrap());
+                drop(sender);
+
+                let source = SymphoniaSource::new_with_hint(reader, Some("mp4"))
+                    .unwrap_or_else(|e| panic!("{encoded:?}: {e}"));
+                let slot = source.error_slot();
+                let stats = source.decoder_stats();
+                assert_eq!(source.sample_rate().get(), 44_100, "{encoded:?}");
+                assert_eq!(source.channels().get(), 2, "{encoded:?}");
+                assert_eq!(source.codec_name(), name, "{encoded:?}");
+                let (secs, peak) = played(source);
+                assert!((1.4..1.7).contains(&secs), "{encoded:?}: {secs} s");
+                assert!(peak > 0.2, "{encoded:?}: peak {peak}");
+                assert_eq!(*slot.lock().unwrap(), None, "{encoded:?}");
+                assert_eq!(stats.snapshot().1, 0, "{encoded:?}");
+            }
+        }
+
+        /// What `stream` plays as, read by a new demuxer every `fragments`
+        /// fragments: the samples, the rate they end at and the codec's
+        /// name then
+        fn played_restarting(stream: Vec<u8>, fragments: u32) -> (Vec<f32>, u32, String) {
+            let mut source =
+                start_open_restarting(Cursor::new(stream), Some("mp4".to_string()), fragments)
+                    .unwrap()
+                    .recv()
+                    .unwrap()
+                    .unwrap();
+            let slot = source.error_slot();
+            let stats = source.decoder_stats();
+            let samples: Vec<f32> = source.by_ref().collect();
+            assert_eq!(*slot.lock().unwrap(), None);
+            assert_eq!(stats.snapshot().1, 0, "decode errors");
+            (samples, source.sample_rate, source.codec_name().to_string())
+        }
+
+        #[test]
+        fn a_new_demuxer_every_few_fragments_plays_the_same() {
+            // An endless fMP4 stream is read by one demuxer after another
+            // (`fmp4_restart`), and the decoder plays on: not a sample is
+            // lost, repeated or changed
+            let he_aac_plays = he_aac_plays();
+            for (encoded, object_type, bit_rate) in [
+                (AudioObjectType::Mpeg4LowComplexity, 2, 128_000),
+                (AudioObjectType::Mpeg4HeAac, 5, 64_000),
+                (AudioObjectType::Mpeg4HeAacV2, 29, 32_000),
+            ] {
+                if object_type != 2 && !he_aac_plays {
+                    continue;
+                }
+                let stream = adts(encoded, bit_rate, 44_100, true);
+                let parts = fmp4(&stream, object_type, 44_100, 3, 24);
+                assert!(parts.len() > 8, "{} segments", parts.len());
+                let (whole, rate, name) = played_restarting(parts.concat(), u32::MAX);
+                assert!(
+                    whole.len() > 100_000,
+                    "{encoded:?}: {} samples",
+                    whole.len()
+                );
+                for fragments in [1, 3] {
+                    let (restarted, restarted_rate, restarted_name) =
+                        played_restarting(parts.concat(), fragments);
+                    assert_eq!(restarted.len(), whole.len(), "{encoded:?}, {fragments}");
+                    assert!(
+                        restarted == whole,
+                        "{encoded:?}, {fragments}: other samples"
+                    );
+                    assert_eq!((restarted_rate, &restarted_name), (rate, &name));
+                }
+            }
+        }
+
+        #[test]
+        fn a_new_init_segment_in_mid_stream_is_followed() {
+            // The station changes its encoding: stereo at 44.1 kHz, then
+            // mono at 32 kHz. The demuxer reads one init segment, so a new
+            // one starts at the second, with a decoder for it.
+            let first = adts(AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true);
+            let second = adts(AudioObjectType::Mpeg4LowComplexity, 64_000, 32_000, false);
+            let stream = [
+                fmp4(&first, 2, 44_100, 10, 0).concat(),
+                fmp4(&second, 2, 32_000, 10, 0).concat(),
+            ]
+            .concat();
+            let mut source = SymphoniaSource::new_with_hint(Cursor::new(stream), Some("mp4"))
+                .expect("the stream opens");
+            let slot = source.error_slot();
+            let stats = source.decoder_stats();
+            assert_eq!((source.sample_rate, source.channels), (44_100, 2));
+            let mut secs = [0.0, 0.0];
+            while source.next().is_some() {
+                let part = usize::from(source.sample_rate == 32_000);
+                assert_eq!(source.channels, [2, 1][part]);
+                secs[part] += 1.0 / (source.sample_rate as f32 * f32::from(source.channels));
+            }
+            assert_eq!(*slot.lock().unwrap(), None);
+            assert_eq!(stats.snapshot().1, 0, "decode errors");
+            assert!((1.4..1.7).contains(&secs[0]), "first: {} s", secs[0]);
+            assert!((1.4..1.7).contains(&secs[1]), "second: {} s", secs[1]);
+            assert_eq!(source.codec_name(), "AAC");
+        }
+
+        #[test]
+        fn an_fmp4_hls_station_plays_and_shows_its_bitrate() {
+            use crate::stream::test_server::{Route, TestServer};
+
+            // Segments of a second (47 frames of 1024 samples), each with
+            // 16 000 bytes that are no audio: as much as the audio itself
+            let stream = adts(AudioObjectType::Mpeg4LowComplexity, 128_000, 48_000, true);
+            let frames = crate::stream::fmp4_fixture::adts_frames(&stream).len();
+            let parts = fmp4(&stream, 2, 48_000, 47, 16_000);
+            let server = TestServer::start();
+            let mut playlist = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:1\n\
+                #EXT-X-MAP:URI=\"init.mp4\"\n"
+                .to_string();
+            server.route("/init.mp4", Route::new(parts[0].clone()));
+            for (n, segment) in parts[1..].iter().enumerate() {
+                let secs = (frames - n * 47).min(47) as f32 * 1024.0 / 48_000.0;
+                playlist += &format!("#EXTINF:{secs:.6},\nseg{n}.m4s\n");
+                server.route(&format!("/seg{n}.m4s"), Route::new(segment.clone()));
+            }
+            playlist += "#EXT-X-ENDLIST\n";
+            server.route("/live.m3u8", Route::new(playlist));
+
+            let resolved = crate::stream::StreamResolver::resolve(&server.url("/live.m3u8"))
+                .expect("the station is found");
+            // The audio alone, from the first segment on
+            assert_eq!(resolved.info.bitrate, Some(128));
+            let rates = resolved.hls_rates.clone().unwrap();
+            let source = SymphoniaSource::new_with_hint(resolved.reader, Some("mp4")).unwrap();
+            let slot = source.error_slot();
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(source.sample_rate().get(), 48_000);
+            let (secs, peak) = played(source);
+            assert!((1.4..1.7).contains(&secs), "{secs} s");
+            assert!(peak > 0.2, "peak {peak}");
+            assert_eq!(*slot.lock().unwrap(), None);
+            // What came over the network is about twice the audio
+            let (audio, network) = (rates.audio_kbps().unwrap(), rates.network_kbps().unwrap());
+            assert!((120.0..136.0).contains(&audio), "audio {audio}");
+            assert!(network > audio * 1.8, "network {network}, audio {audio}");
+        }
+
+        // --- macOS: AudioToolbox ---
+
+        /// The test audio encoded by Apple's own encoder, as ADTS:
+        /// `afconvert`, which every Mac has. `format` is "aach" (HE-AAC)
+        /// or "aacp" (HE-AAC v2).
+        #[cfg(target_os = "macos")]
+        fn afconvert(format: &str, bit_rate: u32) -> Option<Vec<u8>> {
+            let dir = std::env::temp_dir()
+                .join(format!("radiotrope-test-{}-{format}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (wav, aac) = (dir.join("in.wav"), dir.join("out.aac"));
+            std::fs::write(&wav, make_wav(44_100, 2, &music(44_100, 1.5))).unwrap();
+            let done = std::process::Command::new("afconvert")
+                .args(["-f", "adts", "-d", format, "-b", &bit_rate.to_string()])
+                .arg(&wav)
+                .arg(&aac)
+                .output();
+            let stream = match done {
+                Ok(output) if output.status.success() => std::fs::read(&aac).ok(),
+                Ok(output) => {
+                    eprintln!("afconvert: {}", String::from_utf8_lossy(&output.stderr));
+                    None
+                }
+                Err(error) => {
+                    eprintln!("afconvert: {error}");
+                    None
+                }
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            if stream.is_none() {
+                eprintln!("skipped: afconvert did not encode {format}");
+            }
+            stream
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn aac_plus_from_apples_encoder_plays_whole() {
+            // Another encoder than FDK's, and one that opens the stream
+            // with a silent frame that says nothing about SBR
+            for (format, bit_rate) in [("aach", 64_000), ("aacp", 32_000)] {
+                let Some(stream) = afconvert(format, bit_rate) else {
+                    continue;
+                };
+                let source =
+                    SymphoniaSource::new_with_hint(Cursor::new(stream), Some("aac")).unwrap();
+                let slot = source.error_slot();
+                let stats = source.decoder_stats();
+                assert_eq!(source.codec_name(), "AAC+", "{format}");
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (44_100, 2),
+                    "{format}"
+                );
+                let samples: Vec<f32> = source.collect();
+                let secs = samples.len() as f32 / 2.0 / 44_100.0;
+                assert!((1.4..1.8).contains(&secs), "{format}: {secs} s");
+                let (left, right): (Vec<f32>, Vec<f32>) = samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| (l, r))
+                    .unzip();
+                // The tones of the test audio, not silence or noise: 220 Hz
+                // on both sides, 330 Hz on the left and 660 Hz on the right
+                assert!(tone(&left, 44_100, 220.0) > 0.05, "{format}: 220 Hz");
+                assert!(tone(&right, 44_100, 220.0) > 0.05, "{format}: 220 Hz");
+                assert!(tone(&left, 44_100, 330.0) > 0.05, "{format}: 330 Hz");
+                assert!(tone(&right, 44_100, 660.0) > 0.05, "{format}: 660 Hz");
+                // Nothing where the test audio has nothing
+                assert!(tone(&left, 44_100, 3000.0) < 0.01, "{format}: 3 kHz");
+                let peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+                assert!((0.2..1.0).contains(&peak), "{format}: peak {peak}");
+                assert_eq!(*slot.lock().unwrap(), None, "{format}");
+                assert_eq!(stats.snapshot().1, 0, "{format}");
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn audio_toolbox_plays_the_tones_of_each_profile() {
+            if aac::active() != aac::AacDecoderKind::AudioToolbox {
+                eprintln!("skipped: AudioToolbox is not the decoder in use");
+                return;
+            }
+            // (profile, bit rate, stereo in, channels out, stereo out)
+            for (object_type, bit_rate, stereo, channels, wide) in [
+                (AudioObjectType::Mpeg4LowComplexity, 128_000, true, 2, true),
+                (AudioObjectType::Mpeg4HeAac, 64_000, true, 2, true),
+                // A mono core with SBR plays on two channels, as with FDK:
+                // it could be HE-AAC v2
+                (AudioObjectType::Mpeg4HeAac, 32_000, false, 2, false),
+                (AudioObjectType::Mpeg4HeAacV2, 32_000, true, 2, true),
+            ] {
+                let stream = adts(object_type, bit_rate, 44_100, stereo);
+                let source =
+                    SymphoniaSource::new_with_hint(Cursor::new(stream), Some("aac")).unwrap();
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (44_100, channels),
+                    "{object_type:?}"
+                );
+                let samples: Vec<f32> = source.collect();
+                let (left, right): (Vec<f32>, Vec<f32>) = samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| (l, r))
+                    .unzip();
+                for side in [&left, &right] {
+                    assert!(tone(side, 44_100, 220.0) > 0.05, "{object_type:?}");
+                    assert!(tone(side, 44_100, 1760.0) > 0.05, "{object_type:?}");
+                    assert!(tone(side, 44_100, 3000.0) < 0.01, "{object_type:?}");
+                }
+                // Parametric Stereo brings the two sides back: 660 Hz is
+                // on the right only
+                let apart = left
+                    .iter()
+                    .zip(&right)
+                    .fold(0.0f32, |most, (l, r)| most.max((l - r).abs()));
+                assert_eq!(apart > 0.05, wide, "{object_type:?}: {apart}");
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn audio_toolbox_follows_a_stream_that_turns_into_aac_plus() {
+            if aac::active() != aac::AacDecoderKind::AudioToolbox {
+                eprintln!("skipped: AudioToolbox is not the decoder in use");
+                return;
+            }
+            // Both declare 22.05 kHz stereo in their headers: plain AAC
+            // for a while, then HE-AAC that plays at 44.1 kHz (an HLS
+            // stream can do that on one track)
+            let plain = adts(AudioObjectType::Mpeg4LowComplexity, 64_000, 22_050, true);
+            let plus = adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true);
+            let stream = [plain.repeat(3), plus.repeat(12)].concat();
+            let mut source =
+                SymphoniaSource::new_with_hint(Cursor::new(stream), Some("aac")).unwrap();
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(source.sample_rate().get(), 22_050);
+            let slot = source.error_slot();
+            for _ in source.by_ref() {}
+            assert_eq!(*slot.lock().unwrap(), None);
+            assert_eq!(source.codec_name(), "AAC+");
+            assert_eq!(source.sample_rate().get(), 44_100);
+        }
+
+        #[cfg(all(target_os = "macos", feature = "system-fdk"))]
+        #[test]
+        fn audio_toolbox_and_fdk_play_the_same() {
+            use aac::AacDecoderKind::{AudioToolbox, FdkSystem};
+            if !FdkSystem.available() {
+                eprintln!("skipped: no libfdk-aac to compare AudioToolbox with");
+                return;
+            }
+            for (object_type, bit_rate, stereo) in [
+                (AudioObjectType::Mpeg4LowComplexity, 128_000, true),
+                (AudioObjectType::Mpeg4HeAac, 64_000, true),
+                (AudioObjectType::Mpeg4HeAac, 32_000, false),
+                (AudioObjectType::Mpeg4HeAacV2, 32_000, true),
+            ] {
+                let stream = adts(object_type, bit_rate, 44_100, stereo);
+                let play = |kind| {
+                    let source = aac::with_decoder(kind, || {
+                        SymphoniaSource::new_with_hint(Cursor::new(stream.clone()), Some("aac"))
+                    })
+                    .unwrap();
+                    let format = (source.sample_rate().get(), source.channels().get());
+                    let name = source.codec_name().to_string();
+                    (format, name, source.collect::<Vec<f32>>())
+                };
+                let (apple_format, apple_name, apple) = play(AudioToolbox);
+                let (fdk_format, fdk_name, fdk) = play(FdkSystem);
+                assert_eq!(apple_format, fdk_format, "{object_type:?}");
+                assert_eq!(apple_name, fdk_name, "{object_type:?}");
+                let step = apple_format.1 as usize;
+                let left = |samples: &[f32]| -> Vec<f32> {
+                    samples.iter().step_by(step).copied().collect()
+                };
+                for freq in [220.0, 1760.0, 5000.0] {
+                    let (a, f) = (
+                        tone(&left(&apple), 44_100, freq),
+                        tone(&left(&fdk), 44_100, freq),
+                    );
+                    assert!(
+                        (a - f).abs() < 0.02,
+                        "{object_type:?}: {freq} Hz is {a} with AudioToolbox, {f} with FDK"
+                    );
+                }
+                let secs = |samples: &[f32]| samples.len() as f32 / step as f32 / 44_100.0;
+                assert!(
+                    (secs(&apple) - secs(&fdk)).abs() < 0.1,
+                    "{object_type:?}: {} s and {} s",
+                    secs(&apple),
+                    secs(&fdk)
+                );
+            }
+        }
+
+        // --- without it: the built-in decoder ---
+
+        #[test]
+        fn without_the_library_plain_aac_plays_the_same() {
+            let source = open_built_in(adts(
+                AudioObjectType::Mpeg4LowComplexity,
+                128_000,
+                44_100,
+                true,
+            ));
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(
+                (source.sample_rate().get(), source.channels().get()),
+                (44_100, 2)
+            );
+            let slot = source.error_slot();
+            let (secs, peak) = played(source);
+            assert!((1.4..1.7).contains(&secs), "{secs} s");
+            assert!(peak > 0.2, "peak {peak}");
+            assert_eq!(*slot.lock().unwrap(), None);
+        }
+
+        #[test]
+        fn without_the_library_aac_plus_plays_its_core() {
+            // Half the band, and HE-AAC v2 in mono: plain AAC is what plays
+            for (object_type, bit_rate, channels) in [
+                (AudioObjectType::Mpeg4HeAac, 64_000, 2),
+                (AudioObjectType::Mpeg4HeAacV2, 32_000, 1),
+            ] {
+                let source = open_built_in(adts(object_type, bit_rate, 44_100, true));
+                assert_eq!(source.codec_name(), "AAC", "{object_type:?}");
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (22_050, channels),
+                    "{object_type:?}"
+                );
+                let slot = source.error_slot();
+                let stats = source.decoder_stats();
+                let (secs, peak) = played(source);
+                assert!((1.4..1.7).contains(&secs), "{object_type:?}: {secs} s");
+                assert!(peak > 0.2, "{object_type:?}: peak {peak}");
+                assert_eq!(*slot.lock().unwrap(), None, "{object_type:?}");
+                assert_eq!(stats.snapshot().1, 0, "{object_type:?}");
+            }
+        }
+
+        #[test]
+        fn without_the_library_a_new_track_stays_with_the_built_in_decoder() {
+            let stream = adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true);
+            let mut source = open_built_in(stream);
+            aac::with_built_in_only(|| source.reset_track()).unwrap();
+            assert!(source.decode_next_packet());
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(source.sample_rate().get(), 22_050);
+        }
+
+        #[test]
+        fn without_the_library_a_track_that_declares_he_aac_is_plain_aac() {
+            // MP4 naming SBR outright: only the core plays, at its own rate
+            let track = mp4_track(Some(44_100), Some(config(5, 7)));
+            aac::with_built_in_only(|| {
+                assert!(!is_aac_plus(&track, 22_050));
+            });
+        }
+
         #[test]
         fn a_reconnect_into_the_middle_of_a_frame_keeps_playing() {
             let stream = adts(AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true);
@@ -1595,6 +2335,9 @@ mod tests {
 
         #[test]
         fn he_aac_is_called_aac_plus() {
+            if !he_aac_plays() {
+                return;
+            }
             let info = open(adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true));
             assert_eq!(info.codec_name, "AAC+");
             assert_eq!((info.sample_rate, info.channels), (44_100, 2));
@@ -1602,6 +2345,9 @@ mod tests {
 
         #[test]
         fn he_aac_at_48_khz_is_called_aac_plus() {
+            if !he_aac_plays() {
+                return;
+            }
             let info = open(adts(AudioObjectType::Mpeg4HeAac, 48_000, 48_000, true));
             assert_eq!(info.codec_name, "AAC+");
             assert_eq!(info.sample_rate, 48_000);
@@ -1609,12 +2355,18 @@ mod tests {
 
         #[test]
         fn mono_he_aac_is_called_aac_plus() {
+            if !he_aac_plays() {
+                return;
+            }
             let info = open(adts(AudioObjectType::Mpeg4HeAac, 32_000, 44_100, false));
             assert_eq!(info.codec_name, "AAC+");
         }
 
         #[test]
         fn he_aac_v2_is_called_aac_plus() {
+            if !he_aac_plays() {
+                return;
+            }
             let info = open(adts(AudioObjectType::Mpeg4HeAacV2, 32_000, 44_100, true));
             assert_eq!(info.codec_name, "AAC+");
             assert_eq!((info.sample_rate, info.channels), (44_100, 2));
@@ -1622,6 +2374,9 @@ mod tests {
 
         #[test]
         fn tuning_in_mid_stream_still_finds_aac_plus() {
+            if !he_aac_plays() {
+                return;
+            }
             let v1 = adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true);
             let v2 = adts(AudioObjectType::Mpeg4HeAacV2, 32_000, 44_100, true);
             for n in [1, 7, 20] {
@@ -1646,17 +2401,20 @@ mod tests {
                 7,
             );
             let plus = from_frame(&adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true), 7);
+            let he_aac_plays = he_aac_plays();
             for cut in [1, 100, 250] {
                 assert_eq!(
                     open(plain[cut..].to_vec()).codec_name,
                     "AAC",
                     "AAC cut at {cut}"
                 );
-                assert_eq!(
-                    open(plus[cut..].to_vec()).codec_name,
-                    "AAC+",
-                    "AAC+ cut at {cut}"
-                );
+                if he_aac_plays {
+                    assert_eq!(
+                        open(plus[cut..].to_vec()).codec_name,
+                        "AAC+",
+                        "AAC+ cut at {cut}"
+                    );
+                }
             }
         }
 
@@ -1715,6 +2473,9 @@ mod tests {
 
         #[test]
         fn a_new_track_keeps_the_aac_plus_name() {
+            if !he_aac_plays() {
+                return;
+            }
             let stream = adts(AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true);
             let mut source =
                 SymphoniaSource::new_with_hint(Cursor::new(stream), Some("aac")).unwrap();

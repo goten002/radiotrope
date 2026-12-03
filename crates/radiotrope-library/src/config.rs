@@ -20,9 +20,36 @@ pub mod providers {
     /// They change only as stations are added or retired.
     pub const CATEGORY_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 
-    /// How long cached station lists (top, search, category pages) stay fresh.
-    /// The directory publishes new station data every 15 minutes.
-    pub const STATION_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+    /// How long cached station lists (top, search, category pages) and
+    /// single stations stay fresh. The directory publishes every 15
+    /// minutes, but little of it changes in a day. A station that fails to
+    /// play is looked up again past this cache (see
+    /// `StationProvider::get_station_fresh`), so a stream address that
+    /// changed meanwhile is found when it is needed.
+    pub const STATION_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+    /// A favorite from the directory is looked up there again once its
+    /// stored data is this old, to learn of new stream addresses. Only
+    /// with the directory in reach; what is stored is never taken away.
+    pub const FAVORITE_CHECK_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
+
+    /// The most favorites looked up again in one daily pass: as many as
+    /// the directory answers for in one request (see
+    /// `RadiotropeProvider::lookup_stations`), so a pass is one request
+    /// however long the list
+    pub const FAVORITE_CHECKS_PER_PASS: usize = 200;
+
+    /// How long "the directory has no such station" is believed. Much
+    /// shorter than a station's own answer: the directory's servers are
+    /// not all on the same snapshot, so one may not know yet of a station
+    /// another just listed, and a day of "no such station" would follow.
+    pub const STATION_GONE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+    /// The largest directory answer taken, counted after it is unpacked
+    /// (gzip): a full page of 200 stations is under 200 KB. More than
+    /// this is not the directory's doing, and a few KB of gzip can unpack
+    /// to gigabytes.
+    pub const API_RESPONSE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
     /// Cached responses older than this are deleted (at startup and once a
     /// day). Until then they are still used when the directory cannot be

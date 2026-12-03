@@ -18,14 +18,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use radiotrope::audio::PlaybackState;
 use radiotrope_app::config::ui::SEARCH_PAGE_SIZE;
-use radiotrope_app::data::favorites::FavoritesManager;
+use radiotrope_app::data::favorites::{FavoritesManager, PlayMetadata};
+use radiotrope_app::data::flags::code_for_country;
 use radiotrope_app::data::schedule::{self, Action, Entry};
-use radiotrope_app::data::types::{url_to_id, Favorite};
+use radiotrope_app::data::types::{url_to_id, Favorite, Station};
 #[cfg(test)]
 use radiotrope_app::providers::ProviderRegistry;
-use radiotrope_app::providers::{CategoryType, SearchOrder, StationFilter};
+use radiotrope_app::providers::{Category, CategoryType, SearchOrder, StationFilter};
 
-use super::presence::{NetworkAgent, Place, Presence};
+use super::presence::{NetworkAgent, NetworkId, Place, Presence};
 use crate::app::state::{AppCommand, AppSnapshot};
 use crate::control::{
     self, check_length, sorted_genres, Control, EntryRequest, Found, Played, RecordingStart,
@@ -38,10 +39,14 @@ const DEFAULT_SEARCH_LIMIT: usize = 20;
 const DEFAULT_PLAY_WAIT: Duration = Duration::from_secs(10);
 /// Longest wait a play tool accepts
 const MAX_PLAY_WAIT_SECS: f64 = 30.0;
-/// Default and largest number of categories list_categories returns
+/// Default and largest number of entries the list_genres, list_countries,
+/// list_languages and list_categories tools return
 const DEFAULT_CATEGORY_LIMIT: usize = 50;
 const MAX_CATEGORY_LIMIT: usize = 500;
-
+/// What a search that found nothing says, so an agent checks its filters
+const NOTHING_FOUND: &str = "No station matches. Filter values must be ones the directory has: \
+                             list_genres, list_countries, list_languages and list_categories \
+                             list them.";
 /// Everything the tools reach into: the player, through the control layer
 /// the Remote API shares, and what agents alone keep
 #[derive(Clone)]
@@ -121,18 +126,27 @@ pub struct SetVolumeArgs {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct SearchArgs {
-    /// Words to match against station names
+    /// Words to match against station names (typo tolerant)
     #[serde(default)]
     pub query: Option<String>,
-    /// Genre, e.g. "jazz" (list_categories lists them)
+    /// Genre name ("Drum and Bass") or slug ("drum-and-bass"), from
+    /// list_genres. Several separated by commas ("jazz, blues") find
+    /// stations with any of them.
     #[serde(default)]
     pub genre: Option<String>,
-    /// Country name ("Greece") or two-letter code ("GR")
+    /// Country name ("Greece") or two-letter ISO code ("GR"), from
+    /// list_countries
     #[serde(default)]
     pub country: Option<String>,
-    /// Language name ("Greek") or ISO 639-3 code ("ell")
+    /// Language name ("Greek") or ISO 639-3 code ("ell"), from
+    /// list_languages
     #[serde(default)]
     pub language: Option<String>,
+    /// Programme type: its name ("Jazz music") or code (1-31), from
+    /// list_categories. Broader than a genre: news, sport, culture ...
+    #[serde(default, deserialize_with = "lenient_optional_text")]
+    #[schemars(schema_with = "category_schema")]
+    pub category: Option<String>,
     /// Codec, e.g. "MP3", "AAC", "OGG"
     #[serde(default)]
     pub codec: Option<String>,
@@ -140,9 +154,10 @@ pub struct SearchArgs {
     #[serde(default, deserialize_with = "lenient_optional_number")]
     #[schemars(schema_with = "bitrate_schema")]
     pub min_bitrate: Option<f64>,
-    /// Order of the results (default: popular)
-    #[serde(default)]
-    pub order: Option<OrderArg>,
+    /// Order of the results. Default: relevance when a query is given,
+    /// else popular.
+    #[serde(default, alias = "order")]
+    pub sort: Option<SortArg>,
     /// Maximum number of stations to return (1-100, default 20)
     #[serde(default, deserialize_with = "lenient_optional_number")]
     #[schemars(schema_with = "limit_schema")]
@@ -155,41 +170,59 @@ pub struct SearchArgs {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum OrderArg {
-    /// Most played first, or the best match first when a query is given
+pub enum SortArg {
+    /// Most played first
+    #[serde(alias = "popularity")]
     Popular,
     /// A to Z
     Name,
+    /// Best match for the query first (most played first without a query)
+    Relevance,
 }
 
-impl From<OrderArg> for SearchOrder {
-    fn from(order: OrderArg) -> Self {
-        match order {
-            OrderArg::Popular => SearchOrder::Popular,
-            OrderArg::Name => SearchOrder::Name,
+impl From<SortArg> for SearchOrder {
+    fn from(sort: SortArg) -> Self {
+        match sort {
+            SortArg::Popular => SearchOrder::MostPlayed,
+            SortArg::Name => SearchOrder::Name,
+            // The directory's own choice: the best match when there is a
+            // query, the most played when there is none
+            SortArg::Relevance => SearchOrder::Popular,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum CategoryKind {
-    Genre,
-    Country,
-    Language,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ListCategoriesArgs {
-    /// Which list: genres, countries or languages
-    pub kind: CategoryKind,
-    /// Only names containing this text
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct FacetArgs {
+    /// Only entries whose name contains this text, or whose code or slug
+    /// is it
     #[serde(default)]
     pub filter: Option<String>,
     /// Maximum number to return, largest first (1-500, default 50)
     #[serde(default, deserialize_with = "lenient_optional_number")]
     #[schemars(schema_with = "category_limit_schema")]
     pub limit: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StationIdArgs {
+    /// Station id from search_stations ("st_..."); a Radio Browser UUID
+    /// kept from before also works
+    pub id: String,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ListFavoritesArgs {
+    /// Only favorites whose name, country or genres contain this text
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReorderFavoritesArgs {
+    /// Favorite ids (from list_favorites) in the order wanted. Favorites
+    /// left out keep their order, after these.
+    pub ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -379,6 +412,13 @@ fn offset_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     })
 }
 
+fn category_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "description": "Programme type: its name (\"Jazz music\") or code (1-31), from list_categories. Broader than a genre: news, sport, culture ..."
+    })
+}
+
 fn category_limit_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "integer",
@@ -417,6 +457,21 @@ fn lenient_number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
 
 fn lenient_optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     lenient_number(d).map(Some)
+}
+
+/// Text, or a whole number given as one (a programme type's code: `24`)
+fn lenient_optional_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TextOrNumber {
+        Text(String),
+        Number(u64),
+    }
+    Ok(match Option::<TextOrNumber>::deserialize(d)? {
+        Some(TextOrNumber::Text(s)) => Some(s),
+        Some(TextOrNumber::Number(n)) => Some(n.to_string()),
+        None => None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +528,9 @@ pub struct StationRef {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct StreamInfo {
+    /// The stream playing: the station's default, or one of its other
+    /// streams after the default didn't connect
+    pub url: Option<String>,
     pub codec: String,
     /// e.g. "ICY", "HLS"
     #[serde(rename = "type")]
@@ -489,17 +547,53 @@ pub struct RecordingInfo {
     pub bytes: u64,
 }
 
-/// A station found by search_stations
+/// One of a station's streams
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct StreamItem {
+    pub url: String,
+    pub codec: Option<String>,
+    pub bitrate_kbps: Option<u32>,
+    /// An HLS stream
+    pub hls: bool,
+    /// How the directory last found it: "online", "suspect", "down" or
+    /// "offline"; not given for a stream the user added
+    pub status: Option<String>,
+}
+
+/// A station's streams in the tools' words, in their order
+fn stream_items(station: &Station) -> Vec<StreamItem> {
+    station
+        .streams
+        .iter()
+        .map(|s| StreamItem {
+            url: s.url.clone(),
+            codec: s.codec.clone(),
+            bitrate_kbps: s.bitrate.filter(|b| *b > 0),
+            hls: s.hls,
+            status: s.status.clone(),
+        })
+        .collect()
+}
+
+/// A station of the directory, as search_stations and get_station give it
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FoundStation {
-    /// Id for play_station
+    /// Id for play_station and get_station
     pub id: Option<String>,
     pub name: String,
-    /// Stream URL to pass to play_url or add_favorite
+    /// The default stream's URL, to pass to play_url or add_favorite
     pub url: String,
+    /// Every stream of the station, the default among them. play_station
+    /// plays the default and tries the others in order if it doesn't
+    /// connect.
+    pub streams: Vec<StreamItem>,
+    /// Country name, with the region when known ("Greece, Attica")
     pub country: Option<String>,
+    /// Two-letter ISO code of the country, to search by it
+    pub country_code: Option<String>,
+    /// Language names ("Greek, English")
     pub language: Option<String>,
-    /// Genre tags
+    /// Genre names; each can be passed as genre to search_stations
     pub genres: Vec<String>,
     pub codec: Option<String>,
     pub bitrate_kbps: Option<u32>,
@@ -511,25 +605,109 @@ pub struct FoundStation {
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchResult {
+    /// Stations on this page
     pub count: usize,
-    /// More may follow: search again with offset + count
+    /// Stations the directory has for these filters, on all pages (not
+    /// given with codec or min_bitrate, which are checked page by page)
+    pub total: Option<usize>,
+    /// More may follow: search again with offset + limit
     pub has_more: bool,
     pub stations: Vec<FoundStation>,
+    /// Advice when nothing was found
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct CategoryItem {
-    /// Pass this as genre, country or language to search_stations
+pub struct GenreItem {
+    /// Pass the name or the slug as genre to search_stations
     pub name: String,
-    /// Two-letter country code, for countries
-    pub code: Option<String>,
+    pub slug: String,
+    /// Stations with this genre
     pub stations: Option<usize>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct CategoryList {
-    pub kind: CategoryKind,
-    pub categories: Vec<CategoryItem>,
+pub struct GenreList {
+    /// Largest first
+    pub genres: Vec<GenreItem>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CountryItem {
+    /// Pass the name or the code as country to search_stations
+    pub name: String,
+    /// Two-letter ISO 3166-1 code
+    pub code: String,
+    /// Stations in this country
+    pub stations: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct CountryList {
+    /// Largest first
+    pub countries: Vec<CountryItem>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct LanguageItem {
+    /// Pass the name or the code as language to search_stations
+    pub name: String,
+    /// ISO 639-3 code
+    pub code: String,
+    /// Stations in this language
+    pub stations: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct LanguageList {
+    /// Largest first
+    pub languages: Vec<LanguageItem>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProgrammeTypeItem {
+    /// Pass the name or the code as category to search_stations
+    pub name: String,
+    /// RDS programme type code, 1-31
+    pub code: String,
+    /// Stations of this type
+    pub stations: Option<usize>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ProgrammeTypeList {
+    /// Largest first
+    pub categories: Vec<ProgrammeTypeItem>,
+}
+
+/// A directory station in the tools' words
+fn found_station(
+    Found {
+        station: s,
+        favorite_id,
+    }: Found,
+) -> FoundStation {
+    FoundStation {
+        id: s.provider_id.clone().filter(|id| !id.is_empty()),
+        streams: stream_items(&s),
+        favorite_id,
+        genres: sorted_genres(&s.genres),
+        // "Greece, Attica": the country comes first
+        country_code: s
+            .country
+            .as_deref()
+            .and_then(|c| c.split(',').next())
+            .and_then(|c| code_for_country(c.trim()))
+            .map(str::to_ascii_uppercase),
+        name: s.name,
+        url: s.url,
+        country: s.country,
+        language: s.language,
+        codec: s.codec,
+        bitrate_kbps: s.bitrate.filter(|b| *b > 0),
+        homepage: s.homepage,
+        logo_url: s.logo_url,
+    }
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -537,7 +715,12 @@ pub struct FavoriteItem {
     /// Id for play_favorite and remove_favorite; stays the same for a URL
     pub id: String,
     pub name: String,
+    /// The default stream's URL: the one play_favorite plays
     pub url: String,
+    /// Every stream of the favorite, the default among them; the others
+    /// are tried in order if the default doesn't connect. The user picks
+    /// the default in the app.
+    pub streams: Vec<StreamItem>,
     pub country: Option<String>,
     pub genres: Vec<String>,
     pub play_count: u32,
@@ -656,6 +839,7 @@ impl RadioTools {
 
     #[tool(
         title = "Play a stream URL",
+        meta = super::widget::tool_meta(),
         description = "Play a radio station by its stream URL, and wait until it plays or \
                        fails (wait_seconds, default 10)",
         annotations(
@@ -683,21 +867,18 @@ impl RadioTools {
             .resolve_play(url.clone(), args.name.clone())
             .await
             .map_err(agent_text)?;
-        self.play(
-            &ctx,
-            url,
-            known.name,
-            known.logo_url,
-            known.country,
-            play_wait(args.wait_seconds),
-        )
-        .await
+        // The address asked for is the one played; a favorite's other
+        // streams stand by
+        let play = PlayMetadata { url, ..known };
+        self.play(&ctx, play, play_wait(args.wait_seconds)).await
     }
 
     #[tool(
         title = "Play a station",
+        meta = super::widget::tool_meta(),
         description = "Play a station found by search_stations, by its id, and wait until it \
-                       plays or fails (wait_seconds, default 10)",
+                       plays or fails (wait_seconds, default 10). The play is counted in the \
+                       directory only if the user allowed Report Play Count.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -716,10 +897,7 @@ impl RadioTools {
         let station = self.control.station_to_play(id).await.map_err(agent_text)?;
         self.play(
             &ctx,
-            station.url,
-            Some(station.name),
-            station.logo_url,
-            station.country,
+            PlayMetadata::of(&station),
             play_wait(args.wait_seconds),
         )
         .await
@@ -727,6 +905,7 @@ impl RadioTools {
 
     #[tool(
         title = "Play a favorite",
+        meta = super::widget::tool_meta(),
         description = "Play a favorite station by its id (ids come from list_favorites), and \
                        wait until it plays or fails (wait_seconds, default 10)",
         annotations(
@@ -741,20 +920,12 @@ impl RadioTools {
         ctx: RequestContext<RoleServer>,
     ) -> Result<String, String> {
         let id = args.id.trim().to_string();
-        let (url, name, logo, country) = self
+        let play = self
             .control
             .favorite_to_play(id)
             .await
             .map_err(agent_text)?;
-        self.play(
-            &ctx,
-            url,
-            Some(name),
-            logo,
-            country,
-            play_wait(args.wait_seconds),
-        )
-        .await
+        self.play(&ctx, play, play_wait(args.wait_seconds)).await
     }
 
     #[tool(
@@ -826,6 +997,7 @@ impl RadioTools {
 
     #[tool(
         title = "Player status",
+        meta = super::widget::tool_meta(),
         description = "What is playing: playback state, station, song, volume, stream format, \
                        recording, the last error and the last change an agent made",
         annotations(read_only_hint = true, open_world_hint = false)
@@ -844,6 +1016,7 @@ impl RadioTools {
         let stream =
             (s.playback != PlaybackState::Stopped && !s.codec_name.is_empty()).then(|| {
                 StreamInfo {
+                    url: s.stream_url.clone(),
                     codec: s.codec_name.clone(),
                     stream_type: s.stream_type.clone(),
                     bitrate_kbps: s.bitrate,
@@ -894,10 +1067,14 @@ impl RadioTools {
     #[tool(
         title = "Search stations",
         description = "Search the Radiotrope station directory. Combine a name query (typo \
-                       tolerant) with genre, country, language, codec and minimum bitrate; \
-                       with nothing given it lists the most popular stations. Codec and \
-                       bitrate are checked on each page, so a page can hold fewer stations \
-                       than the limit while has_more is true.",
+                       tolerant) with genre, country, language, category (programme type), \
+                       codec and minimum bitrate; with nothing given it lists the most \
+                       popular stations. Filters take names or codes: list_genres, \
+                       list_countries, list_languages and list_categories give the valid \
+                       ones, and one the directory doesn't have finds nothing. Results carry \
+                       names, and the id for play_station and get_station. Page with limit \
+                       and offset. Codec and bitrate are checked on each page, so a page can \
+                       hold fewer stations than the limit while has_more is true.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn search_stations(
@@ -917,93 +1094,180 @@ impl RadioTools {
             language: text(args.language),
             codec: text(args.codec),
             min_bitrate: args.min_bitrate.map(|b| b.max(0.0) as u32),
-            order: args.order.map(Into::into).unwrap_or_default(),
+            category: text(args.category),
+            order: args.sort.map(Into::into).unwrap_or_default(),
         };
+        // The directory's count leaves out what is checked on each page
+        let counted = filter.codec.is_none() && filter.min_bitrate.is_none();
         let page = self
             .control
             .search(filter, limit, offset)
             .await
             .map_err(agent_text)?;
-        let stations: Vec<FoundStation> = page
-            .stations
-            .into_iter()
-            .map(
-                |Found {
-                     station: s,
-                     favorite_id,
-                 }| FoundStation {
-                    id: s.provider_id.clone().filter(|id| !id.is_empty()),
-                    favorite_id,
-                    genres: sorted_genres(&s.genres),
-                    name: s.name,
-                    url: s.url,
-                    country: s.country,
-                    language: s.language,
-                    codec: s.codec,
-                    bitrate_kbps: s.bitrate.filter(|b| *b > 0),
-                    homepage: s.homepage,
-                    logo_url: s.logo_url,
-                },
-            )
-            .collect();
+        let total = page.total.filter(|_| counted);
+        let stations: Vec<FoundStation> = page.stations.into_iter().map(found_station).collect();
         Ok(Json(SearchResult {
             count: stations.len(),
+            total,
             has_more: page.has_more,
+            note: (stations.is_empty() && !page.has_more && offset == 0)
+                .then(|| NOTHING_FOUND.to_string()),
             stations,
         }))
     }
 
     #[tool(
-        title = "List genres, countries or languages",
-        description = "List the genres, countries or languages of the Radiotrope station \
-                       directory, largest first, to use as search_stations filters",
+        title = "Station details",
+        description = "One station of the directory by its id (from search_stations): name, \
+                       stream URL, country, language, genres, codec and bitrate. Looking a \
+                       station up doesn't play it.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn get_station(
+        &self,
+        Parameters(args): Parameters<StationIdArgs>,
+    ) -> Result<Json<FoundStation>, String> {
+        let id = args.id.trim().to_string();
+        if id.is_empty() {
+            return Err("id must not be empty".into());
+        }
+        let station = self.control.station(id).await.map_err(agent_text)?;
+        let favorite_id = self.control.favorite_id(station.url.clone()).await;
+        Ok(Json(found_station(Found {
+            station,
+            favorite_id,
+        })))
+    }
+
+    #[tool(
+        title = "List genres",
+        description = "The genres of the station directory with how many stations each has, \
+                       largest first. Use a name or slug as genre in search_stations. There \
+                       are many: narrow with filter, or raise limit.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn list_genres(
+        &self,
+        Parameters(args): Parameters<FacetArgs>,
+    ) -> Result<Json<GenreList>, String> {
+        let genres = self
+            .facet(CategoryType::Genre, args)
+            .await?
+            .into_iter()
+            .map(|c| GenreItem {
+                name: c.name,
+                slug: c.id,
+                stations: c.station_count,
+            })
+            .collect();
+        Ok(Json(GenreList { genres }))
+    }
+
+    #[tool(
+        title = "List countries",
+        description = "The countries of the station directory with how many stations each \
+                       has, largest first. Use a name or code as country in search_stations.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn list_countries(
+        &self,
+        Parameters(args): Parameters<FacetArgs>,
+    ) -> Result<Json<CountryList>, String> {
+        let countries = self
+            .facet(CategoryType::Country, args)
+            .await?
+            .into_iter()
+            .map(|c| CountryItem {
+                name: c.name,
+                code: c.code.filter(|code| !code.is_empty()).unwrap_or(c.id),
+                stations: c.station_count,
+            })
+            .collect();
+        Ok(Json(CountryList { countries }))
+    }
+
+    #[tool(
+        title = "List languages",
+        description = "The languages of the station directory with how many stations each \
+                       has, largest first. Use a name or code as language in search_stations.",
+        annotations(read_only_hint = true, open_world_hint = true)
+    )]
+    async fn list_languages(
+        &self,
+        Parameters(args): Parameters<FacetArgs>,
+    ) -> Result<Json<LanguageList>, String> {
+        let languages = self
+            .facet(CategoryType::Language, args)
+            .await?
+            .into_iter()
+            .map(|c| LanguageItem {
+                name: c.name,
+                code: c.id,
+                stations: c.station_count,
+            })
+            .collect();
+        Ok(Json(LanguageList { languages }))
+    }
+
+    #[tool(
+        title = "List programme types",
+        description = "The programme types (broad kinds of station: news, sport, pop music, \
+                       culture ...) of the station directory with how many stations each \
+                       has, largest first. Use a name or code as category in \
+                       search_stations. For music styles see list_genres.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn list_categories(
         &self,
-        Parameters(args): Parameters<ListCategoriesArgs>,
-    ) -> Result<Json<CategoryList>, String> {
-        let kind = args.kind;
-        let wanted = match kind {
-            CategoryKind::Genre => CategoryType::Genre,
-            CategoryKind::Country => CategoryType::Country,
-            CategoryKind::Language => CategoryType::Language,
-        };
-        let limit = args
-            .limit
-            .map(|v| (v as usize).clamp(1, MAX_CATEGORY_LIMIT))
-            .unwrap_or(DEFAULT_CATEGORY_LIMIT);
+        Parameters(args): Parameters<FacetArgs>,
+    ) -> Result<Json<ProgrammeTypeList>, String> {
         let categories = self
-            .control
-            .categories(wanted, args.filter, limit)
-            .await
-            .map_err(agent_text)?
+            .facet(CategoryType::ProgrammeType, args)
+            .await?
             .into_iter()
-            .map(|c| CategoryItem {
+            .map(|c| ProgrammeTypeItem {
                 name: c.name,
-                code: c.code.filter(|code| !code.is_empty()),
+                code: c.id,
                 stations: c.station_count,
             })
             .collect();
-        Ok(Json(CategoryList { kind, categories }))
+        Ok(Json(ProgrammeTypeList { categories }))
     }
 
     #[tool(
         title = "List favorites",
-        description = "List the saved favorite stations, in the user's order, with their ids",
+        description = "List the saved favorite stations, in the user's order, with their \
+                       ids; query keeps those whose name, country or genres contain it",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
-    async fn list_favorites(&self) -> Result<Json<FavoritesList>, String> {
+    async fn list_favorites(
+        &self,
+        Parameters(args): Parameters<ListFavoritesArgs>,
+    ) -> Result<Json<FavoritesList>, String> {
+        let query = args
+            .query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let wanted = |fav: &Favorite| {
+            query.as_deref().is_none_or(|q| {
+                let has = |text: &str| text.to_lowercase().contains(q);
+                has(fav.name())
+                    || fav.station.country.as_deref().is_some_and(has)
+                    || fav.station.genres.iter().any(|g| has(g))
+            })
+        };
         let favorites = self
             .control
             .favorites_with_stats()
             .await
             .map_err(agent_text)?
             .into_iter()
+            .filter(|(fav, _)| wanted(fav))
             .map(|(fav, stats)| FavoriteItem {
                 id: fav.id(),
                 name: fav.name().to_string(),
                 url: fav.url().to_string(),
+                streams: stream_items(&fav.station),
                 country: fav.station.country.clone(),
                 genres: sorted_genres(&fav.station.genres),
                 play_count: stats.play_count,
@@ -1079,9 +1343,49 @@ impl RadioTools {
     }
 
     #[tool(
+        title = "Reorder favorites",
+        description = "Put favorites in a new order: the ids given come first, in that \
+                       order; favorites left out keep their order after them",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn reorder_favorites(
+        &self,
+        Parameters(args): Parameters<ReorderFavoritesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, String> {
+        let ids: Vec<String> = args
+            .ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if ids.is_empty() {
+            return Err("Give the favorite ids in the order wanted".into());
+        }
+        if ids.len() > MAX_FAVORITES {
+            return Err(format!("At most {MAX_FAVORITES} ids"));
+        }
+        let moved = ids.len();
+        self.control
+            .reorder_favorites(ids)
+            .await
+            .map_err(agent_text)?;
+        self.note_change(&ctx, "reorder favorites");
+        Ok(match moved {
+            1 => "Moved 1 favorite to the top".into(),
+            n => format!("Put {n} favorites first, in the order given"),
+        })
+    }
+
+    #[tool(
         title = "Start recording",
-        description = "Record the station playing to a file, in the format and folder set in \
-                       the player's recording settings",
+        description = "Record the station playing to a file, in the format and folder the \
+                       user set in the player's recording settings",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1353,22 +1657,47 @@ impl RadioTools {
                 .and_then(|parts| parts.extensions.get::<NetworkAgent>())
                 .map(|agent| Place::Network(agent.0.clone()))
         });
-        if let (Some(place), Some(name)) = (place, name) {
-            self.presence.set_name(&place, &name);
+        match (place, name) {
+            // No session, so this is where the request is counted: under
+            // the address and the name, which only the tools get to see
+            (Some(Place::Network(NetworkId::Address(ip))), name) => self
+                .presence
+                .client_seen(ip, name.as_deref().unwrap_or_default()),
+            (Some(place), Some(name)) => self.presence.set_name(&place, &name),
+            _ => {}
         }
+    }
+
+    /// The name the agent behind a request gives: 2026-07-28 clients name
+    /// themselves on every request; older ones once, in initialize
+    pub(super) fn agent_name(ctx: &RequestContext<RoleServer>) -> Option<String> {
+        ctx.meta
+            .client_info()
+            .map(|info| info.name)
+            .or_else(|| ctx.peer.peer_info().map(|p| p.client_info.name.clone()))
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Count a request for the agents chip, under its agent's name
+    pub(super) fn note_request(&self, ctx: &RequestContext<RoleServer>) {
+        self.note_agent(Self::agent_name(ctx), &ctx.extensions);
+    }
+
+    /// One of the directory's lists, narrowed and cut as the tool asked
+    async fn facet(&self, kind: CategoryType, args: FacetArgs) -> Result<Vec<Category>, String> {
+        let limit = args
+            .limit
+            .map(|v| (v as usize).clamp(1, MAX_CATEGORY_LIMIT))
+            .unwrap_or(DEFAULT_CATEGORY_LIMIT);
+        self.control
+            .categories(kind, args.filter, limit)
+            .await
+            .map_err(agent_text)
     }
 
     /// Remember which agent changed the player, for get_status
     fn note_change(&self, ctx: &RequestContext<RoleServer>, action: impl Into<String>) {
-        // 2026-07-28 clients name themselves on every request; older ones
-        // once, in initialize
-        let name = ctx
-            .meta
-            .client_info()
-            .map(|info| info.name)
-            .or_else(|| ctx.peer.peer_info().map(|p| p.client_info.name.clone()))
-            .filter(|name| !name.is_empty());
-        self.note_agent(name.clone(), &ctx.extensions);
+        let name = Self::agent_name(ctx);
         let by = name.unwrap_or_else(|| "an agent".into());
         *self.last_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastChange {
             by,
@@ -1381,19 +1710,22 @@ impl RadioTools {
     async fn play(
         &self,
         ctx: &RequestContext<RoleServer>,
-        url: String,
-        name: Option<String>,
-        logo_url: Option<String>,
-        country: Option<String>,
+        play: PlayMetadata,
         wait: Duration,
     ) -> Result<String, String> {
-        let label = name.clone().unwrap_or_else(|| url.clone());
-        let played = self
-            .control
-            .play(url, name, logo_url, country, wait, || {
-                self.note_change(ctx, format!("play {label}"))
-            })
-            .await;
+        let label = play.name.clone().unwrap_or_else(|| play.url.clone());
+        let waited = self.control.play(play, wait, || {
+            self.note_change(ctx, format!("play {label}"))
+        });
+        let played = tokio::select! {
+            played = waited => played,
+            // The client gave up on the call (a cancel notification, or its
+            // HTTP connection closed): stop watching. Nobody reads the
+            // answer; the station, already with the player, carries on.
+            _ = ctx.ct.cancelled() => {
+                return Err(format!("Stopped waiting for {label}: the call was cancelled"));
+            }
+        };
         match played {
             Ok(Played::Starting) => Ok(format!(
                 "Starting {label}; call get_status to see whether it plays"

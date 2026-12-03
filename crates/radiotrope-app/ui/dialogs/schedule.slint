@@ -1,8 +1,7 @@
 import { Theme, Defaults } from "../defaults.slint";
 import { StyledLineEdit } from "../styled-line-edit.slint";
-import { AccentButton, SecondaryButton } from "../buttons.slint";
-import { DialogShell, Field, Toggle, Dropdown, Picker, PickerOption, IconButton, Icon, InfoTip } from "../components.slint";
-import { ScrollBar } from "../scroll-bar.slint";
+import { SecondaryButton } from "../buttons.slint";
+import { DialogShell, Field, Toggle, Dropdown, Picker, MultiPickerOption, IconButton, Icon, InfoTip, StatusPanel } from "../components.slint";
 
 // One entry, as the list shows it
 export struct ScheduleRow {
@@ -18,6 +17,11 @@ export struct ScheduleRow {
     details: string,
     // Playing or recording now
     running: bool,
+    // How its last run went: "Last: recorded 45 min · Fri 19:30" ("" for
+    // an entry that hasn't come round yet)
+    last: string,
+    // The last run was missed, skipped or failed
+    last-bad: bool,
 }
 
 // An entry being added or edited
@@ -74,10 +78,18 @@ component EntryRow inherits Rectangle {
     callback edit();
     callback remove();
 
-    height: 52px;
+    // What the entry does, for its controls' spoken labels: "07:00, Record
+    // Jazz FM", so two entries for one station sound different
+    property <string> spoken: root.entry.time + ", "
+        + (root.entry.action == "record" ? "Record " + root.entry.title
+            : root.entry.action == "play" ? "Play " + root.entry.title
+            : root.entry.title);
+
+    // A third line when there is a last result to tell
+    height: root.entry.last != "" ? Theme.row-dense + Theme.space-16 : Theme.row-dense;
     border-radius: Theme.radius-md;
-    background: root.entry.running ? Theme.accent-soft
-        : touch.has-hover ? Theme.menu-hover : Theme.elevated;
+    background: touch.has-hover ? Theme.hover-bg
+        : root.entry.running ? Theme.accent-tint : Theme.elevated;
     animate background { duration: Theme.fast; }
 
     touch := TouchArea {
@@ -87,13 +99,14 @@ component EntryRow inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 10px;
-        padding-right: 6px;
+        padding-right: Theme.space-6;
         spacing: 10px;
 
         VerticalLayout {
             alignment: center;
             RowSwitch {
-                label: root.entry.enabled ? "Switch off " + root.entry.title : "Switch on " + root.entry.title;
+                // The switch says on or off itself
+                label: root.spoken;
                 checked: root.entry.enabled;
                 toggled(on) => { root.toggled(on); }
             }
@@ -103,22 +116,24 @@ component EntryRow inherits Rectangle {
             text: root.entry.time;
             width: 52px;
             color: root.entry.enabled ? Theme.text-primary : Theme.text-tertiary;
-            font-size: 17px;
-            font-weight: 600;
+            font-size: Theme.font-title;
+            font-weight: Theme.weight-semibold;
             vertical-alignment: center;
+            // Said by the switch
+            accessible-role: none;
         }
 
         VerticalLayout {
             alignment: center;
             Icon {
-                width: 12px;
-                height: 12px;
-                source: root.entry.action == "record" ? @image-url("../icons/circle.svg")
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                source: root.entry.action == "record" ? @image-url("../icons/record.svg")
                     : root.entry.action == "stop" ? @image-url("../icons/stop.svg")
                     : @image-url("../icons/play.svg");
                 colorize: !root.entry.enabled ? Theme.text-tertiary
                     : root.entry.action == "record" ? Theme.danger
-                    : root.entry.action == "play" ? Theme.accent-text : Theme.text-secondary;
+                    : root.entry.action == "play" ? Theme.accent-graphic : Theme.text-secondary;
             }
         }
 
@@ -131,13 +146,25 @@ component EntryRow inherits Rectangle {
                 text: root.entry.title;
                 color: root.entry.enabled ? Theme.text-primary : Theme.text-tertiary;
                 font-size: Theme.font-base;
-                font-weight: 600;
+                font-weight: Theme.weight-semibold;
                 overflow: elide;
+                // Said by the switch
+                accessible-role: none;
             }
             Text {
                 text: root.confirm-remove ? "Press Again to Remove"
                     : root.entry.running ? "Running now · " + root.entry.details : root.entry.details;
-                color: root.confirm-remove ? Theme.danger : Theme.text-secondary;
+                // On the tinted running row the secondary grey is too faint
+                color: root.confirm-remove ? Theme.danger-text
+                    : root.entry.running ? Theme.text-primary : Theme.text-secondary;
+                font-size: Theme.font-sm;
+                overflow: elide;
+            }
+            // Did it run? Red when it didn't; the words say so too
+            if root.entry.last != "": Text {
+                text: root.entry.last;
+                color: root.entry.last-bad ? Theme.danger-text
+                    : root.entry.running ? Theme.text-primary : Theme.text-secondary;
                 font-size: Theme.font-sm;
                 overflow: elide;
             }
@@ -146,27 +173,28 @@ component EntryRow inherits Rectangle {
         VerticalLayout {
             alignment: center;
             IconButton {
-                icon: @image-url("../icons/pencil.svg");
-                label: "Edit " + root.entry.title;
-                icon-size: 14px;
+                icon: @image-url("../icons/edit.svg");
+                label: "Edit " + root.entry.time + " " + root.entry.title;
+                icon-size: Theme.icon-compact;
                 clicked => { root.edit(); }
             }
         }
         VerticalLayout {
             alignment: center;
             IconButton {
-                icon: @image-url("../icons/trash-can.svg");
-                label: root.confirm-remove ? "Press again to remove" : "Remove " + root.entry.title;
-                icon-size: 14px;
-                active: root.confirm-remove;
+                icon: @image-url("../icons/trash.svg");
+                label: root.confirm-remove ? "Press Again to Remove"
+                    : "Remove " + root.entry.time + " " + root.entry.title;
+                icon-size: Theme.icon-compact;
+                danger-armed: root.confirm-remove;
                 clicked => { root.remove(); }
             }
         }
     }
 }
 
-// A day of the week to switch on or off
-component DayChoice inherits PickerOption {
+// A day of the week to switch on or off; several can be on (a checkbox)
+component DayChoice inherits MultiPickerOption {
     option-width: 40px;
     horizontal-stretch: 1;
 }
@@ -176,8 +204,6 @@ component DayChoice inherits PickerOption {
 export component ScheduleDialog inherits Rectangle {
     in-out property <bool> show-dialog: false;
     in property <string> snapshot-overlay;
-    // The height the list can take in this window
-    property <length> list-room: max(80px, root.height - Defaults.schedule-list-chrome);
     in property <[ScheduleRow]> rows;
     // "Next: Mon 07:00, Play Jazz FM"
     in property <string> next;
@@ -195,6 +221,8 @@ export component ScheduleDialog inherits Rectangle {
     callback toggled(int, bool);
     callback remove(int);
     callback opened();
+    // Search Stations, offered when there is no station to pick
+    callback search-stations();
 
     property <bool> editing: false;
     // The draft's fields, each bound to its control
@@ -238,6 +266,10 @@ export component ScheduleDialog inherits Rectangle {
         root.end-at = draft.end-at;
         root.volume = draft.volume;
         root.fade = draft.fade;
+        // No station to play or record: only Stop can be saved
+        if root.stations.length == 0 {
+            root.action = "stop";
+        }
         root.error = "";
         root.confirm-remove = 0;
         root.editing = true;
@@ -264,113 +296,125 @@ export component ScheduleDialog inherits Rectangle {
         }
     }
 
-    if show-dialog: DialogShell {
+    // The editor is a step inside the dialog: Cancel, Esc, the close button
+    // and a click beside it all go back to the list, without saving
+    function leave-editor() {
+        root.editing = false;
+        root.error = "";
+    }
+
+    if show-dialog: shell := DialogShell {
         title: !root.editing ? "Scheduler"
-            : root.edit-id == 0 ? "Add to Scheduler" : "Edit Scheduler Entry";
+            : root.edit-id == 0 ? "New Scheduler Entry" : "Edit Scheduler Entry";
+        subtitle: root.editing ? "" : "Plays, records or stops at set times";
         card-width: Defaults.schedule-width;
-        show-back: root.editing;
-        back-requested => { root.editing = false; }
-        close-requested => { root.show-dialog = false; }
+        // Esc in the editor goes back to the list at once, without a fade
+        close-goes-back: root.editing;
+        // The list's footer adds an entry; the editor's saves or goes back
+        cancel-label: root.editing ? "Cancel" : "";
+        primary-label: root.editing ? "Save" : "Add";
+        primary-requested => {
+            if root.editing {
+                self.save();
+            } else {
+                root.start-edit(0);
+            }
+        }
+
+        // Saved: back to the list. The focused field went with the editor,
+        // so the dialog takes the focus back and Esc still closes it.
+        public function save() {
+            root.save-edit();
+            if !root.editing {
+                self.take-focus();
+            }
+        }
+        close-requested => {
+            if root.editing {
+                root.leave-editor();
+                // The focused field went with the editor: take the focus
+                // back so Esc still closes the dialog
+                self.take-focus();
+            } else {
+                root.show-dialog = false;
+            }
+        }
 
         // ── The list ──
         if !root.editing && root.rows.length == 0: Rectangle {
-            height: min(root.list-room, Defaults.schedule-empty-height);
             border-radius: Theme.radius-md;
             background: Theme.elevated;
+            height: Defaults.schedule-empty-height;
 
-            VerticalLayout {
-                alignment: center;
-                spacing: 10px;
-
-                HorizontalLayout {
-                    alignment: center;
-                    Icon {
-                        width: 34px;
-                        height: 34px;
-                        source: @image-url("../icons/calendar-days.svg");
-                        colorize: Theme.text-tertiary;
-                    }
-                }
-                Text {
-                    text: "Nothing scheduled yet";
-                    color: Theme.text-secondary;
-                    font-size: Theme.font-lg;
-                    horizontal-alignment: center;
-                }
-            }
-        }
-
-        if !root.editing && root.rows.length > 0: Rectangle {
-            // As tall as the empty box at least, taller with more entries
-            // while the window has room, and scrolling past that
-            height: min(root.list-room, max(Defaults.schedule-empty-height, list.preferred-height));
-
-            flick := Flickable {
-                content-height: list.preferred-height;
-                width: parent.width - (scroll.visible ? 12px : 0px);
-                x: 0;
-
-                list := VerticalLayout {
-                    spacing: 6px;
-
-                    for row in root.rows: EntryRow {
-                        entry: row;
-                        confirm-remove: root.confirm-remove == row.id;
-                        toggled(on) => {
-                            root.confirm-remove = 0;
-                            root.toggled(row.id, on);
-                        }
-                        edit => { root.start-edit(row.id); }
-                        remove => {
-                            if root.confirm-remove == row.id {
-                                root.confirm-remove = 0;
-                                root.remove(row.id);
-                            } else {
-                                root.confirm-remove = row.id;
-                            }
-                        }
-                    }
-                }
-            }
-
-            scroll := ScrollBar {
-                x: parent.width - self.width;
+            StatusPanel {
+                width: parent.width;
                 height: parent.height;
-                viewport-height: flick.height;
-                content-height: flick.content-height;
-                content-y <=> flick.content-y;
+                icon: @image-url("../icons/calendar.svg");
+                title: "Nothing scheduled yet";
+                message: "Add an entry to play, record or stop at a set time.";
             }
         }
 
-        if !root.editing: HorizontalLayout {
-            spacing: 8px;
+        // The rows take the room they need; the dialog body scrolls past
+        // what the window can show
+        if !root.editing && root.rows.length > 0: VerticalLayout {
+            spacing: Theme.space-6;
 
-            Text {
+            for row in root.rows: EntryRow {
+                entry: row;
+                confirm-remove: root.confirm-remove == row.id;
+                toggled(on) => {
+                    root.confirm-remove = 0;
+                    root.toggled(row.id, on);
+                }
+                edit => { root.start-edit(row.id); }
+                remove => {
+                    if root.confirm-remove == row.id {
+                        root.confirm-remove = 0;
+                        root.remove(row.id);
+                        // The row and its focused trash went away
+                        shell.take-focus();
+                    } else {
+                        root.confirm-remove = row.id;
+                    }
+                }
+            }
+        }
+
+        if !root.editing: VerticalLayout {
+            spacing: Theme.space-4;
+
+            if root.next != "": Text {
                 text: root.next;
                 color: Theme.text-secondary;
                 font-size: Theme.font-md;
-                vertical-alignment: center;
                 overflow: elide;
-                horizontal-stretch: 1;
             }
-            AccentButton {
-                label: "Add";
-                icon: @image-url("../icons/plus.svg");
-                clicked => { root.start-edit(0); }
+
+            // Not an alarm clock: say so before an entry is relied on
+            Text {
+                text: "Runs only while Radiotrope is open. It doesn't wake a sleeping computer.";
+                color: Theme.text-tertiary;
+                font-size: Theme.font-md;
+                wrap: word-wrap;
             }
         }
 
         // ── The form ──
         if root.editing: HorizontalLayout {
-            spacing: 12px;
+            spacing: Theme.space-12;
 
             Field {
                 label: "Action";
                 horizontal-stretch: 0;
                 Picker {
+                    label: "Action";
                     choices: [
-                        { id: "play", label: "Play", icon: @image-url("../icons/play.svg") },
-                        { id: "record", label: "Record", icon: @image-url("../icons/circle.svg"), red-icon: true },
+                        // Play and Record need a station
+                        { id: "play", label: "Play", icon: @image-url("../icons/play.svg"),
+                            disabled: root.stations.length == 0 },
+                        { id: "record", label: "Record", icon: @image-url("../icons/record.svg"), red-icon: true,
+                            disabled: root.stations.length == 0 },
                         { id: "stop", label: "Stop", icon: @image-url("../icons/stop.svg") },
                     ];
                     selected <=> root.action;
@@ -388,7 +432,9 @@ export component ScheduleDialog inherits Rectangle {
                 label: "Station";
                 horizontal-stretch: 1;
                 Dropdown {
-                    height: 36px;
+                    label: "Station";
+                    height: Theme.control-field;
+                    popup-bounds: shell.popup-bounds;
                     show-popup: root.snapshot-overlay == "station";
                     items: root.stations.length > 0 ? root.stations : ["No favorites yet"];
                     selected <=> root.station;
@@ -397,17 +443,39 @@ export component ScheduleDialog inherits Rectangle {
             }
         }
 
+        // A first run: nothing to play or record yet
+        if root.editing && root.stations.length == 0: HorizontalLayout {
+            spacing: Theme.space-8;
+
+            Text {
+                text: "Add a favorite first to play or record it.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            SecondaryButton {
+                label: "Search Stations";
+                clicked => { root.search-stations(); }
+            }
+        }
+
         if root.editing: HorizontalLayout {
-            spacing: 16px;
+            spacing: Theme.space-16;
 
             Field {
                 label: root.action == "stop" ? "At" : "Start";
                 horizontal-stretch: 0;
+                // The form starts on the time; Enter in a field saves
                 StyledLineEdit {
+                    init => { self.focus-input(); }
+                    label: root.action == "stop" ? "At" : "Start";
+                    required: true;
                     width: 80px;
                     placeholder-text: "07:00";
                     text <=> root.start;
-                    accepted => { root.save-edit(); }
+                    accepted => { shell.save(); }
                     edited => { root.error = ""; }
                 }
             }
@@ -415,9 +483,10 @@ export component ScheduleDialog inherits Rectangle {
             Field {
                 label: "Ends";
                 HorizontalLayout {
-                    spacing: 8px;
+                    spacing: Theme.space-8;
 
                     Picker {
+                        label: "Ends";
                         choices: [
                             // A recording always has an end
                             { id: "never", label: "Never", disabled: root.action == "record" },
@@ -430,11 +499,13 @@ export component ScheduleDialog inherits Rectangle {
                         changed => { root.error = ""; }
                     }
                     if root.end-kind == "after": StyledLineEdit {
+                        label: "Ends after, in minutes";
+                        required: true;
                         width: 70px;
                         enabled: root.action != "stop";
                         placeholder-text: "60";
                         text <=> root.end-after;
-                        accepted => { root.save-edit(); }
+                        accepted => { shell.save(); }
                         edited => { root.error = ""; }
                     }
                     if root.end-kind == "after": Text {
@@ -444,11 +515,13 @@ export component ScheduleDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
                     if root.end-kind == "at": StyledLineEdit {
+                        label: "Ends at";
+                        required: true;
                         width: 80px;
                         enabled: root.action != "stop";
                         placeholder-text: "22:00";
                         text <=> root.end-at;
-                        accepted => { root.save-edit(); }
+                        accepted => { shell.save(); }
                         edited => { root.error = ""; }
                     }
                     // Keeps the field next to the picker
@@ -461,9 +534,10 @@ export component ScheduleDialog inherits Rectangle {
             label: "Repeat";
 
             HorizontalLayout {
-                spacing: 8px;
+                spacing: Theme.space-8;
 
                 Picker {
+                    label: "Repeat";
                     choices: [
                         { id: "once", label: "Once" },
                         { id: "weekly", label: "Weekly" },
@@ -480,7 +554,9 @@ export component ScheduleDialog inherits Rectangle {
                     }
                 }
                 if root.repeat == "once": Dropdown {
-                    height: 36px;
+                    label: "Date";
+                    height: Theme.control-field;
+                    popup-bounds: shell.popup-bounds;
                     horizontal-stretch: 1;
                     show-popup: root.snapshot-overlay == "date";
                     items: root.dates;
@@ -515,13 +591,15 @@ export component ScheduleDialog inherits Rectangle {
         }
 
         if root.editing: HorizontalLayout {
-            spacing: 16px;
+            spacing: Theme.space-16;
 
             Field {
                 label: "Volume";
                 width: 150px;
                 Dropdown {
-                    height: 36px;
+                    label: "Volume";
+                    height: Theme.control-field;
+                    popup-bounds: shell.popup-bounds;
                     show-popup: root.snapshot-overlay == "volume";
                     items: ["Keep current", "Silent", "10%", "20%", "30%", "40%", "50%",
                         "60%", "70%", "80%", "90%", "100%"];
@@ -532,7 +610,7 @@ export component ScheduleDialog inherits Rectangle {
 
             VerticalLayout {
                 alignment: end;
-                padding-bottom: 4px;
+                padding-bottom: Theme.space-4;
 
                 Toggle {
                     label: root.action == "stop" ? "Fade out" : "Fade in";
@@ -543,10 +621,10 @@ export component ScheduleDialog inherits Rectangle {
 
             VerticalLayout {
                 alignment: end;
-                padding-bottom: 4px;
+                padding-bottom: Theme.space-4;
 
                 HorizontalLayout {
-                    spacing: 6px;
+                    spacing: Theme.space-6;
 
                     Toggle {
                         label: "Fallback sound";
@@ -557,7 +635,8 @@ export component ScheduleDialog inherits Rectangle {
                         alignment: center;
                         InfoTip {
                             open: root.snapshot-overlay == "fallback-info";
-                            text: "If the station hasn't started 30 seconds after the start time, for example because it is down or there's no internet, the Scheduler switches to alarm mode and beeps until you press Stop.";
+                            popup-bounds: shell.popup-bounds;
+                            text: "Beeps if the station hasn't started 30 seconds after the start time, until you press Stop.";
                         }
                     }
                 }
@@ -566,23 +645,11 @@ export component ScheduleDialog inherits Rectangle {
 
         if root.editing && root.error != "": Text {
             text: root.error;
-            color: Theme.danger;
+            color: Theme.danger-text;
             font-size: Theme.font-md;
             wrap: word-wrap;
-        }
-
-        if root.editing: HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-
-            SecondaryButton {
-                label: "Cancel";
-                clicked => { root.editing = false; }
-            }
-            AccentButton {
-                label: "Save";
-                clicked => { root.save-edit(); }
-            }
+            // Save didn't go through: said at once
+            accessible-live-region: assertive;
         }
     }
 }

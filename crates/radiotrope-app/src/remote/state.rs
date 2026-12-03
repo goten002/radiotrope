@@ -9,7 +9,7 @@ use radiotrope::audio::{LevelPhase, PlaybackState, RecordingFormat};
 use radiotrope_app::data::schedule;
 use radiotrope_app::data::types::url_to_id;
 
-use crate::app::state::AppSnapshot;
+use crate::app::state::{AppSnapshot, PlayerPhase};
 
 /// The accent the window uses when the user picked none (Theme's
 /// accent-default in ui/defaults.slint)
@@ -142,10 +142,13 @@ pub struct FiltersState {
     pub level: &'static str,
     /// The Hiss Reducer: "off", "light" or "strong"
     pub hiss_reducer: &'static str,
+    /// The Crackle Filter: "off", "light" or "strong"
+    pub crackle_filter: &'static str,
     pub hum_filter: bool,
-    /// The mains hum (50 or 60 Hz) the Hum Filter is taking out of the
-    /// station playing now; none when it hears none
-    pub hum_hz: Option<u32>,
+    /// The hum the Hum Filter is taking out of the station playing now,
+    /// in Hz to a tenth (near 50 or 60: where it really is, as on an old
+    /// record transferred off speed); none when it hears none
+    pub hum_hz: Option<f32>,
     pub rumble_filter: bool,
     pub smooth_switching: bool,
     /// What the leveler does to the station playing now, in dB to half a
@@ -162,8 +165,16 @@ impl FiltersState {
             leveler: s.match_volume,
             level: s.level_target.as_str(),
             hiss_reducer: s.hiss.as_str(),
+            crackle_filter: s.crackle.as_str(),
             hum_filter: s.hum_filter,
-            hum_hz: s.hum.as_ref().filter(|_| s.hum_filter).and_then(|h| h.hz()),
+            // To a tenth, so following the hum's drift doesn't send an
+            // event every check
+            hum_hz: s
+                .hum
+                .as_ref()
+                .filter(|_| s.hum_filter)
+                .and_then(|h| h.hz())
+                .map(|hz| (hz * 10.0).round() / 10.0),
             rumble_filter: s.rumble_filter,
             smooth_switching: s.smooth_switching,
             // To half a dB, so the gain gliding doesn't send an event for
@@ -268,19 +279,16 @@ fn schedule_rev(s: &AppSnapshot) -> u64 {
     hasher.finish()
 }
 
+/// The phase under the names phones know
 fn playback_name(s: &AppSnapshot) -> &'static str {
-    if s.is_resolving {
-        return "resolving";
-    }
-    // The station is picked but not heard yet: a phone keeps showing it
-    // as the one starting, not as stopped
-    if s.is_connecting && s.playback == PlaybackState::Stopped {
-        return "connecting";
-    }
-    match s.playback {
-        PlaybackState::Stopped => "stopped",
-        PlaybackState::Playing => "playing",
-        PlaybackState::Paused => "paused",
+    match s.phase() {
+        PlayerPhase::Connecting => "resolving",
+        // The station is picked but not heard yet: a phone keeps showing it
+        // as the one starting, not as stopped
+        PlayerPhase::Buffering | PlayerPhase::Reconnecting => "connecting",
+        PlayerPhase::Playing => "playing",
+        PlayerPhase::Paused => "paused",
+        PlayerPhase::Idle | PlayerPhase::Stopped | PlayerPhase::Failed => "stopped",
     }
 }
 

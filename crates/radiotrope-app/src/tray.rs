@@ -3,8 +3,9 @@
 //! Windows shows it in the notification area, Linux desktops through the
 //! StatusNotifierItem D-Bus service (KDE, XFCE, Cinnamon, and GNOME with
 //! the AppIndicator extension). The menu is the `tray-icon` crate's, kept
-//! in step with the window by a timer: everything it does goes through the
-//! window's own callbacks, so it acts like the window's controls do.
+//! in step with the window by the window's poll (no timer of its own):
+//! everything it does goes through the window's own callbacks, so it acts
+//! like the window's controls do.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -15,12 +16,14 @@ use tray_icon::menu::{
 };
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use radiotrope_app::config::ui::{TRAY_FAVORITES, TRAY_FRONT_GRACE, TRAY_REFRESH, TRAY_TEXT_CHARS};
+use radiotrope_app::config::ui::{TRAY_FAVORITES, TRAY_FRONT_GRACE, TRAY_TEXT_CHARS};
+use radiotrope_app::text::{self, status, SEPARATOR};
 
+use crate::app::state::PlayerPhase;
 use crate::{App, Defaults};
 
 /// Our name on the D-Bus tray, which KDE keeps the icon's settings under
-const TRAY_ID: &str = "radiotrope";
+const TRAY_ID: &str = radiotrope_app::config::APP_ID;
 
 const SHOW: &str = "show";
 const PLAY: &str = "play";
@@ -76,15 +79,19 @@ struct Player {
     station: String,
     station_url: String,
     song: String,
-    playing: bool,
-    loading: bool,
+    phase: PlayerPhase,
     muted: bool,
     recording: bool,
+    /// How long the recording runs, in seconds
+    recording_secs: u64,
     can_record: bool,
     /// When the sleep timer stops playback ("23:30"), empty when off
     sleep_until: String,
-    /// (id, name, url), in the window's order
+    /// (id, name, url), in the window's order: the first
+    /// [`TRAY_FAVORITES`], which are all the menu lists
     favorites: Vec<(String, String, String)>,
+    /// The window lists more favorites than these
+    more_favorites: bool,
 }
 
 /// The tray menu and tooltip for a [`Player`]
@@ -98,31 +105,54 @@ struct View {
     muted: bool,
     record_label: &'static str,
     can_record: bool,
-    /// The sleep timer runs: Off can be picked
+    /// The Sleep Timer runs: Stop Timer can be picked
     sleeping: bool,
     /// (id, label, ticked)
     favorites: Vec<(String, String, bool)>,
+    /// The line under the favorites, greyed: there are none, or more than
+    /// the menu lists
+    favorites_note: Option<&'static str>,
 }
+
+/// The header of a station that didn't start
+const FAILED: &str = "Can't connect";
+const NO_FAVORITES: &str = "No favorites yet";
+/// Under the last favorite the menu lists, when the window has more
+const MORE_FAVORITES: &str = "More in the window";
 
 impl View {
     fn of(p: &Player) -> Self {
-        let active = p.playing || p.loading;
+        let active = p.phase.is_active();
         let station = cut(&p.station);
         let song = cut(&p.song);
         // The song stays out of the menu (it made the menu very wide); the
         // tooltip still carries it.
-        let header = if !active {
-            "Not playing".to_string()
-        } else if p.loading {
-            format!("{station} · Starting…")
-        } else {
-            station.clone()
+        let header = match p.phase {
+            PlayerPhase::Failed if !station.is_empty() => {
+                format!("{station}{SEPARATOR}{FAILED}")
+            }
+            PlayerPhase::Reconnecting => {
+                format!("{station}{SEPARATOR}{}", status::RECONNECTING)
+            }
+            phase if phase.is_loading() => format!("{station}{SEPARATOR}{}", status::CONNECTING),
+            PlayerPhase::Playing => station.clone(),
+            _ => "Not playing".to_string(),
         };
         let mut tooltip = match (active, song.is_empty()) {
             (false, _) => "Radiotrope".to_string(),
             (true, true) => format!("Radiotrope\n{station}"),
             (true, false) => format!("Radiotrope\n{station}\n{song}"),
         };
+        if p.phase == PlayerPhase::Failed && !station.is_empty() {
+            tooltip.push_str(&format!("\n{station}{SEPARATOR}{FAILED}"));
+        }
+        // To the minute: the tooltip isn't sent again every second
+        if p.recording {
+            tooltip.push_str(&format!(
+                "\nRecording{SEPARATOR}{}",
+                text::minutes(p.recording_secs.max(1))
+            ));
+        }
         if !p.sleep_until.is_empty() {
             tooltip.push_str(&format!("\nSleep Timer stops at {}", p.sleep_until));
         }
@@ -150,6 +180,13 @@ impl View {
             },
             can_record: p.recording || p.can_record,
             sleeping: !p.sleep_until.is_empty(),
+            favorites_note: if p.favorites.is_empty() {
+                Some(NO_FAVORITES)
+            } else if p.more_favorites {
+                Some(MORE_FAVORITES)
+            } else {
+                None
+            },
             favorites,
         }
     }
@@ -166,6 +203,17 @@ fn cut(text: &str) -> String {
     short
 }
 
+/// The seconds of a running time as the window shows it ("4:05",
+/// "1:02:03"); 0 for anything else
+fn clock_secs(clock: &str) -> u64 {
+    clock
+        .split(':')
+        .try_fold(0u64, |secs, part| {
+            Some(secs * 60 + part.parse::<u64>().ok()?)
+        })
+        .unwrap_or(0)
+}
+
 /// Menu text shown as written: `&` marks a keyboard letter in menus on
 /// both systems
 fn menu_text(text: &str) -> String {
@@ -179,6 +227,8 @@ struct Items {
     mute: CheckMenuItem,
     favorites: Submenu,
     favorite_items: Vec<CheckMenuItem>,
+    /// The greyed line under the favorites
+    favorites_note: Option<MenuItem>,
     record: MenuItem,
     sleep_off: MenuItem,
 }
@@ -202,7 +252,7 @@ impl Tray {
             let item = MenuItem::with_id(format!("{SLEEP}{minutes}"), label, true, None);
             sleep.append(&item).map_err(|e| e.to_string())?;
         }
-        let sleep_off = MenuItem::with_id(format!("{SLEEP}0"), "Off", false, None);
+        let sleep_off = MenuItem::with_id(format!("{SLEEP}0"), "Stop Timer", false, None);
         sleep
             .append_items(&[&PredefinedMenuItem::separator(), &sleep_off])
             .map_err(|e| e.to_string())?;
@@ -224,13 +274,25 @@ impl Tray {
         .map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_id(TRAY_ID)
-            .with_icon(app_icon()?)
             .with_tooltip("Radiotrope")
-            .with_title("Radiotrope")
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|e| e.to_string())?;
+            .with_menu_on_left_click(MENU_ON_LEFT_CLICK);
+        // macOS draws the glyph itself, as a template image: black on a
+        // light menu bar, white on a dark or tinted one. Nothing sets the
+        // icon again later; a change there has to be `set_icon_templated`
+        // on macOS, or the glyph stays black on a dark bar.
+        #[cfg(target_os = "macos")]
+        let icon = icon.with_icon_templated(app_icon()?);
+        #[cfg(not(target_os = "macos"))]
+        let icon = icon.with_icon(app_icon()?);
+        // The name beside the icon where a tray shows one. Not in the
+        // macOS menu bar, where it would be text next to the icon for good.
+        let icon = if MENU_ON_LEFT_CLICK {
+            icon
+        } else {
+            icon.with_title("Radiotrope")
+        };
+        let icon = icon.build().map_err(|e| e.to_string())?;
         Ok(Tray {
             icon,
             items: Items {
@@ -240,6 +302,7 @@ impl Tray {
                 mute,
                 favorites,
                 favorite_items: Vec::new(),
+                favorites_note: None,
                 record,
                 sleep_off,
             },
@@ -247,8 +310,10 @@ impl Tray {
         })
     }
 
-    /// Bring the menu and tooltip up to `view`, changing only what differs
-    fn show(&mut self, view: View) {
+    /// Bring the menu and tooltip up to `view`, changing only what differs.
+    /// `clicked`: a menu item was just picked. A click ticks or unticks a
+    /// check item on its own, so the ticks are all set again.
+    fn show(&mut self, view: View, clicked: bool) {
         let old = self.shown.as_ref();
         let items = &mut self.items;
         if old.is_none_or(|o| o.header != view.header) {
@@ -264,8 +329,9 @@ impl Tray {
             items.play.set_text(view.play_label);
             items.play.set_enabled(view.can_play);
         }
-        // Set every time: a click ticks or unticks it on its own
-        items.mute.set_checked(view.muted);
+        if clicked || old.is_none_or(|o| o.muted != view.muted) {
+            items.mute.set_checked(view.muted);
+        }
         if old
             .is_none_or(|o| o.record_label != view.record_label || o.can_record != view.can_record)
         {
@@ -275,21 +341,13 @@ impl Tray {
         if old.is_none_or(|o| o.sleeping != view.sleeping) {
             items.sleep_off.set_enabled(view.sleeping);
         }
-        let same_list = old.is_some_and(|o| {
-            o.favorites.len() == view.favorites.len()
-                && o.favorites
-                    .iter()
-                    .zip(&view.favorites)
-                    .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
-        });
+        let same_list = old.is_some_and(|o| same_favorites(o, &view));
         if !same_list {
             for item in items.favorite_items.drain(..) {
                 let _ = items.favorites.remove(&item);
             }
-            if view.favorites.is_empty() {
-                let none = CheckMenuItem::new("No favorites yet", false, false, None);
-                let _ = items.favorites.append(&none);
-                items.favorite_items.push(none);
+            if let Some(note) = items.favorites_note.take() {
+                let _ = items.favorites.remove(&note);
             }
             for (id, name, _) in &view.favorites {
                 let item = CheckMenuItem::with_id(
@@ -302,38 +360,89 @@ impl Tray {
                 let _ = items.favorites.append(&item as &dyn IsMenuItem);
                 items.favorite_items.push(item);
             }
+            if let Some(text) = view.favorites_note {
+                let note = MenuItem::new(text, false, None);
+                let _ = items.favorites.append(&note);
+                items.favorites_note = Some(note);
+            }
         }
-        for (item, (_, _, ticked)) in items.favorite_items.iter().zip(&view.favorites) {
-            item.set_checked(*ticked);
+        // New items start unticked; the others keep the tick they show
+        let shown_ticks = old.filter(|_| same_list && !clicked);
+        for (index, (item, (_, _, ticked))) in
+            items.favorite_items.iter().zip(&view.favorites).enumerate()
+        {
+            let shown = match shown_ticks {
+                Some(o) => o.favorites.get(index).map(|f| f.2),
+                None if same_list => None,
+                None => Some(false),
+            };
+            if shown != Some(*ticked) {
+                item.set_checked(*ticked);
+            }
         }
         self.shown = Some(view);
     }
 }
 
-/// The app's icon: the exe's own on Windows (every size, so the display
-/// scale gets a sharp one), the 64 px picture elsewhere
+/// Whether two views list the same favorites, ticks aside: the menu's items
+/// stay as they are
+fn same_favorites(a: &View, b: &View) -> bool {
+    a.favorites_note == b.favorites_note
+        && a.favorites.len() == b.favorites.len()
+        && a.favorites
+            .iter()
+            .zip(&b.favorites)
+            .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+}
+
+/// The tray's icon: the exe's own on Windows (every size, so the display
+/// scale gets a sharp one), the one-colour menu bar glyph on macOS, the
+/// 64 px picture elsewhere
 fn app_icon() -> Result<tray_icon::Icon, String> {
     #[cfg(windows)]
     if let Ok(icon) = tray_icon::Icon::from_resource(1, None) {
         return Ok(icon);
     }
-    let png = image::load_from_memory(include_bytes!("../../../assets/icons/icon-64.png"))
+    let png = image::load_from_memory(ICON_PNG)
         .map_err(|e| e.to_string())?
         .into_rgba8();
     let (width, height) = png.dimensions();
     tray_icon::Icon::from_rgba(png.into_raw(), width, height).map_err(|e| e.to_string())
 }
 
+/// macOS: a template image, black on transparent, of which the menu bar
+/// uses only the shape. Another glyph is another file at this path.
+#[cfg(target_os = "macos")]
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/macos/tray-template.png");
+#[cfg(not(target_os = "macos"))]
+const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/icon-64.png");
+
+/// macOS: a click on a menu bar icon opens its menu, as every other icon
+/// there does ("Show Radiotrope" is its first choice). Elsewhere the left
+/// click shows or hides the window and the right click opens the menu.
+const MENU_ON_LEFT_CLICK: bool = cfg!(target_os = "macos");
+
+/// What a click on the icon does, besides the menu the system opens
+fn click_action(button: MouseButton, menu_on_left_click: bool) -> Option<Action> {
+    match button {
+        // The menu is opening: the window stays as it is
+        MouseButton::Left if menu_on_left_click => None,
+        MouseButton::Left => Some(Action::ToggleWindow),
+        MouseButton::Middle => Some(Action::PlayStop),
+        MouseButton::Right => None,
+    }
+}
+
 thread_local! {
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
-    static TIMER: slint::Timer = slint::Timer::default();
     /// The last left click on the icon, to take a double click as one
     static LAST_CLICK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static QUITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Start the tray: the icon while View > Show Tray Icon is on, and the
-/// clicks on it. Call once, on the UI thread.
+/// clicks on it. Call once, on the UI thread. The window's poll keeps it
+/// in step from then on (see [`refresh`]).
 pub fn start(ui: &App) {
     let ui_weak = ui.as_weak();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -345,10 +454,8 @@ pub fn start(ui: &App) {
         else {
             return;
         };
-        let action = match button {
-            MouseButton::Left => Action::ToggleWindow,
-            MouseButton::Middle => Action::PlayStop,
-            MouseButton::Right => return,
+        let Some(action) = click_action(button, MENU_ON_LEFT_CLICK) else {
+            return;
         };
         // On Windows this runs on the UI thread, on Linux on the tray's own
         let _ =
@@ -363,19 +470,18 @@ pub fn start(ui: &App) {
         let _ = ui_weak.upgrade_in_event_loop(move |ui| act(&ui, action, false));
     }));
 
-    let ui_weak = ui.as_weak();
-    TIMER.with(|timer| {
-        timer.start(slint::TimerMode::Repeated, TRAY_REFRESH, move || {
-            if let Some(ui) = ui_weak.upgrade() {
-                refresh(&ui);
-            }
-        })
-    });
     refresh(ui);
 }
 
-/// Bring the icon and its menu in step with the window
-fn refresh(ui: &App) {
+/// Bring the icon and its menu in step with the window. The window's poll
+/// calls this on every round, so the tray costs nothing between them and
+/// next to nothing with the icon off.
+pub(crate) fn refresh(ui: &App) {
+    refresh_after(ui, false);
+}
+
+/// [`refresh`]; `clicked` right after a menu item was picked
+fn refresh_after(ui: &App, clicked: bool) {
     let wanted = ui.get_tray_icon();
     TRAY.with(|tray| {
         let mut tray = tray.borrow_mut();
@@ -393,18 +499,21 @@ fn refresh(ui: &App) {
             _ => {}
         }
         if let Some(tray) = tray.as_mut() {
-            tray.show(View::of(&player(ui)));
+            tray.show(View::of(&player(ui)), clicked);
         }
     });
     // A hidden window with no tray to bring it back would leave the radio
-    // playing with no way to reach it
+    // playing with no way to reach it. Not on macOS, where the Dock icon
+    // brings it back (and the menu bar is still the app's).
     let window = ui.window();
-    if !window.is_visible() && !has_tray(ui) && !QUITTING.get() {
+    if !HIDES_WITHOUT_TRAY && !window.is_visible() && !has_tray(ui) && !QUITTING.get() {
         show_window(ui);
     }
     // Minimized by the window manager or the taskbar (Windows and X11;
     // on Wayland only our own title bar button can tell)
-    if window.is_visible() && hides_on_minimize(ui) && crate::window_frame::is_minimized(window) {
+    // (the flag as the poll keeps it: asking is a round trip to the X
+    // server)
+    if window.is_visible() && hides_on_minimize(ui) && crate::window_frame::minimized() {
         crate::window_frame::hide_minimized(window);
     }
     let defaults = ui.global::<Defaults>();
@@ -420,29 +529,39 @@ fn refresh(ui: &App) {
 fn player(ui: &App) -> Player {
     let window = ui.window();
     let favorites = ui.get_favorites_list();
+    let recording = ui.get_is_recording();
     Player {
-        window_shown: window.is_visible() && !window.is_minimized(),
+        window_shown: window.is_visible() && !crate::window_frame::minimized(),
         station: ui.get_station_name().to_string(),
         station_url: ui.get_station_url().to_string(),
         song: ui.get_now_playing_title().to_string(),
-        playing: ui.get_is_playing(),
-        loading: ui.get_is_loading(),
+        phase: crate::player_ui::shown_phase(),
         muted: ui.get_is_muted(),
-        recording: ui.get_is_recording(),
+        recording,
+        recording_secs: if recording {
+            clock_secs(&ui.get_recording_text())
+        } else {
+            0
+        },
         can_record: ui.get_can_record(),
         sleep_until: if ui.get_sleep_active() {
             ui.get_sleep_until().to_string()
         } else {
             String::new()
         },
+        // Only the ones the menu lists: the whole list can be a thousand
         favorites: favorites
             .iter()
+            .take(TRAY_FAVORITES)
             .map(|f| (f.id.to_string(), f.name.to_string(), f.url.to_string()))
             .collect(),
+        more_favorites: favorites.row_count() > TRAY_FAVORITES,
     }
 }
 
 fn act(ui: &App, action: Action, click: bool) {
+    // What this changes shows at the next round of the poll: soon
+    crate::player_ui::wake_poll();
     match action {
         Action::ToggleWindow => {
             // A double click (a Windows habit) is one toggle, not two
@@ -462,7 +581,7 @@ fn act(ui: &App, action: Action, click: bool) {
             // A shown window that others cover comes to the front; only one
             // already in front hides
             let window = ui.window();
-            if !window.is_visible() || window.is_minimized() {
+            if !window.is_visible() || crate::window_frame::sample_minimized(window) {
                 show_window(ui);
             } else if !click || crate::window_frame::was_in_front(window, TRAY_FRONT_GRACE) {
                 let _ = ui.hide();
@@ -485,10 +604,11 @@ fn act(ui: &App, action: Action, click: bool) {
         }
         Action::Sleep(0) => ui.invoke_sleep_off(),
         Action::Sleep(minutes) => ui.invoke_sleep_start(minutes as i32),
-        Action::Quit => quit(),
+        // Asks first when a recording or a Scheduler entry would stop
+        Action::Quit => ui.invoke_quit_app(),
     }
     // Ticks set by the click itself are put right at once
-    refresh(ui);
+    refresh_after(ui, true);
 }
 
 /// Show the window and bring it forward (the tray, a second launch, an
@@ -502,9 +622,25 @@ pub fn has_tray(ui: &App) -> bool {
     ui.get_tray_icon() && ui.get_tray_available()
 }
 
+/// macOS: a hidden window needs no tray icon to come back, the Dock icon
+/// does it (`applicationShouldHandleReopen`, macos_app.rs). So closing the
+/// window always hides it there, whatever View > System Tray says, and the
+/// app runs on until Quit, as Mac apps that play do.
+const HIDES_WITHOUT_TRAY: bool = cfg!(target_os = "macos");
+
 /// Whether closing the window should only hide it
 pub fn hides_on_close(ui: &App) -> bool {
-    has_tray(ui) && ui.get_close_to_tray() && !QUITTING.get()
+    closing_hides(
+        HIDES_WITHOUT_TRAY,
+        has_tray(ui) && ui.get_close_to_tray(),
+        QUITTING.get(),
+    )
+}
+
+/// [`hides_on_close`]: on macOS always, elsewhere with Close to Tray on
+/// and a tray to hide in; never once the app is quitting
+fn closing_hides(hides_without_tray: bool, close_to_tray: bool, quitting: bool) -> bool {
+    (hides_without_tray || close_to_tray) && !quitting
 }
 
 /// Whether minimizing the window should hide it to the tray
@@ -566,6 +702,17 @@ pub mod host {
             Connection::session().is_ok_and(|conn| check(&conn))
         }
 
+        /// The signals after which the answer of [`check`] may differ: the
+        /// watcher's name got or lost its owner (the panel or GNOME's
+        /// extension started or went away), or a host joined or left it
+        const SIGNALS: [&str; 2] = [
+            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
+             member='NameOwnerChanged',path='/org/freedesktop/DBus',\
+             arg0='org.kde.StatusNotifierWatcher'",
+            "type='signal',interface='org.kde.StatusNotifierWatcher',\
+             path='/StatusNotifierWatcher'",
+        ];
+
         pub fn watch(changed: impl Fn(bool) + Send + 'static) {
             let spawned = std::thread::Builder::new()
                 .name("tray-host".into())
@@ -574,19 +721,50 @@ pub mod host {
                         changed(false);
                         return;
                     };
-                    let mut last = None;
-                    loop {
-                        let now = check(&conn);
-                        if last != Some(now) {
-                            last = Some(now);
-                            changed(now);
+                    // Asked for before the first check, so no change
+                    // between the two is missed
+                    let signals = listen(&conn);
+                    let mut last = check(&conn);
+                    changed(last);
+                    let Ok(signals) = signals else {
+                        // No signals: ask now and then, as before them
+                        loop {
+                            std::thread::sleep(TRAY_HOST_CHECK);
+                            tell(&conn, &mut last, &changed);
                         }
-                        std::thread::sleep(TRAY_HOST_CHECK);
+                    };
+                    // Sleeps until the bus has something for us
+                    for message in signals {
+                        let is_signal =
+                            message.is_ok_and(|m| m.message_type() == zbus::message::Type::Signal);
+                        if is_signal {
+                            tell(&conn, &mut last, &changed);
+                        }
                     }
                 });
             if let Err(e) = spawned {
                 eprintln!("Failed to start the tray check: {e}");
             }
+        }
+
+        /// Check again, and call `changed` if the answer differs
+        fn tell(conn: &Connection, last: &mut bool, changed: &impl Fn(bool)) {
+            let now = check(conn);
+            if now != *last {
+                *last = now;
+                changed(now);
+            }
+        }
+
+        /// Ask the bus for [`SIGNALS`]; the messages that arrive from then
+        /// on
+        fn listen(conn: &Connection) -> zbus::Result<zbus::blocking::MessageIterator> {
+            let messages = zbus::blocking::MessageIterator::from(conn);
+            let dbus = DBusProxy::new(conn)?;
+            for rule in SIGNALS {
+                dbus.add_match_rule(rule.try_into()?)?;
+            }
+            Ok(messages)
         }
     }
 
@@ -610,7 +788,7 @@ mod tests {
             station: "Fly 104".into(),
             station_url: "http://fly/104".into(),
             song: "Dua Lipa - Houdini".into(),
-            playing: true,
+            phase: PlayerPhase::Playing,
             can_record: true,
             favorites: vec![
                 ("a".into(), "Fly 104".into(), "http://fly/104".into()),
@@ -618,6 +796,61 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    /// A swapped glyph must still be a template image: macOS takes the
+    /// shape from the alpha channel and ignores the colours, so a picture
+    /// with no transparent part would show as a filled square
+    #[test]
+    fn the_macos_tray_glyph_is_a_shape_on_transparent() {
+        let png = image::load_from_memory(include_bytes!(
+            "../../../assets/icons/macos/tray-template.png"
+        ))
+        .unwrap()
+        .into_rgba8();
+        let (width, height) = png.dimensions();
+        // Sharp at the menu bar's 18 pt on a Retina screen
+        assert!(height >= 36, "{width}x{height}");
+        let pixels = (width * height) as usize;
+        let clear = png.pixels().filter(|p| p[3] == 0).count();
+        // Any strength counts: a glyph may have lighter parts
+        let drawn = pixels - clear;
+        assert!(clear > pixels / 10, "{clear} of {pixels} transparent");
+        assert!(drawn > pixels / 10, "{drawn} of {pixels} drawn");
+    }
+
+    #[test]
+    fn closing_hides_to_the_tray_or_on_macos_to_the_dock() {
+        // Linux and Windows: only with Close to Tray on and a tray icon
+        assert!(!closing_hides(false, false, false));
+        assert!(closing_hides(false, true, false));
+        // macOS: always, with or without the tray icon
+        assert!(closing_hides(true, false, false));
+        assert!(closing_hides(true, true, false));
+        // Quit closes for good, everywhere
+        assert!(!closing_hides(false, true, true));
+        assert!(!closing_hides(true, false, true));
+        assert_eq!(HIDES_WITHOUT_TRAY, cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn a_click_toggles_the_window_unless_it_opens_the_menu() {
+        // Windows and Linux: left shows or hides, right is the menu's
+        assert_eq!(
+            click_action(MouseButton::Left, false),
+            Some(Action::ToggleWindow)
+        );
+        assert_eq!(click_action(MouseButton::Right, false), None);
+        // macOS: the left click opens the menu and does nothing else
+        assert_eq!(click_action(MouseButton::Left, true), None);
+        assert_eq!(click_action(MouseButton::Right, true), None);
+        for menu_on_left_click in [false, true] {
+            assert_eq!(
+                click_action(MouseButton::Middle, menu_on_left_click),
+                Some(Action::PlayStop)
+            );
+        }
+        assert_eq!(MENU_ON_LEFT_CLICK, cfg!(target_os = "macos"));
     }
 
     #[test]
@@ -668,7 +901,7 @@ mod tests {
     #[test]
     fn stopped_station_can_play_and_ticks_no_favorite() {
         let p = Player {
-            playing: false,
+            phase: PlayerPhase::Stopped,
             can_record: false,
             ..playing()
         };
@@ -680,14 +913,68 @@ mod tests {
 
     #[test]
     fn starting_station_says_so() {
+        for phase in [PlayerPhase::Connecting, PlayerPhase::Buffering] {
+            let p = Player {
+                phase,
+                song: String::new(),
+                ..playing()
+            };
+            assert_eq!(View::of(&p).header, "Fly 104 · Connecting…");
+            assert_eq!(View::of(&p).play_label, "Stop");
+        }
         let p = Player {
-            playing: false,
-            loading: true,
-            song: String::new(),
+            phase: PlayerPhase::Reconnecting,
             ..playing()
         };
-        assert_eq!(View::of(&p).header, "Fly 104 · Starting…");
+        assert_eq!(View::of(&p).header, "Fly 104 · Reconnecting…");
         assert_eq!(View::of(&p).play_label, "Stop");
+    }
+
+    #[test]
+    fn a_failed_station_is_named_with_what_went_wrong() {
+        let p = Player {
+            phase: PlayerPhase::Failed,
+            song: String::new(),
+            can_record: false,
+            ..playing()
+        };
+        let v = View::of(&p);
+        assert_eq!(v.header, "Fly 104 · Can't connect");
+        assert_eq!(v.tooltip, "Radiotrope\nFly 104 · Can't connect");
+        // Play tries it again
+        assert_eq!(v.play_label, "Play");
+        assert!(v.can_play);
+        assert!(v.favorites.iter().all(|f| !f.2));
+    }
+
+    #[test]
+    fn a_recording_shows_in_the_tooltip_to_the_minute() {
+        let p = Player {
+            recording: true,
+            recording_secs: clock_secs("12:34"),
+            ..playing()
+        };
+        let v = View::of(&p);
+        assert_eq!(
+            v.tooltip,
+            "Radiotrope\nFly 104\nDua Lipa - Houdini\nRecording · 12 min"
+        );
+        assert_eq!(v.record_label, "Stop Recording");
+        // The same tooltip for the whole minute
+        let later = Player {
+            recording_secs: clock_secs("12:59"),
+            ..p.clone()
+        };
+        assert_eq!(View::of(&later).tooltip, v.tooltip);
+        let started = Player {
+            recording_secs: 0,
+            ..p
+        };
+        assert!(View::of(&started).tooltip.ends_with("Recording · <1 min"));
+        assert_eq!(clock_secs("4:05"), 245);
+        assert_eq!(clock_secs("1:02:03"), 3723);
+        assert_eq!(clock_secs(""), 0);
+        assert_eq!(clock_secs("\u{2014}"), 0);
     }
 
     #[test]
@@ -713,6 +1000,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(View::of(&p).favorites.len(), TRAY_FAVORITES);
+    }
+
+    #[test]
+    fn the_favorites_say_when_there_are_none_or_more() {
+        assert_eq!(
+            View::of(&Player::default()).favorites_note,
+            Some("No favorites yet")
+        );
+        assert_eq!(View::of(&playing()).favorites_note, None);
+        let more = Player {
+            more_favorites: true,
+            ..playing()
+        };
+        let v = View::of(&more);
+        assert_eq!(v.favorites_note, Some("More in the window"));
+        // The note coming or going rebuilds the list; a tick alone doesn't
+        assert!(!same_favorites(&v, &View::of(&playing())));
+        let stopped = Player {
+            phase: PlayerPhase::Stopped,
+            ..playing()
+        };
+        assert!(same_favorites(&View::of(&stopped), &View::of(&playing())));
     }
 
     #[test]

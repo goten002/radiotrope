@@ -30,6 +30,7 @@ use radiotrope_app::config::remote::{
     API_VERSION, CODE_LIFETIME, EVENT_KEEP_ALIVE, EVENT_POLL, HEADER_READ_TIMEOUT, MAX_BODY,
     MAX_CONNECTIONS,
 };
+use radiotrope_app::data::favorites::PlayMetadata;
 use radiotrope_app::data::remote::RemoteStore;
 use radiotrope_app::data::remote_cert::PlayerCert;
 use radiotrope_app::data::types::{url_to_id, Station};
@@ -38,7 +39,7 @@ use radiotrope_app::network::logo::LogoService;
 
 use super::pairing::{CheckError, Pairing, StartError};
 use super::state::State;
-use super::{controls, library, recordings, webrtc, WindowHooks};
+use super::{controls, library, presence, recordings, webrtc, WindowHooks};
 use crate::control::{self, Control, Played, MAX_NAME_CHARS, MAX_URL_CHARS};
 
 pub(super) type Body = BoxBody<Bytes, Infallible>;
@@ -75,6 +76,8 @@ pub struct Shared {
     pub tls: Arc<rustls::ServerConfig>,
     /// Recordings shared with phones
     pub recordings: Arc<recordings::Recordings>,
+    /// Which phones have the app connected now
+    pub presence: Arc<Mutex<presence::Presence>>,
 }
 
 impl Shared {
@@ -97,6 +100,14 @@ impl Shared {
             .iter()
             .find(|d| d.id == device_id)
             .map(|d| d.name.clone())
+    }
+
+    /// The phone `device_id` is still paired with the token it showed:
+    /// false once it was removed, or paired again (which gives a new token)
+    pub(super) fn still_paired(&self, device_id: &str, token: &str) -> bool {
+        self.store()
+            .find_by_token(token)
+            .is_some_and(|d| d.id == device_id)
     }
 
     /// Save the paired phones off the async thread, and wait until they
@@ -164,7 +175,10 @@ pub fn tls_config(cert: &PlayerCert) -> Result<Arc<rustls::ServerConfig>, String
 pub fn start(addr: SocketAddr, shared: Shared) -> Result<Server, String> {
     let listener = StdListener::bind(addr).map_err(|e| match e.kind() {
         std::io::ErrorKind::AddrInUse => {
-            format!("Port {} is in use by another program", addr.port())
+            format!(
+                "Can't start Remote Control: port {} is in use by another program. Close that program and try again.",
+                addr.port()
+            )
         }
         _ => format!("Can't listen on {addr}: {e}"),
     })?;
@@ -289,8 +303,10 @@ async fn serve_connection(
 }
 
 /// A paired phone making a request
-struct Caller {
-    device_id: String,
+pub(super) struct Caller {
+    pub(super) device_id: String,
+    /// The token it showed, to tell later whether it is still paired
+    pub(super) token: String,
 }
 
 pub async fn handle(
@@ -342,6 +358,7 @@ pub async fn handle(
         );
         return response;
     };
+    presence::lock(&shared.presence).request(&caller.device_id, Instant::now());
 
     match (&method, parts.as_slice()) {
         (&Method::DELETE, ["v1", "pair"]) => unpair(shared, &caller).await,
@@ -349,7 +366,7 @@ pub async fn handle(
             let rev = shared.control.favorites_generation().await;
             json(StatusCode::OK, &state_now(shared, rev))
         }
-        (&Method::GET, ["v1", "events"]) => events(shared, cancel),
+        (&Method::GET, ["v1", "events"]) => events(shared, caller, cancel),
         (&Method::POST, ["v1", "listen", "webrtc"]) => {
             webrtc::offer(shared, &caller.device_id, local, request, cancel).await
         }
@@ -401,7 +418,7 @@ pub async fn handle(
         }
         (&Method::GET, ["v1", "recordings"]) => recordings::list_all(shared).await,
         (&Method::GET, ["v1", "recordings", id]) => {
-            recordings::download(shared, &caller.device_id, id, &request, cancel).await
+            recordings::download(shared, &caller, id, &request, cancel).await
         }
         (&Method::DELETE, ["v1", "recordings", id]) => {
             recordings::delete(shared, id, &request).await
@@ -436,7 +453,10 @@ fn authorize(shared: &Shared, request: &Request<Incoming>) -> Option<Caller> {
         tokio::spawn(async move { saving.save_store().await });
         shared.changed();
     }
-    Some(Caller { device_id })
+    Some(Caller {
+        device_id,
+        token: presented.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -694,7 +714,7 @@ async fn play(shared: &Shared, request: Request<Incoming>) -> Response<Body> {
         (None, Some(id), None) => control
             .station_to_play(id.to_string())
             .await
-            .map(|s| (s.url, s.name, s.logo_url, s.country)),
+            .map(|s| PlayMetadata::of(&s)),
         (None, None, Some(url)) => {
             if url.chars().count() > MAX_URL_CHARS
                 || !(url.starts_with("http://") || url.starts_with("https://"))
@@ -713,7 +733,12 @@ async fn play(shared: &Shared, request: Request<Incoming>) -> Response<Body> {
                     let name = known
                         .name
                         .unwrap_or_else(|| radiotrope_app::data::types::name_from_url(url));
-                    (url.to_string(), name, known.logo_url, known.country)
+                    // The address asked for is the one played
+                    PlayMetadata {
+                        url: url.to_string(),
+                        name: Some(name),
+                        ..known
+                    }
                 })
         }
         _ => {
@@ -724,7 +749,7 @@ async fn play(shared: &Shared, request: Request<Incoming>) -> Response<Body> {
             )
         }
     };
-    let (url, name, logo, country) = match target {
+    let play = match target {
         Ok(target) => target,
         Err(e) => return control_error(e),
     };
@@ -733,10 +758,7 @@ async fn play(shared: &Shared, request: Request<Incoming>) -> Response<Body> {
         .filter(|s| s.is_finite())
         .map(|s| Duration::from_secs_f64(s.clamp(0.0, MAX_PLAY_WAIT_SECS)))
         .unwrap_or(DEFAULT_PLAY_WAIT);
-    let result = match control
-        .play(url, Some(name), logo, country, wait, || {})
-        .await
-    {
+    let result = match control.play(play, wait, || {}).await {
         Ok(Played::Playing(_)) => "playing",
         Ok(Played::Starting) => "starting",
         Ok(Played::StillConnecting) => "connecting",
@@ -808,7 +830,12 @@ async fn logo(shared: &Shared, id: &str) -> Response<Body> {
             Some(Station::new(s.station_name.unwrap_or_default(), url).with_logo(logo))
         }
         _ => match shared.control.favorite_to_play(id.clone()).await {
-            Ok((url, name, Some(logo), _)) => Some(Station::new(name, url).with_logo(logo)),
+            Ok(PlayMetadata {
+                url,
+                name,
+                logo_url: Some(logo),
+                ..
+            }) => Some(Station::new(name.unwrap_or_default(), url).with_logo(logo)),
             _ => None,
         },
     };
@@ -874,15 +901,23 @@ fn state_now(shared: &Shared, favorites_rev: u64) -> State {
     state
 }
 
-/// The state now, then again whenever it changes, as Server-Sent Events
-fn events(shared: &Shared, cancel: CancellationToken) -> Response<Body> {
+/// The state now, then again whenever it changes, as Server-Sent Events,
+/// until the phone is unpaired
+fn events(shared: &Shared, caller: Caller, cancel: CancellationToken) -> Response<Body> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let control = shared.control.clone();
     let shared = shared.clone();
+    // The phone counts as connected while the stream is open
+    let open = presence::StreamGuard::open(&shared.presence, &caller.device_id);
     tokio::spawn(async move {
+        let _open = open;
         let mut last: Option<State> = None;
         let mut quiet_since = Instant::now();
         loop {
+            // Removed in the dialog, or paired again: this stream ends
+            if !shared.still_paired(&caller.device_id, &caller.token) {
+                return;
+            }
             let rev = control.favorites_generation().await;
             let state = state_now(&shared, rev);
             let message = if last.as_ref() != Some(&state) {

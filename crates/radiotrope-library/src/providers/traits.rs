@@ -88,6 +88,14 @@ pub trait StationProvider: Send + Sync {
     /// Look up a single station by its provider-specific ID
     fn get_station(&self, id: &str) -> Result<Option<Station>>;
 
+    /// [`get_station`](Self::get_station), asking the directory itself
+    /// even when a cached answer is still fresh: for a station that just
+    /// failed to play, whose cached streams may be the reason. The default
+    /// is `get_station`, for providers that keep no cache.
+    fn get_station_fresh(&self, id: &str) -> Result<Option<Station>> {
+        self.get_station(id)
+    }
+
     /// Report that a station was clicked/played (for popularity tracking)
     fn report_click(&self, _station: &Station) -> Result<()> {
         Ok(())

@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 use crate::config::timeouts::{MAX_BACKOFF_SECS, RESOLVE_TIMEOUT_SECS, RETRY_BASE_DELAY_SECS};
 use crate::error::{RadioError, Result};
 
+pub mod bitrate;
 pub mod buffer;
 pub mod cancel;
+#[cfg(test)]
+pub(crate) mod fmp4_fixture;
 pub mod hls;
 pub mod hls_metadata;
 pub mod icy;
@@ -27,6 +30,7 @@ pub mod types;
 #[cfg(test)]
 mod untrusted_input_tests;
 
+pub use bitrate::HlsRates;
 pub use buffer::{BufferStatus, SharedBufferStatus, StreamBuffer, StreamBufferReader};
 pub use cancel::StreamCancel;
 pub use metadata::{MetadataSink, MetadataSource, StreamMetadata};
@@ -87,9 +91,12 @@ const GAVE_UP: &str = "No audio for ";
 
 /// True if `error` (as the engine reports it) says the station's reader
 /// gave up: it already reconnected for [`RECONNECT_GIVE_UP_SECS`] without
-/// getting audio.
+/// getting audio. The station's server or the network is away, and may be
+/// back later: a player starts the station again by
+/// [`OUTAGE_RETRY_DELAYS_SECS`].
 ///
 /// [`RECONNECT_GIVE_UP_SECS`]: crate::config::timeouts::RECONNECT_GIVE_UP_SECS
+/// [`OUTAGE_RETRY_DELAYS_SECS`]: crate::config::timeouts::OUTAGE_RETRY_DELAYS_SECS
 pub fn is_gave_up(error: &str) -> bool {
     error.contains(GAVE_UP)
 }

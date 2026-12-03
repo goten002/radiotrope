@@ -14,10 +14,10 @@ use crate::data::types::{
 };
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Favorites data file name
 const FAVORITES_FILE: &str = "favorites.json";
@@ -39,7 +39,11 @@ const ORPHAN_STATS_SECS: u64 = 90 * 24 * 60 * 60;
 /// Metadata describing a station to play (see [`FavoritesManager::resolve_play`])
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayMetadata {
+    /// The stream to play: the station's default
     pub url: String,
+    /// The station's other streams, tried in this order when `url`
+    /// doesn't connect
+    pub backups: Vec<String>,
     pub name: Option<String>,
     pub logo_url: Option<String>,
     pub country: Option<String>,
@@ -47,9 +51,28 @@ pub struct PlayMetadata {
     pub provider_id: Option<String>,
 }
 
+impl PlayMetadata {
+    /// What playing `station` takes: its default stream, the others as
+    /// backups, and what it shows
+    pub fn of(station: &crate::data::types::Station) -> Self {
+        Self {
+            url: station.url.clone(),
+            backups: station.backups(),
+            name: Some(station.name.clone()),
+            logo_url: station.logo_url.clone(),
+            country: station.country.clone(),
+            provider_id: station.provider_id.clone(),
+        }
+    }
+}
+
 /// The favorites as they were before the last list taken in, in the
 /// favorites file's folder, for [`FavoritesManager::undo_import`]
 pub const BEFORE_IMPORT_FILE: &str = "favorites.before-import.json";
+
+/// How long [`BEFORE_IMPORT_FILE`] is kept. The desktop no longer offers
+/// Undo Import, so after this the old list is only clutter.
+const BEFORE_IMPORT_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How a list of favorites from elsewhere (another player, a file) is
 /// taken in
@@ -97,6 +120,8 @@ struct FavoritesFile {
 /// one damaged entry doesn't cost all the others
 #[derive(Deserialize)]
 struct StoredFavoritesFile {
+    #[serde(default)]
+    version: u32,
     favorites: Vec<serde_json::Value>,
 }
 
@@ -126,6 +151,7 @@ impl Default for FavoritesFile {
 /// Manages favorites in memory
 ///
 /// Uses URL hash as ID, so lookups by URL are O(1).
+#[derive(Clone)]
 pub struct FavoritesManager {
     /// All favorites by ID (which is derived from URL hash)
     favorites: HashMap<String, Favorite>,
@@ -149,6 +175,51 @@ pub struct FavoritesManager {
     stats_seen: Option<FileStamp>,
     /// The stats as that read or write left them
     stats_base: HashMap<String, StationStats>,
+    /// The favorites removed in this run. Their stats are kept until the
+    /// next start whatever their age: Undo puts a favorite back with them.
+    removed_here: HashSet<String>,
+    /// How many saves were run on this manager, so a save run on a copy
+    /// (see [`begin_save`](Self::begin_save)) knows when it was overtaken
+    saves: u64,
+}
+
+/// A save taken out of a [`FavoritesManager`] with
+/// [`begin_save`](FavoritesManager::begin_save): what it held then.
+/// [`write`](Self::write) needs no manager, so the mutex around one is free
+/// while the disk is.
+pub struct SaveJob {
+    path: PathBuf,
+    /// The manager as it was: the save is run on it
+    copy: FavoritesManager,
+    taken: Taken,
+}
+
+/// What a manager held when a [`SaveJob`] was taken from it
+struct Taken {
+    favorites: HashMap<String, Favorite>,
+    stats: HashMap<String, StationStats>,
+    saves: u64,
+}
+
+/// A [`SaveJob`] that was run, for
+/// [`finish_save`](FavoritesManager::finish_save)
+pub struct SaveDone {
+    copy: FavoritesManager,
+    taken: Taken,
+    result: Result<()>,
+}
+
+impl SaveJob {
+    /// Lock the favorites folder, take in what another player saved, and
+    /// write. This is the slow part: the file lock is waited for up to 3 s.
+    pub fn write(mut self) -> SaveDone {
+        let result = self.copy.save_to(&self.path);
+        SaveDone {
+            copy: self.copy,
+            taken: self.taken,
+            result,
+        }
+    }
 }
 
 impl FavoritesManager {
@@ -165,6 +236,8 @@ impl FavoritesManager {
             stats_dirty: false,
             stats_seen: None,
             stats_base: HashMap::new(),
+            removed_here: HashSet::new(),
+            saves: 0,
         }
     }
 
@@ -174,8 +247,16 @@ impl FavoritesManager {
     }
 
     /// Load favorites from default storage location
+    ///
+    /// Also tidies the settings folder once per run (see [`tidy_folder`]).
     pub fn load() -> Result<Self> {
         let path = storage::data_path(FAVORITES_FILE)?;
+        static TIDIED: std::sync::Once = std::sync::Once::new();
+        if let Some(dir) = path.parent() {
+            TIDIED.call_once(|| {
+                tidy_folder(dir, SystemTime::now());
+            });
+        }
         Self::load_from(&path)
     }
 
@@ -227,7 +308,7 @@ impl FavoritesManager {
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
             Err(error) => {
                 return Err(AppError::Config(format!(
-                    "Cannot read {}: {error}",
+                    "Can't read {}: {error}",
                     path.display()
                 )));
             }
@@ -363,6 +444,13 @@ impl FavoritesManager {
                 };
             }
         }
+        // Another player dropped the old stats of a favorite removed here:
+        // they stay here, for its Undo
+        for id in &self.removed_here {
+            if let Some(stats) = self.stats.get(id) {
+                merged.entry(id.clone()).or_insert(*stats);
+            }
+        }
         self.stats_base = theirs;
         if merged == self.stats {
             return false;
@@ -388,6 +476,7 @@ impl FavoritesManager {
             return Ok(());
         }
         let _lock = lock_for_save(path)?;
+        self.saves += 1;
         if self.path.as_deref() != Some(path) {
             // A file this manager hasn't read: the favorites already in it
             // stay, next to the ones here (stats too)
@@ -417,6 +506,87 @@ impl FavoritesManager {
         Ok(())
     }
 
+    /// The first half of a save that doesn't hold the manager while the
+    /// disk is written: what there is to save to the default location, or
+    /// `None` when nothing changed. Run it with [`SaveJob::write`] (with
+    /// the manager's mutex let go), then hand the result to
+    /// [`finish_save`](Self::finish_save).
+    pub fn begin_save(&self) -> Result<Option<SaveJob>> {
+        if !self.is_dirty() {
+            return Ok(None);
+        }
+        Ok(self.begin_save_to(&storage::data_path(FAVORITES_FILE)?))
+    }
+
+    /// [`begin_save`](Self::begin_save) to a specific path
+    pub fn begin_save_to(&self, path: &Path) -> Option<SaveJob> {
+        self.is_dirty().then(|| SaveJob {
+            path: path.to_path_buf(),
+            copy: self.clone(),
+            taken: Taken {
+                favorites: self.favorites.clone(),
+                stats: self.stats.clone(),
+                saves: self.saves,
+            },
+        })
+    }
+
+    /// The second half: note what `done` wrote. What changed here while it
+    /// was written stays, and stays to be saved; what another player had
+    /// saved is taken in. Returns how the save went: after an error what
+    /// wasn't written is still unsaved here.
+    pub fn finish_save(&mut self, done: SaveDone) -> Result<()> {
+        let SaveDone {
+            copy,
+            taken,
+            result,
+        } = done;
+        // Saved here meanwhile: that save took this one's file in, or this
+        // one took in that save's
+        if self.saves != taken.saves {
+            return result;
+        }
+        self.saves += 1;
+        // Still to be written on the copy: that write failed
+        if !copy.dirty {
+            let mut favorites = copy.favorites;
+            for id in self.favorites.keys().chain(taken.favorites.keys()) {
+                let ours = self.favorites.get(id);
+                if ours != taken.favorites.get(id) {
+                    match ours {
+                        Some(favorite) => favorites.insert(id.clone(), favorite.clone()),
+                        None => favorites.remove(id),
+                    };
+                }
+            }
+            if favorites != self.favorites {
+                self.favorites = favorites;
+                self.generation += 1;
+            }
+            self.path = copy.path;
+            self.seen = copy.seen;
+            self.base = copy.base;
+            self.dirty = self.favorites != self.base;
+        }
+        if !copy.stats_dirty {
+            let mut stats = copy.stats;
+            for id in self.stats.keys().chain(taken.stats.keys()) {
+                let ours = self.stats.get(id);
+                if ours != taken.stats.get(id) {
+                    match ours {
+                        Some(s) => stats.insert(id.clone(), *s),
+                        None => stats.remove(id),
+                    };
+                }
+            }
+            self.stats = stats;
+            self.stats_seen = copy.stats_seen;
+            self.stats_base = copy.stats_base;
+            self.stats_dirty = self.stats != self.stats_base;
+        }
+        result
+    }
+
     fn write_favorites(&mut self, path: &Path) -> Result<()> {
         let file = FavoritesFile {
             version: FAVORITES_VERSION,
@@ -429,15 +599,19 @@ impl FavoritesManager {
     }
 
     /// Forget the stats of stations that are no longer favorites and
-    /// weren't played for [`ORPHAN_STATS_SECS`]
+    /// weren't played for [`ORPHAN_STATS_SECS`]. Not those of a favorite
+    /// removed in this run: its Undo puts it back with its stats, however
+    /// long ago it was played. They go at a save after the next start.
     fn drop_old_orphan_stats(&mut self) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let favorites = &self.favorites;
+        let removed_here = &self.removed_here;
         self.stats.retain(|id, stats| {
             favorites.contains_key(id)
+                || removed_here.contains(id)
                 || stats
                     .last_played
                     .is_some_and(|t| now.saturating_sub(t) < ORPHAN_STATS_SECS)
@@ -503,6 +677,7 @@ impl FavoritesManager {
             .remove(id)
             .ok_or_else(|| AppError::Config(format!("Favorite with ID '{}' not found", id)))?;
 
+        self.removed_here.insert(id.to_string());
         self.dirty = true;
         self.generation += 1;
         Ok(favorite)
@@ -550,14 +725,16 @@ impl FavoritesManager {
     /// Resolve the metadata for playing a station, favorites taking priority
     ///
     /// When the station is a favorite (see [`find_match`](Self::find_match)),
-    /// its URL, name, logo and country are used, and the given values only
-    /// fill in what the favorite lacks.
+    /// its streams (the default the user chose, and the others as backups),
+    /// name, logo and country are used, and the given values only fill in
+    /// what the favorite lacks.
     pub fn resolve_play(&self, request: PlayMetadata) -> PlayMetadata {
         let Some(fav) = self.find_match(&request.url, request.provider_id.as_deref()) else {
             return request;
         };
         PlayMetadata {
             url: fav.url().to_string(),
+            backups: fav.station.backups(),
             name: Some(fav.name().to_string()),
             logo_url: fav.station.logo_url.clone().or(request.logo_url),
             country: fav.station.country.clone().or(request.country),
@@ -578,46 +755,37 @@ impl FavoritesManager {
 
     /// Update a favorite
     ///
-    /// Note: Changing the URL will change the ID, effectively creating
-    /// a new favorite. Use with caution.
+    /// A favorite's id follows its default stream, so an update that
+    /// changes that (a new address, or another stream picked as the
+    /// default) moves the favorite, with its stats, to a new id. It fails,
+    /// changing nothing, when another favorite has that address or the
+    /// update leaves the favorite no stream.
     pub fn update(&mut self, id: &str, update: FavoriteUpdate) -> Result<()> {
         self.reload_if_changed();
-        // If URL is changing, we need to re-key the favorite
-        if let Some(ref new_url) = update.url {
-            let new_id = url_to_id(new_url);
+        let not_found = || AppError::Config(format!("Favorite with ID '{}' not found", id));
+        let current = self.favorites.get(id).ok_or_else(not_found)?;
+        if update.streams.is_some() && update.new_url(&current.station).is_none() {
+            return Err(AppError::Config("A station needs a stream URL".into()));
+        }
+        let new_id = update
+            .new_url(&current.station)
+            .map_or_else(|| id.to_string(), |url| url_to_id(&url));
+        if new_id != id && self.favorites.contains_key(&new_id) {
+            return Err(AppError::Config(format!(
+                "A favorite with URL '{}' already exists",
+                update.new_url(&current.station).unwrap_or_default()
+            )));
+        }
 
-            // Check new URL doesn't conflict (unless it's the same)
-            if new_id != id && self.favorites.contains_key(&new_id) {
-                return Err(AppError::Config(format!(
-                    "A favorite with URL '{}' already exists",
-                    new_url
-                )));
+        let mut favorite = self.favorites.remove(id).ok_or_else(not_found)?;
+        update.apply_to(&mut favorite);
+        self.favorites.insert(favorite.id(), favorite);
+        // The stats follow the favorite to its new id
+        if new_id != id {
+            if let Some(stats) = self.stats.remove(id) {
+                self.stats.insert(new_id, stats);
+                self.stats_dirty = true;
             }
-
-            // Remove old, update, insert with new key
-            let mut favorite = self
-                .favorites
-                .remove(id)
-                .ok_or_else(|| AppError::Config(format!("Favorite with ID '{}' not found", id)))?;
-
-            update.apply_to(&mut favorite);
-            // ID is computed from URL, so after applying update with new URL,
-            // favorite.id() will return the new_id
-            self.favorites.insert(favorite.id(), favorite);
-            // The stats follow the favorite to its new id
-            if new_id != id {
-                if let Some(stats) = self.stats.remove(id) {
-                    self.stats.insert(new_id, stats);
-                    self.stats_dirty = true;
-                }
-            }
-        } else {
-            // No URL change, just update in place
-            let favorite = self
-                .favorites
-                .get_mut(id)
-                .ok_or_else(|| AppError::Config(format!("Favorite with ID '{}' not found", id)))?;
-            update.apply_to(favorite);
         }
 
         self.dirty = true;
@@ -648,6 +816,104 @@ impl FavoritesManager {
             self.add(favorite)?;
             Ok(Some(id))
         }
+    }
+
+    /// The favorites from the directory whose stored data is older than
+    /// `after` (counted from when they were added, or last looked up), the
+    /// one waiting longest first, `max` at most: each as its id and its
+    /// directory id. See [`directory_checked`](Self::directory_checked).
+    pub fn directory_checks_due(
+        &self,
+        now: u64,
+        after: std::time::Duration,
+        max: usize,
+    ) -> Vec<(String, String)> {
+        let mut due: Vec<(u64, String, String)> = self
+            .favorites
+            .iter()
+            .filter_map(|(id, f)| {
+                let directory_id = f.station.provider_id.as_deref().filter(|d| !d.is_empty())?;
+                let last = f.checked_at.unwrap_or(0).max(f.added_at);
+                // A time in the future (the clock was set back) is due
+                let waited = now.checked_sub(last).is_none_or(|w| w >= after.as_secs());
+                waited.then(|| (last, id.clone(), directory_id.to_string()))
+            })
+            .collect();
+        due.sort();
+        due.truncate(max);
+        due.into_iter().map(|(_, id, d)| (id, d)).collect()
+    }
+
+    /// The directory was asked about the favorite `id` at `now` and
+    /// answered `fresh`: what it says is taken in (see
+    /// [`Station::merge_directory`]), with nothing of the favorite taken
+    /// away. `None` is a station the directory no longer has: the favorite
+    /// stays as it is, and plays for as long as its streams do. Either
+    /// way it isn't asked about again for a while. (When the directory
+    /// can't be reached, don't call this: the favorite stays due.)
+    ///
+    /// Returns whether the favorite's station changed; false too when
+    /// there is no such favorite.
+    pub fn directory_checked(
+        &mut self,
+        id: &str,
+        fresh: Option<&crate::data::types::Station>,
+        now: u64,
+        max_streams: usize,
+    ) -> bool {
+        let Some(favorite) = self.favorites.get_mut(id) else {
+            return false;
+        };
+        let changed = fresh.is_some_and(|fresh| {
+            // Never another station's answer
+            fresh.provider_id == favorite.station.provider_id
+                && favorite.station.merge_directory(fresh, max_streams)
+        });
+        favorite.checked_at = Some(now);
+        self.dirty = true;
+        if changed {
+            self.generation += 1;
+        }
+        changed
+    }
+
+    /// The directory was asked about the favorite `id` at `now` and
+    /// answered that its station was merged into another, `survivor`:
+    /// the favorite is from now on that station's (its directory id is
+    /// the survivor's), and takes in what the directory says of it as in
+    /// [`directory_checked`](Self::directory_checked). Nothing else of
+    /// the favorite moves: its own id is its address's, so its name,
+    /// streams, logo and play counts stay where they are.
+    ///
+    /// A survivor without an id, or of another provider, is no answer:
+    /// the favorite is only marked as asked about.
+    ///
+    /// Returns whether the favorite's station changed.
+    pub fn directory_merged(
+        &mut self,
+        id: &str,
+        survivor: &crate::data::types::Station,
+        now: u64,
+        max_streams: usize,
+    ) -> bool {
+        let Some(favorite) = self.favorites.get_mut(id) else {
+            return false;
+        };
+        let new_id = survivor.provider_id.as_deref().filter(|d| !d.is_empty());
+        let changed = match new_id {
+            Some(new_id) if survivor.provider == favorite.station.provider => {
+                let moved = favorite.station.provider_id.as_deref() != Some(new_id);
+                favorite.station.provider_id = Some(new_id.to_string());
+                favorite.station.merge_directory(survivor, max_streams) || moved
+            }
+            _ => false,
+        };
+        favorite.checked_at = Some(now);
+        self.dirty = true;
+        if changed {
+            self.generation += 1;
+        }
+        changed
     }
 
     /// Get all favorites
@@ -877,7 +1143,7 @@ impl FavoritesManager {
             ImportMode::Replace => {
                 if list.len() > cap {
                     return Err(AppError::Config(format!(
-                        "The list has {} stations; at most {cap} can be favorites",
+                        "The list has {} stations, but Favorites holds at most {cap}",
                         list.len()
                     )));
                 }
@@ -955,9 +1221,13 @@ impl FavoritesManager {
             favorites,
         };
         let text = serde_json::to_string_pretty(&file)
-            .map_err(|e| AppError::Config(format!("Failed to write the favorites: {e}")))?;
-        std::fs::write(path, text)
-            .map_err(|e| AppError::Config(format!("Can't save {}: {e}", path.display())))?;
+            .map_err(|e| AppError::Config(format!("Can't save the favorites: {e}")))?;
+        std::fs::write(path, text).map_err(|e| {
+            AppError::Config(format!(
+                "Can't save the file: {}. Try another folder.",
+                io_reason(&e)
+            ))
+        })?;
         Ok(count)
     }
 
@@ -1064,13 +1334,32 @@ impl Default for FavoritesManager {
     }
 }
 
+/// Why a file couldn't be read or written, in plain words: "permission
+/// denied", without the system's "(os error 13)"
+fn io_reason(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) => &text[..at],
+        None => &text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// The favorites in a file another computer exported (or its own
 /// favorites.json), in their order. Entries that can't be read are left out.
 pub fn read_list(path: &Path) -> Result<Vec<Favorite>> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| AppError::Config(format!("Can't read {}: {e}", path.display())))?;
-    let file: StoredFavoritesFile = serde_json::from_str(&text)
-        .map_err(|_| AppError::Config("This isn't a Radiotrope favorites file".into()))?;
+        .map_err(|e| AppError::Config(format!("Can't read the file: {}", io_reason(&e))))?;
+    let file: StoredFavoritesFile = serde_json::from_str(&text).map_err(|_| {
+        AppError::Config(
+            "This isn't a Radiotrope favorites file. Pick a file made with Export Favorites."
+                .into(),
+        )
+    })?;
     let mut list: Vec<Favorite> = file
         .favorites
         .into_iter()
@@ -1085,29 +1374,65 @@ fn stats_path_for(path: &Path) -> PathBuf {
     path.with_file_name(STATS_FILE)
 }
 
-fn lock_for_save(path: &Path) -> Result<File> {
+/// Remove what nobody reads again from the favorites folder `dir`: what
+/// [`storage::tidy_folder`] removes, and [`BEFORE_IMPORT_FILE`] (with its
+/// backup) once it is 30 days old. `now` is the current time.
+pub fn tidy_folder(dir: &Path, now: SystemTime) -> usize {
+    let mut removed = storage::tidy_folder(dir, now);
+    let before_import = dir.join(BEFORE_IMPORT_FILE);
+    let age = std::fs::metadata(&before_import)
+        .and_then(|m| m.modified())
+        .map(|m| now.duration_since(m).unwrap_or_default());
+    if age.is_ok_and(|age| age > BEFORE_IMPORT_KEPT) {
+        for path in [storage::backup_path(&before_import), before_import] {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Take the favorites folder's lock for a save. `None` when the file
+/// system can't lock files (some network shares and FUSE mounts): the save
+/// goes ahead without it, and the merge on save still keeps what another
+/// player saved meanwhile.
+fn lock_for_save(path: &Path) -> Result<Option<File>> {
     // Keep the lock file in place across saves. The data files are replaced
     // on rename, and even custom favorites filenames share stats in a folder.
     let path = path.with_file_name("favorites.json.lock");
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         storage::create_dir_if_needed(parent)?;
     }
-    let lock = OpenOptions::new()
+    let lock = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&path)
-        .map_err(|e| {
-            AppError::Config(format!(
-                "Cannot open favorites lock {}: {e}",
-                path.display()
-            ))
-        })?;
+    {
+        Ok(lock) => lock,
+        // A folder that can't hold the lock file can't hold the save either:
+        // the write says why
+        Err(e) => {
+            no_lock_here(&path, &e);
+            return Ok(None);
+        }
+    };
+    wait_for_lock(lock, &path, File::try_lock)
+}
+
+/// Lock `lock` with `try_lock`, waiting up to 3 s while another process
+/// holds it
+fn wait_for_lock(
+    lock: File,
+    path: &Path,
+    mut try_lock: impl FnMut(&File) -> std::result::Result<(), TryLockError>,
+) -> Result<Option<File>> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
+        match try_lock(&lock) {
+            Ok(()) => return Ok(Some(lock)),
             Err(TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1119,17 +1444,38 @@ fn lock_for_save(path: &Path) -> Result<File> {
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             Err(TryLockError::Error(e)) => {
-                return Err(AppError::Config(format!(
-                    "Cannot acquire favorites lock {}: {e}",
-                    path.display()
-                )));
+                no_lock_here(path, &e);
+                return Ok(None);
             }
         }
     }
 }
 
+/// Log, once per run, that favorites are saved without the lock
+fn no_lock_here(path: &Path, e: &std::io::Error) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "Favorites: can't lock {}, saving without the lock: {e}",
+            path.display()
+        );
+    }
+}
+
 /// The favorites in a file read from `path`, by ID
 fn read_entries(file: StoredFavoritesFile, path: &Path) -> HashMap<String, Favorite> {
+    if file.version > FAVORITES_VERSION {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "Favorites: {} was saved by a newer Radiotrope (version {}, this one writes {}); \
+                 what this one doesn't know is dropped when it saves",
+                path.display(),
+                file.version,
+                FAVORITES_VERSION
+            );
+        }
+    }
     let mut favorites = HashMap::new();
     let mut skipped = 0;
     for entry in file.favorites {
@@ -1154,6 +1500,223 @@ fn read_entries(file: StoredFavoritesFile, path: &Path) -> HashMap<String, Favor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod directory_checks {
+        use super::*;
+        use crate::data::types::Stream;
+        use std::time::Duration;
+
+        const DAY: u64 = 24 * 3600;
+        const MONTH: Duration = Duration::from_secs(30 * DAY);
+        const NOW: u64 = 2_000_000_000;
+
+        fn from_directory(name: &str, url: &str, id: &str, added: u64) -> Favorite {
+            let mut favorite = Favorite::from_station(
+                Station::new(name, url).with_provider("radiotrope", Some(id.to_string())),
+            );
+            favorite.added_at = added;
+            favorite
+        }
+
+        #[test]
+        fn only_directory_favorites_a_month_old_are_due_the_oldest_first() {
+            let mut favorites = FavoritesManager::new();
+            let old = from_directory("Old", "http://old/1", "st_old", NOW - 40 * DAY);
+            let older = from_directory("Older", "http://older/1", "st_older", NOW - 90 * DAY);
+            let new = from_directory("New", "http://new/1", "st_new", NOW - 29 * DAY);
+            let mut checked = from_directory("Checked", "http://chk/1", "st_chk", NOW - 90 * DAY);
+            checked.checked_at = Some(NOW - DAY);
+            let mut custom = Favorite::new("Custom", "http://custom/1");
+            custom.added_at = NOW - 400 * DAY;
+            let (old_id, older_id) = (old.id(), older.id());
+            for favorite in [old, older, new, checked, custom] {
+                favorites.add(favorite).unwrap();
+            }
+            assert_eq!(
+                favorites.directory_checks_due(NOW, MONTH, 10),
+                vec![
+                    (older_id.clone(), "st_older".to_string()),
+                    (old_id, "st_old".to_string())
+                ]
+            );
+            assert_eq!(
+                favorites.directory_checks_due(NOW, MONTH, 1),
+                vec![(older_id, "st_older".to_string())]
+            );
+        }
+
+        #[test]
+        fn a_check_adds_the_directorys_new_streams_and_takes_nothing_away() {
+            let mut favorites = FavoritesManager::new();
+            // The user renamed it, made the 64 kbps stream the default
+            // and added a stream of their own
+            let mut favorite =
+                from_directory("My Jazz", "http://jazz/64", "st_jazz", NOW - 40 * DAY);
+            favorite.station.set_streams(
+                vec![
+                    Stream::new("http://jazz/128"),
+                    Stream::new("http://jazz/64"),
+                    Stream::new("http://mine/jazz"),
+                ],
+                "http://jazz/64",
+            );
+            favorite.station.logo_url = Some("http://mine/logo.png".into());
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+
+            // The directory moved the 128 kbps stream and renamed the station
+            let fresh = Station::new("Jazz FM", "http://new.jazz/128")
+                .with_streams(vec![
+                    Stream::new("http://new.jazz/128")
+                        .with_audio_info(Some("AAC".into()), Some(128)),
+                    Stream::new("http://jazz/64").with_audio_info(Some("MP3".into()), Some(64)),
+                ])
+                .with_provider("radiotrope", Some("st_jazz".into()))
+                .with_logo("https://assets.example/st_jazz.webp?v=2")
+                .with_homepage("https://jazz.example");
+            assert!(favorites.directory_checked(&id, Some(&fresh), NOW, 12));
+
+            let favorite = favorites.get(&id).expect("the id didn't move");
+            assert_eq!(favorite.name(), "My Jazz");
+            assert_eq!(favorite.url(), "http://jazz/64");
+            assert_eq!(
+                favorite.station.logo_url.as_deref(),
+                Some("http://mine/logo.png")
+            );
+            assert_eq!(
+                favorite.station.homepage.as_deref(),
+                Some("https://jazz.example")
+            );
+            let urls: Vec<&str> = favorite
+                .station
+                .streams
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [
+                    "http://jazz/128",
+                    "http://jazz/64",
+                    "http://mine/jazz",
+                    "http://new.jazz/128"
+                ]
+            );
+            // What the directory knows of a stream both have
+            assert_eq!(favorite.station.bitrate, Some(64));
+            assert_eq!(favorite.checked_at, Some(NOW));
+            assert!(favorites.is_dirty());
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+        }
+
+        #[test]
+        fn a_retired_station_or_another_stations_answer_changes_nothing() {
+            let mut favorites = FavoritesManager::new();
+            let favorite = from_directory("Gone FM", "http://gone/1", "st_gone", NOW - 40 * DAY);
+            let (id, before) = (favorite.id(), favorite.station.clone());
+            favorites.add(favorite).unwrap();
+
+            // The directory no longer has it: it stays, and isn't asked
+            // about again tomorrow
+            assert!(!favorites.directory_checked(&id, None, NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+
+            let other = Station::new("Other", "http://other/1")
+                .with_provider("radiotrope", Some("st_other".into()));
+            assert!(!favorites.directory_checked(&id, Some(&other), NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(!favorites.directory_checked("no-such-id", Some(&other), NOW, 12));
+        }
+
+        /// The directory merged a favorite's station into another: the
+        /// favorite follows it, and loses nothing
+        #[test]
+        fn a_merged_station_gives_the_favorite_its_new_directory_id() {
+            let mut favorites = FavoritesManager::new();
+            let mut favorite = from_directory("My Rock", "http://rock/1", "st_old", NOW - 40 * DAY);
+            favorite.station.logo_url = Some("http://mine/logo.png".into());
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+
+            let survivor = Station::new("Rock FM", "http://rock.new/1")
+                .with_streams(vec![
+                    Stream::new("http://rock.new/1"),
+                    Stream::new("http://rock/1"),
+                ])
+                .with_provider("radiotrope", Some("st_new".into()))
+                .with_logo("https://assets.example/st_new.webp?v=1");
+            assert!(favorites.directory_merged(&id, &survivor, NOW, 12));
+
+            let favorite = favorites
+                .get(&id)
+                .expect("the favorite's own id didn't move");
+            assert_eq!(favorite.station.provider_id.as_deref(), Some("st_new"));
+            assert_eq!(favorite.name(), "My Rock");
+            assert_eq!(favorite.url(), "http://rock/1");
+            assert_eq!(
+                favorite.station.logo_url.as_deref(),
+                Some("http://mine/logo.png")
+            );
+            let urls: Vec<&str> = favorite
+                .station
+                .streams
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect();
+            assert_eq!(urls, ["http://rock/1", "http://rock.new/1"]);
+            assert_eq!(favorite.checked_at, Some(NOW));
+            assert!(favorites.directory_checks_due(NOW, MONTH, 10).is_empty());
+            // The next check asks about the new id, and finds it as usual
+            assert_eq!(
+                favorites.directory_checks_due(NOW + 31 * DAY, MONTH, 10),
+                vec![(id.clone(), "st_new".to_string())]
+            );
+            assert!(!favorites.directory_checked(&id, Some(&survivor), NOW, 12));
+
+            // A survivor that can't be told, or of another provider, moves
+            // nothing
+            let before = favorites.get(&id).unwrap().station.clone();
+            let nameless = Station::new("X", "http://x/1").with_provider("radiotrope", None);
+            assert!(!favorites.directory_merged(&id, &nameless, NOW, 12));
+            let foreign =
+                Station::new("X", "http://x/1").with_provider("elsewhere", Some("st_x".into()));
+            assert!(!favorites.directory_merged(&id, &foreign, NOW, 12));
+            assert_eq!(favorites.get(&id).unwrap().station, before);
+            assert!(!favorites.directory_merged("no-such-id", &survivor, NOW, 12));
+        }
+
+        #[test]
+        fn no_more_streams_are_added_than_a_station_may_have() {
+            let mut station = Station::new("A", "http://a/0");
+            let fresh = Station::new("A", "http://a/1").with_streams(
+                (1..=5)
+                    .map(|i| Stream::new(format!("http://a/{i}")))
+                    .collect(),
+            );
+            assert!(station.merge_directory(&fresh, 3));
+            assert_eq!(station.streams.len(), 3);
+            assert_eq!(station.url, "http://a/0");
+            // Nothing new the second time
+            assert!(!station.merge_directory(&fresh, 3));
+        }
+
+        #[test]
+        fn the_check_time_is_saved_and_read_back() {
+            let path = temp_path();
+            let mut favorites = FavoritesManager::new();
+            let favorite = from_directory("Kept", "http://kept/1", "st_kept", NOW - 40 * DAY);
+            let id = favorite.id();
+            favorites.add(favorite).unwrap();
+            favorites.directory_checked(&id, None, NOW, 12);
+            favorites.save_to(&path).unwrap();
+            let read = FavoritesManager::load_from(&path).unwrap();
+            assert_eq!(read.get(&id).unwrap().checked_at, Some(NOW));
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    use crate::data::types::Station;
     use std::collections::HashSet;
     use std::env::temp_dir;
     use std::fs;
@@ -1172,6 +1735,28 @@ mod tests {
 
     fn empty_manager() -> FavoritesManager {
         FavoritesManager::new()
+    }
+
+    #[test]
+    fn test_file_errors_read_plainly() {
+        let missing = temp_path().with_file_name("nothing-here.json");
+        let e = read_list(&missing).unwrap_err().to_string();
+        assert!(e.starts_with("Can't read the file: "), "{e}");
+        assert!(!e.contains("os error"), "{e}");
+
+        let not_ours = temp_path();
+        fs::write(&not_ours, "<html></html>").unwrap();
+        assert_eq!(
+            read_list(&not_ours).unwrap_err().to_string(),
+            "This isn't a Radiotrope favorites file. Pick a file made with Export Favorites."
+        );
+    }
+
+    #[test]
+    fn test_io_reason_drops_the_os_code() {
+        let e = std::io::Error::from_raw_os_error(2);
+        assert!(!io_reason(&e).contains("os error"), "{}", io_reason(&e));
+        assert!(io_reason(&e).starts_with(char::is_lowercase));
     }
 
     #[test]
@@ -1613,6 +2198,72 @@ mod tests {
         remove_files(&path);
     }
 
+    #[test]
+    fn a_removed_favorite_keeps_its_old_stats_for_undo_until_the_next_start() {
+        let path = temp_path();
+        let old = "http://old.test";
+        let id = url_to_id(old);
+        let long_ago = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - ORPHAN_STATS_SECS
+            - 24 * 60 * 60;
+
+        let mut manager = FavoritesManager::new();
+        manager.add(Favorite::new("Old", old)).unwrap();
+        manager
+            .add(Favorite::new("Other", "http://other.test"))
+            .unwrap();
+        manager.add_listening(old, 600, true).unwrap();
+        manager.stats.get_mut(&id).unwrap().last_played = Some(long_ago);
+        manager.save_to(&path).unwrap();
+
+        // Removed, and the stats are saved again (the other one plays), in
+        // one go and in two halves
+        let removed = manager.remove(&id).unwrap();
+        manager.save_to(&path).unwrap();
+        manager
+            .add_listening("http://other.test", 60, true)
+            .unwrap();
+        manager.save_to(&path).unwrap();
+        manager
+            .add_listening("http://other.test", 60, false)
+            .unwrap();
+        let done = manager.begin_save_to(&path).unwrap().write();
+        manager.finish_save(done).unwrap();
+        assert_eq!(manager.stats(&id).total_listen_time_secs, 600);
+
+        // Undo: back with its stats, here and in the file
+        manager.add(removed).unwrap();
+        manager.save_to(&path).unwrap();
+        assert_eq!(manager.stats(&id).play_count, 1);
+        let saved = FavoritesManager::load_from(&path).unwrap();
+        assert_eq!(saved.stats(&id).total_listen_time_secs, 600);
+        assert_eq!(saved.stats(&id).last_played, Some(long_ago));
+
+        // Removed and never put back: gone at a save after the next start
+        manager.remove(&id).unwrap();
+        manager
+            .add_listening("http://other.test", 60, false)
+            .unwrap();
+        manager.save_to(&path).unwrap();
+        assert!(!manager.stats(&id).is_empty());
+        let mut restarted = FavoritesManager::load_from(&path).unwrap();
+        assert!(!restarted.stats(&id).is_empty());
+        restarted
+            .add_listening("http://other.test", 60, true)
+            .unwrap();
+        restarted.save_to(&path).unwrap();
+        assert!(restarted.stats(&id).is_empty());
+        assert!(FavoritesManager::load_from(&path)
+            .unwrap()
+            .stats(&id)
+            .is_empty());
+
+        remove_files(&path);
+    }
+
     // =========================================================================
     // Play metadata resolution
     // =========================================================================
@@ -1656,10 +2307,127 @@ mod tests {
             .is_none());
     }
 
+    fn stream_urls(fav: &Favorite) -> Vec<&str> {
+        fav.station.streams.iter().map(|s| s.url.as_str()).collect()
+    }
+
+    fn manager_with_three_streams() -> (FavoritesManager, String) {
+        use crate::data::types::Stream;
+        let mut manager = empty_manager();
+        let station = Station::new("Jazz FM", "http://a.test").with_streams(vec![
+            Stream::new("http://a.test").with_audio_info(Some("AAC".into()), Some(128)),
+            Stream::new("http://b.test").with_audio_info(Some("MP3".into()), Some(64)),
+            Stream::new("http://c.test"),
+        ]);
+        let fav = Favorite::from_station(station);
+        let id = fav.id();
+        manager.add(fav).unwrap();
+        (manager, id)
+    }
+
+    #[test]
+    fn picking_another_default_moves_the_favorite_and_its_stats_to_the_new_id() {
+        let (mut manager, id) = manager_with_three_streams();
+        manager.record_play(&id, 60).unwrap();
+        let streams = manager.get(&id).unwrap().station.streams.clone();
+
+        manager
+            .update(&id, FavoriteUpdate::new().streams(streams, "http://b.test"))
+            .unwrap();
+        assert!(manager.get(&id).is_none());
+        let new_id = url_to_id("http://b.test");
+        let fav = manager.get(&new_id).unwrap();
+        assert_eq!(fav.url(), "http://b.test");
+        assert_eq!(
+            stream_urls(fav),
+            ["http://a.test", "http://b.test", "http://c.test"]
+        );
+        assert_eq!(manager.stats(&new_id).play_count, 1);
+        assert!(manager.stats(&id).is_empty());
+        assert_eq!(manager.count(), 1);
+    }
+
+    #[test]
+    fn an_update_that_leaves_no_stream_or_takes_another_favorites_is_refused() {
+        let (mut manager, id) = manager_with_three_streams();
+        manager
+            .add(Favorite::new("Other", "http://other.test"))
+            .unwrap();
+        let before = manager.get(&id).cloned();
+
+        assert!(manager
+            .update(&id, FavoriteUpdate::new().streams(Vec::new(), ""))
+            .is_err());
+        // Its default would be another favorite's
+        let taken = vec![crate::data::types::Stream::new("http://other.test")];
+        assert!(manager
+            .update(
+                &id,
+                FavoriteUpdate::new().streams(taken, "http://other.test")
+            )
+            .is_err());
+        assert_eq!(manager.get(&id).cloned(), before);
+        assert_eq!(manager.count(), 2);
+    }
+
+    #[test]
+    fn a_favorite_plays_its_default_with_the_other_streams_as_backups() {
+        let (mut manager, id) = manager_with_three_streams();
+        let streams = manager.get(&id).unwrap().station.streams.clone();
+        manager
+            .update(&id, FavoriteUpdate::new().streams(streams, "http://c.test"))
+            .unwrap();
+        // Asked for by any of its addresses that is a favorite's default
+        let play = manager.resolve_play(PlayMetadata {
+            url: "http://c.test".into(),
+            ..Default::default()
+        });
+        assert_eq!(play.url, "http://c.test");
+        assert_eq!(play.backups, ["http://a.test", "http://b.test"]);
+
+        // Not a favorite: the request's own backups stay
+        let play = manager.resolve_play(PlayMetadata {
+            url: "http://elsewhere.test".into(),
+            backups: vec!["http://elsewhere2.test".into()],
+            ..Default::default()
+        });
+        assert_eq!(play.backups, ["http://elsewhere2.test"]);
+    }
+
+    #[test]
+    fn the_streams_survive_a_save_an_export_and_an_import() {
+        let (mut manager, id) = manager_with_three_streams();
+        let path = temp_path();
+        manager.save_to(&path).unwrap();
+        let loaded = FavoritesManager::load_from(&path).unwrap();
+        assert_eq!(loaded.get(&id), manager.get(&id));
+
+        let export = path.with_extension("export.json");
+        manager.export_to(&export).unwrap();
+        let list = read_list(&export).unwrap();
+        assert_eq!(
+            stream_urls(&list[0]),
+            ["http://a.test", "http://b.test", "http://c.test"]
+        );
+        let mut other = empty_manager();
+        other
+            .import_list(ImportMode::Add, &list, 100, false)
+            .unwrap();
+        assert_eq!(
+            other.get(&id).unwrap().station,
+            manager.get(&id).unwrap().station
+        );
+
+        let _ = fs::remove_file(&export);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(storage::backup_path(&path));
+    }
+
     #[test]
     fn test_resolve_play_favorite_wins() {
         let manager = manager_with_favorite();
         let resolved = manager.resolve_play(PlayMetadata {
+            backups: Vec::new(),
             url: "http://resolved.example/other".to_string(),
             name: Some("Search Name".to_string()),
             logo_url: Some("http://search.example/favicon.ico".to_string()),
@@ -1772,7 +2540,9 @@ mod tests {
         }
 
         // Queue both saves behind an independent holder of the same lock.
-        let lock = lock_for_save(&path).unwrap();
+        let lock = lock_for_save(&path)
+            .unwrap()
+            .expect("the test folder can lock");
         let start = Barrier::new(3);
         let (done, results) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -1813,7 +2583,9 @@ mod tests {
     fn lock_contention_times_out_and_leaves_the_changes_pending() {
         let (path, mut writer, _) = two_players(&["http://a.test"]);
         writer.add_listening("http://a.test", 60, true).unwrap();
-        let lock = lock_for_save(&path).unwrap();
+        let lock = lock_for_save(&path)
+            .unwrap()
+            .expect("the test folder can lock");
 
         let error = writer.save_to(&path).unwrap_err().to_string();
         assert!(
@@ -1831,6 +2603,103 @@ mod tests {
                 .total_listen_time_secs,
             60
         );
+        remove_files(&path);
+    }
+
+    #[test]
+    fn a_save_in_two_halves_writes_what_was_held_and_leaves_the_manager_free() {
+        let (path, mut gui, _) = two_players(&["http://a.test"]);
+        assert!(gui.begin_save_to(&path).is_none(), "nothing to save yet");
+        gui.add(Favorite::new("B", "http://b.test")).unwrap();
+        let job = gui.begin_save_to(&path).unwrap();
+
+        // Changed while the disk is written: not in this save
+        gui.add(Favorite::new("C", "http://c.test")).unwrap();
+        gui.add_listening("http://a.test", 60, true).unwrap();
+        let done = job.write();
+        assert_eq!(saved_urls(&path), ["http://a.test", "http://b.test"]);
+
+        gui.finish_save(done).unwrap();
+        assert_eq!(
+            urls(&gui),
+            ["http://a.test", "http://b.test", "http://c.test"]
+        );
+        assert!(gui.is_dirty(), "the later changes are still to be saved");
+
+        let done = gui.begin_save_to(&path).unwrap().write();
+        gui.finish_save(done).unwrap();
+        assert!(!gui.is_dirty());
+        assert!(gui.begin_save_to(&path).is_none());
+        let saved = FavoritesManager::load_from(&path).unwrap();
+        assert_eq!(urls(&saved), urls(&gui));
+        assert_eq!(
+            saved
+                .stats(&url_to_id("http://a.test"))
+                .total_listen_time_secs,
+            60
+        );
+        remove_files(&path);
+    }
+
+    #[test]
+    fn a_save_in_two_halves_takes_in_what_another_player_saved() {
+        let (path, mut gui, mut agent) = two_players(&["http://a.test", "http://gone.test"]);
+        gui.add(Favorite::new("B", "http://b.test")).unwrap();
+        let shown = gui.generation();
+        let job = gui.begin_save_to(&path).unwrap();
+
+        // Saved by the other player before this save reaches the disk
+        agent.add(Favorite::new("C", "http://c.test")).unwrap();
+        agent.remove(&url_to_id("http://gone.test")).unwrap();
+        agent.save_to(&path).unwrap();
+        gui.finish_save(job.write()).unwrap();
+
+        let all = ["http://a.test", "http://b.test", "http://c.test"];
+        assert_eq!(urls(&gui), all);
+        assert!(gui.generation() > shown, "the list is drawn again");
+        assert!(!gui.is_dirty());
+        assert_eq!(saved_urls(&path), all);
+        // Nothing new in the file for this manager
+        assert!(!gui.reload_if_changed());
+        remove_files(&path);
+    }
+
+    #[test]
+    fn a_save_in_two_halves_that_fails_leaves_the_changes_pending() {
+        let (path, mut gui, _) = two_players(&["http://a.test"]);
+        gui.add(Favorite::new("B", "http://b.test")).unwrap();
+        gui.add_listening("http://a.test", 60, true).unwrap();
+        let shown = gui.generation();
+        let lock = lock_for_save(&path)
+            .unwrap()
+            .expect("the test folder can lock");
+        let done = gui.begin_save_to(&path).unwrap().write();
+        assert!(gui.finish_save(done).is_err());
+        assert!(gui.is_dirty());
+        assert_eq!(gui.generation(), shown);
+        assert_eq!(saved_urls(&path), ["http://a.test"]);
+        drop(lock);
+
+        let done = gui.begin_save_to(&path).unwrap().write();
+        gui.finish_save(done).unwrap();
+        assert!(!gui.is_dirty());
+        assert_eq!(saved_urls(&path), ["http://a.test", "http://b.test"]);
+        remove_files(&path);
+    }
+
+    #[test]
+    fn a_save_in_two_halves_overtaken_by_a_whole_save_changes_nothing_here() {
+        let (path, mut gui, _) = two_players(&["http://a.test"]);
+        gui.add(Favorite::new("B", "http://b.test")).unwrap();
+        let job = gui.begin_save_to(&path).unwrap();
+        gui.add(Favorite::new("C", "http://c.test")).unwrap();
+        gui.save_to(&path).unwrap();
+        gui.finish_save(job.write()).unwrap();
+
+        assert!(!gui.is_dirty());
+        let all = ["http://a.test", "http://b.test", "http://c.test"];
+        assert_eq!(urls(&gui), all);
+        assert_eq!(saved_urls(&path), all);
         remove_files(&path);
     }
 
@@ -1996,7 +2865,8 @@ mod tests {
         manager.add(Favorite::new("A", "http://a.test")).unwrap();
         manager.add(Favorite::new("B", "http://b.test")).unwrap();
         manager.add_listening("http://a.test", 300, true).unwrap();
-        // Played long ago, then removed: forgotten at the next save
+        // Played long ago, then removed: kept for Undo in this run,
+        // forgotten at a save after the next start
         manager.stats.insert(
             url_to_id("http://b.test"),
             StationStats {
@@ -2010,10 +2880,13 @@ mod tests {
         manager.save_to(&path).unwrap();
 
         let mut manager = FavoritesManager::load_from(&path).unwrap();
-        assert!(manager.stats(&url_to_id("http://b.test")).is_empty());
+        assert!(!manager.stats(&url_to_id("http://b.test")).is_empty());
         manager.add(Favorite::new("A", "http://a.test")).unwrap();
         let a = manager.stats(&url_to_id("http://a.test"));
         assert_eq!(a.total_listen_time_secs, 300);
+        manager.add_listening("http://a.test", 60, true).unwrap();
+        manager.save_to(&path).unwrap();
+        assert!(manager.stats(&url_to_id("http://b.test")).is_empty());
         remove_files(&path);
     }
 
@@ -2216,5 +3089,52 @@ mod tests {
         fs::write(&file, "not json").unwrap();
         assert!(read_list(&file).is_err());
         remove_files(&path);
+    }
+
+    #[test]
+    fn a_file_system_without_locks_saves_without_the_lock() {
+        let (path, _, _) = two_players(&[]);
+        let lock_path = path.with_file_name("favorites.json.lock");
+        let lock = File::create(&lock_path).unwrap();
+        let unsupported = |_: &File| {
+            Err(TryLockError::Error(std::io::Error::from(
+                std::io::ErrorKind::Unsupported,
+            )))
+        };
+        // No error, so the save goes ahead; no lock to hold
+        let held = wait_for_lock(lock, &lock_path, unsupported).unwrap();
+        assert!(held.is_none());
+        remove_files(&path);
+    }
+
+    #[test]
+    fn a_held_lock_still_times_out() {
+        let (path, _, _) = two_players(&[]);
+        let lock_path = path.with_file_name("favorites.json.lock");
+        let lock = File::create(&lock_path).unwrap();
+        let busy = |_: &File| Err(TryLockError::WouldBlock);
+        let error = wait_for_lock(lock, &lock_path, busy).unwrap_err();
+        assert!(error.to_string().contains("Timed out"), "{error}");
+        remove_files(&path);
+    }
+
+    #[test]
+    fn tidying_drops_the_list_from_before_an_import_after_30_days() {
+        let path = temp_path();
+        let dir = path.parent().unwrap();
+        let before = dir.join(BEFORE_IMPORT_FILE);
+        fs::write(&before, "{}").unwrap();
+        fs::write(storage::backup_path(&before), "{}").unwrap();
+        fs::write(&path, "{}").unwrap();
+
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert_eq!(tidy_folder(dir, SystemTime::now() + 29 * day), 0);
+        assert!(before.is_file());
+
+        assert_eq!(tidy_folder(dir, SystemTime::now() + 31 * day), 2);
+        assert!(!before.exists());
+        assert!(!storage::backup_path(&before).exists());
+        assert!(path.is_file(), "the favorites stay");
+        let _ = fs::remove_dir_all(dir);
     }
 }

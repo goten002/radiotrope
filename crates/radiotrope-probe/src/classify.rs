@@ -51,12 +51,20 @@ fn network(e: &reqwest::Error, message: String) -> ErrorInfo {
         );
     }
     if e.is_connect() {
-        return info(ErrorCode::Connect, message);
+        return info(ErrorCode::Connect, with_port(e, message));
     }
     from_text(message)
 }
 
-/// Engine errors that come as text
+/// The engine's words for a station it couldn't connect to: "Can't
+/// connect to <host>" now, "Could not connect to <host>" before
+const CONNECT_FAILED: [&str; 2] = ["can't connect", "could not connect"];
+
+/// Engine errors that come as text. The engine's other network texts ("Can't
+/// reach the server (…)", "Can't read the server's answer", "Can't open …:
+/// not a valid web address") match nothing here and stay stream_failed, as
+/// their old wording did; a cause inside the brackets (a timeout, a failed
+/// name lookup) still counts.
 fn from_text(message: String) -> ErrorInfo {
     let lower = message.to_lowercase();
     if let Some(status) = http_status(&message) {
@@ -77,7 +85,7 @@ fn from_text(message: String) -> ErrorInfo {
         ErrorCode::Timeout
     } else if is_dns(&lower) {
         ErrorCode::Dns
-    } else if lower.contains("could not connect") {
+    } else if CONNECT_FAILED.iter().any(|m| lower.contains(m)) {
         ErrorCode::Connect
     } else if lower.contains("probe error")
         || lower.contains("no audio track")
@@ -132,6 +140,19 @@ fn is_tls(text: &str) -> bool {
         .any(|s| text.contains(s))
 }
 
+/// "Can't connect to 127.0.0.1" names the host only; add the port when it
+/// isn't the scheme's own (80, 443), as a station on 8000 is a different
+/// server from the web site on 80
+fn with_port(e: &reqwest::Error, message: String) -> String {
+    let Some(url) = e.url() else {
+        return message;
+    };
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) if message.ends_with(host) => format!("{message}:{port}"),
+        _ => message,
+    }
+}
+
 fn with_cause(message: String, cause: &str) -> String {
     format!("{message} ({cause})")
 }
@@ -140,7 +161,7 @@ fn http(status: u16, message: String) -> ErrorInfo {
     ErrorInfo {
         code: ErrorCode::HttpStatus,
         http_status: Some(status),
-        message,
+        message: capitalised(message),
     }
 }
 
@@ -148,7 +169,17 @@ fn info(code: ErrorCode, message: String) -> ErrorInfo {
     ErrorInfo {
         code,
         http_status: None,
-        message,
+        message: capitalised(message),
+    }
+}
+
+/// Every message starts with a capital, as a sentence does; some engine
+/// texts ("the server sent a web page…") don't
+fn capitalised(message: String) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message,
     }
 }
 
@@ -194,6 +225,7 @@ mod tests {
             ("Timeout waiting for stream data", ErrorCode::Timeout),
             ("Connection timed out", ErrorCode::Timeout),
             ("Could not connect to radio.example", ErrorCode::Connect),
+            ("Can't connect to radio.example", ErrorCode::Connect),
             ("Probe error: unsupported format", ErrorCode::DecodeFailed),
             ("The stream ended before any audio", ErrorCode::NoAudio),
             ("something new", ErrorCode::StreamFailed),
@@ -205,14 +237,156 @@ mod tests {
         }
     }
 
+    /// A server on a free local port that answers one request with
+    /// `reply`, or holds it unanswered for `hold`, then closes
+    fn one_shot_server(reply: &'static [u8], hold: std::time::Duration) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request);
+                std::thread::sleep(hold);
+                let _ = socket.write_all(reply);
+            }
+        });
+        port
+    }
+
+    /// A client that gives up after 300 ms, for answers that don't come
+    fn client() -> reqwest::blocking::Client {
+        client_waiting(std::time::Duration::from_millis(300))
+    }
+
+    /// A client that waits as long as the engine's do for a connection
+    /// (`STREAM_CONNECT_TIMEOUT_SECS`). Windows tries a refused connect
+    /// again for about 2 s before it says so: a shorter wait ends as a
+    /// timeout there, which no client of the engine's has.
+    fn patient_client() -> reqwest::blocking::Client {
+        client_waiting(std::time::Duration::from_secs(
+            radiotrope::config::timeouts::STREAM_CONNECT_TIMEOUT_SECS,
+        ))
+    }
+
+    fn client_waiting(timeout: std::time::Duration) -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            // Only the directory asks for gzip (see `HttpClient::new`)
+            .gzip(false)
+            .no_proxy()
+            .timeout(timeout)
+            .build()
+            .unwrap()
+    }
+
+    /// The engine's own text for `e`, as its Display gives it, read back as
+    /// text: what a reader that gave up reports ("No audio for …: <text>")
+    fn as_text(e: reqwest::Error) -> (ErrorCode, String) {
+        let text = RadioError::Network(e).to_string();
+        let gave_up = RadioError::Stream(format!("No audio for 1 min: {text}"));
+        let (code, _, _) = code_of(gave_up);
+        (code, text)
+    }
+
+    #[test]
+    fn the_engine_network_texts_keep_their_codes() {
+        // Refused: nothing listens on a port just freed
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = || {
+            patient_client()
+                .get(format!("http://127.0.0.1:{port}/"))
+                .send()
+                .unwrap_err()
+        };
+        let (code, text) = as_text(refused());
+        assert!(text.starts_with("Can't connect to "), "{text}");
+        assert_eq!(code, ErrorCode::Connect, "{text}");
+        // And as the error itself, on Windows too
+        let (code, _, message) = code_of(RadioError::Network(refused()));
+        assert_eq!(code, ErrorCode::Connect);
+        assert_eq!(message, format!("Can't connect to 127.0.0.1:{port}"));
+
+        // No answer in time
+        let port = one_shot_server(b"", std::time::Duration::from_secs(2));
+        let slow = client()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .unwrap_err();
+        let (code, text) = as_text(slow);
+        assert!(text.contains("timed out"), "{text}");
+        assert_eq!(code, ErrorCode::Timeout, "{text}");
+
+        // An answer that can't be read
+        let port = one_shot_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+            std::time::Duration::ZERO,
+        );
+        let unreadable = client()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .unwrap_err();
+        let (code, text) = as_text(unreadable);
+        assert!(text.starts_with("Can't read the server"), "{text}");
+        assert_eq!(code, ErrorCode::StreamFailed, "{text}");
+
+        // The connection drops before an answer
+        let port = one_shot_server(b"", std::time::Duration::ZERO);
+        let dropped = client()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .unwrap_err();
+        let (code, text) = as_text(dropped);
+        assert!(text.starts_with("Can't reach the server ("), "{text}");
+        assert_eq!(code, ErrorCode::StreamFailed, "{text}");
+
+        // Not an address at all
+        let invalid = client().get("http://").send().unwrap_err();
+        let (code, text) = as_text(invalid);
+        assert!(text.starts_with("Can't open "), "{text}");
+        assert_eq!(code, ErrorCode::StreamFailed, "{text}");
+    }
+
+    #[test]
+    fn the_engine_texts_are_its_display() {
+        // Display no longer adds "Stream error: ", so text and message agree
+        for err in [
+            RadioError::Stream("No variants in master playlist".to_string()),
+            RadioError::Decode("Unsupported codec: AC-3".to_string()),
+            RadioError::Timeout("Timeout waiting for stream data".to_string()),
+        ] {
+            let text = err.to_string();
+            let (code, _, message) = code_of(err);
+            assert_eq!(message, text);
+            assert_eq!(from_text(text.clone()).code, code, "{text}");
+        }
+    }
+
     #[test]
     fn timeouts_and_stops_are_timeouts() {
         let (code, _, message) = code_of(RadioError::Timeout(
             "the station did not start within 12 s".to_string(),
         ));
         assert_eq!(code, ErrorCode::Timeout);
-        assert_eq!(message, "the station did not start within 12 s");
+        assert_eq!(message, "The station did not start within 12 s");
         assert_eq!(code_of(RadioError::Cancelled).0, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn every_message_starts_with_a_capital() {
+        let (code, _, message) = code_of(RadioError::Stream(
+            "the server sent a web page instead of audio".to_string(),
+        ));
+        assert_eq!(code, ErrorCode::WebPage);
+        assert_eq!(message, "The server sent a web page instead of audio");
+        assert_eq!(capitalised("éclair".to_string()), "Éclair");
+        assert_eq!(capitalised(String::new()), "");
+        assert_eq!(capitalised("HTTP 404".to_string()), "HTTP 404");
     }
 
     #[test]
