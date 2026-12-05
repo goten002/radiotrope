@@ -231,8 +231,10 @@ puts everything in place.
 - **FreeBSD run-time dependencies.**
   - `audio/alsa-lib` **and** `audio/alsa-plugins`. Sound goes through ALSA's
     library, and FreeBSD has no ALSA kernel driver: alsa-lib alone has
-    nowhere to play. alsa-plugins brings the OSS bridge (`pcm_oss`) and the
-    `conf.d/50-oss.conf` that routes the default device to it.
+    nowhere to play. alsa-plugins brings the OSS bridge (`pcm_oss`) and an
+    `oss` device for it. That device isn't the default: the player finds
+    it when the default fails, and `etc/asound.conf.sample` (from alsa-lib),
+    copied to `etc/asound.conf`, makes it the default for every program.
   - `x11-fonts/fontconfig`, `x11/libxkbcommon`, and the X11 or Wayland
     libraries with Mesa's GL.
   - Optional: `audio/fdk-aac` (AAC+), a D-Bus session (media keys over
