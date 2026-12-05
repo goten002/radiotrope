@@ -3,7 +3,7 @@
 //! Started from the desktop's menu, the player has no terminal: on Windows
 //! its output would go nowhere, on Linux to the session journal at best. It
 //! then writes to a file instead, which a user can attach to a bug report:
-//! - Linux: `$XDG_STATE_HOME/radiotrope/radiotrope.log`
+//! - Linux and the BSDs: `$XDG_STATE_HOME/radiotrope/radiotrope.log`
 //!   (`~/.local/state/radiotrope/radiotrope.log`)
 //! - Windows: `%LOCALAPPDATA%\radiotrope\radiotrope.log`
 //! - macOS: `~/Library/Logs/radiotrope/radiotrope.log`, where Console.app
@@ -29,10 +29,7 @@ const FILE_NAME: &str = "radiotrope.log";
 /// kiosk build, which logs to the journal
 const HAS_LOG_FILE: bool = cfg!(any(
     windows,
-    all(
-        any(target_os = "linux", target_os = "macos"),
-        feature = "desktop"
-    )
+    all(any(free_desktop, target_os = "macos"), feature = "desktop")
 ));
 
 /// Where this program's log goes when stderr isn't read. `None` where
@@ -93,11 +90,11 @@ pub fn open(path: &Path) -> Option<File> {
     Some(file)
 }
 
-/// On Linux and macOS, when stderr is not a terminal (started from the
+/// On Linux, the BSDs and macOS, when stderr is not a terminal (started from the
 /// desktop's menu, the Dock or Finder, at login, or by a service manager),
 /// send it to [`path`]: the engine's messages and a panic's. Run before
 /// anything prints.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "desktop"))]
+#[cfg(all(any(free_desktop, target_os = "macos"), feature = "desktop"))]
 pub fn set_up() {
     use std::os::fd::AsRawFd;
 
@@ -217,7 +214,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "desktop"))]
+    #[cfg(all(free_desktop, feature = "desktop"))]
     #[test]
     fn the_linux_log_is_in_the_state_folder() {
         let path = path().unwrap();

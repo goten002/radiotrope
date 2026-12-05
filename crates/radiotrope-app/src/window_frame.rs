@@ -163,7 +163,7 @@ pub fn was_in_front(window: &slint::Window, grace: std::time::Duration) -> bool 
 ///   hidden and shown again, the way the tray shows a hidden window. The
 ///   compositor picks where it goes, as after any hide.
 pub fn raise(window: &slint::Window) {
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     {
         if wayland_window(window).is_some() {
             let _ = window.hide();
@@ -236,19 +236,19 @@ pub fn raise_shown(window: &slint::Window) -> bool {
 /// on the taskbar; the window manager is told to let go of it the way
 /// ICCCM 4.1.4 says, with an UnmapNotify sent to the root window.
 pub fn hide_minimized(window: &slint::Window) {
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     let x11_id = x11_window(window);
     let _ = window.hide();
     // Shown again, it isn't minimized: not hidden once more on a stale flag
     MINIMIZED.set(false);
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     if let Some(id) = x11_id {
         withdraw_x11(id);
     }
 }
 
 /// The window's id when it is an X11 window
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 fn x11_window(window: &slint::Window) -> Option<u32> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     window
@@ -262,7 +262,7 @@ fn x11_window(window: &slint::Window) -> Option<u32> {
 
 /// Ask the window manager to raise and focus `window` (EWMH
 /// _NET_ACTIVE_WINDOW, source 2: on the user's behalf)
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 fn activate_x11(window: u32) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
@@ -288,7 +288,7 @@ fn activate_x11(window: u32) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 fn withdraw_x11(window: u32) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, EventMask, UnmapNotifyEvent, UNMAP_NOTIFY_EVENT};
@@ -407,7 +407,7 @@ pub struct Corners {
 /// - Windows 11 rounds the window itself and gives it its shadow, which
 ///   it also squares when maximized or snapped. Windows 10 has neither
 ///   setting and refuses it, so the corners aren't available there.
-/// - Linux: the app draws them, leaving the corners of the window
+/// - Linux and the BSDs: the app draws them, leaving the corners of the window
 ///   see-through. That needs a compositor: every Wayland desktop has one,
 ///   on X11 one may be missing (the corners would show black), so it is
 ///   asked again on every call.
@@ -437,7 +437,7 @@ pub fn set_corners(window: &slint::Window, custom_frame: bool, rounded: bool) ->
             hint: "Windows 11 only",
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     {
         let _ = (custom_frame, rounded);
         let available = x11_window(window).is_none() || x11_composited();
@@ -447,7 +447,7 @@ pub fn set_corners(window: &slint::Window, custom_frame: bool, rounded: bool) ->
             hint: "Needs a compositor",
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", free_desktop)))]
     {
         let _ = (window, rounded);
         mac_corners(custom_frame)
@@ -455,7 +455,7 @@ pub fn set_corners(window: &slint::Window, custom_frame: bool, rounded: bool) ->
 }
 
 /// [`set_corners`] on macOS: the system rounds a window with its title bar
-#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+#[cfg(any(test, not(any(target_os = "windows", free_desktop))))]
 fn mac_corners(custom_frame: bool) -> Corners {
     Corners {
         available: true,
@@ -508,7 +508,7 @@ fn dwm_corner_preference(w: &winit::window::Window, preference: i32) -> bool {
 
 /// Whether an X11 compositor runs (it owns the `_NET_WM_CM_Sn` selection),
 /// so see-through pixels show what is behind the window
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 fn x11_composited() -> bool {
     use x11rb::protocol::xproto::ConnectionExt;
     let Ok((conn, screen)) = x11rb::connect(None) else {
@@ -576,7 +576,7 @@ fn platform_menu(
     true
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 fn platform_menu(
     w: &winit::window::Window,
     pos: winit::dpi::LogicalPosition<f64>,
@@ -598,7 +598,7 @@ fn platform_menu(
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", free_desktop)))]
 fn platform_menu(
     _w: &winit::window::Window,
     _pos: winit::dpi::LogicalPosition<f64>,

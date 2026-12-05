@@ -475,10 +475,14 @@ impl Read for Connection {
 const SLEEP_CHECK: Duration = Duration::from_secs(1);
 
 /// Whether `Instant` stands still while the computer sleeps: Linux
-/// (`CLOCK_MONOTONIC`) and macOS (`CLOCK_UPTIME_RAW`), not Windows
-const SLEEP_STOPS_THE_CLOCK: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+/// (`CLOCK_MONOTONIC`), FreeBSD (`CLOCK_MONOTONIC` is its uptime, which
+/// leaves out a suspend) and macOS (`CLOCK_UPTIME_RAW`), not Windows. The
+/// other BSDs are counted in too: where the clock does count the sleep,
+/// the watch never fires and only costs a thread.
+const SLEEP_STOPS_THE_CLOCK: bool = cfg!(any(free_desktop, target_os = "macos"));
 
-/// `body`, watched for the computer going to sleep (Linux and macOS).
+/// `body`, watched for the computer going to sleep (Linux, the BSDs and
+/// macOS).
 ///
 /// Their monotonic clock, which the read timeout runs on, stops while
 /// the computer sleeps. After waking, a stream would wait out the whole

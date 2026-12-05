@@ -568,11 +568,19 @@ mod tests {
         assert!(error.to_string().starts_with("libfdk-aac not found: "));
     }
 
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos",
+        windows
+    ))]
     #[test]
     fn a_library_that_is_not_fdk_is_turned_down() {
         // Any other library the test machine is sure to have
         #[cfg(target_os = "linux")]
         let other = "libm.so.6";
+        #[cfg(target_os = "freebsd")]
+        let other = "libm.so.5";
         #[cfg(target_os = "macos")]
         let other = "libSystem.B.dylib";
         #[cfg(windows)]

@@ -167,7 +167,7 @@ fn main() {
     // Started from the desktop, with no terminal to read it: the window's
     // messages go to the log file. Not with `--mcp`, whose client reads
     // what we print.
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "desktop"))]
+    #[cfg(all(any(free_desktop, target_os = "macos"), feature = "desktop"))]
     if !args.mcp {
         log_file::set_up();
     }

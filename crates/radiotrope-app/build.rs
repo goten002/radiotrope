@@ -36,6 +36,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SLINT_COMPILER_DENY_WARNINGS");
     slint_build::compile_with_config("ui/app.slint", config).unwrap();
 
+    // `free_desktop`: the systems with the Linux desktop's D-Bus, XDG and
+    // X11/Wayland, which aren't Linux kernel features (media keys, tray,
+    // autostart, log file, window frame). `bsd`: the BSDs. Cargo.toml's
+    // target sections spell the same list out.
+    cfg_aliases::cfg_aliases! {
+        bsd: { any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly") },
+        free_desktop: { any(target_os = "linux", bsd) },
+    }
+
     generate_flags();
     emit_git_info();
     emit_update_mode();

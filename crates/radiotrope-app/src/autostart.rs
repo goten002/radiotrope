@@ -1,6 +1,6 @@
 //! View > System Tray > Start at Login
 //!
-//! - Linux: the desktop's autostart file,
+//! - Linux and the BSDs: the desktop's autostart file,
 //!   `$XDG_CONFIG_HOME/autostart/radiotrope.desktop`
 //! - Windows: the `Radiotrope` value of
 //!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
@@ -36,10 +36,7 @@ pub fn set_enabled(on: bool) -> io::Result<()> {
 /// (`$SNAP_USER_DATA/.config`), which snapd's session helper reads because
 /// the app declares `autostart: radiotrope.desktop`; it starts the app
 /// itself and keeps only the arguments of `Exec`.
-#[cfg_attr(
-    not(any(target_os = "linux", windows, target_os = "macos")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(free_desktop, windows, target_os = "macos")), allow(dead_code))]
 fn program() -> io::Result<std::path::PathBuf> {
     if cfg!(target_os = "linux") {
         if let Some(snap) = radiotrope_app::snap::current() {
@@ -52,7 +49,7 @@ fn program() -> io::Result<std::path::PathBuf> {
     std::env::current_exe()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 mod imp {
     use std::io;
     use std::path::{Path, PathBuf};
@@ -405,7 +402,7 @@ pub fn launch_agent_path() -> io::Result<std::path::PathBuf> {
     imp::path()
 }
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+#[cfg(not(any(free_desktop, windows, target_os = "macos")))]
 mod imp {
     use std::io;
 
@@ -421,7 +418,7 @@ mod imp {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, free_desktop))]
 mod tests {
     use super::imp::*;
 

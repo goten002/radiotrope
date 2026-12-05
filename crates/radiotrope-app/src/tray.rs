@@ -1,11 +1,11 @@
 //! The system tray icon (desktop builds)
 //!
-//! Windows shows it in the notification area, Linux desktops through the
-//! StatusNotifierItem D-Bus service (KDE, XFCE, Cinnamon, and GNOME with
-//! the AppIndicator extension). The menu is the `tray-icon` crate's, kept
-//! in step with the window by the window's poll (no timer of its own):
-//! everything it does goes through the window's own callbacks, so it acts
-//! like the window's controls do.
+//! Windows shows it in the notification area, Linux and BSD desktops
+//! through the StatusNotifierItem D-Bus service (KDE, XFCE, Cinnamon, and
+//! GNOME with the AppIndicator extension). The menu is the `tray-icon`
+//! crate's, kept in step with the window by the window's poll (no timer of
+//! its own): everything it does goes through the window's own callbacks, so
+//! it acts like the window's controls do.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -668,7 +668,7 @@ pub mod host {
         imp::watch(changed)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     mod imp {
         use radiotrope_app::config::ui::TRAY_HOST_CHECK;
         use zbus::blocking::{fdo::DBusProxy, Connection, Proxy};
@@ -768,7 +768,7 @@ pub mod host {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(free_desktop))]
     mod imp {
         pub fn available() -> bool {
             true

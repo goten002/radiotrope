@@ -1,0 +1,97 @@
+name: CI (FreeBSD)
+
+# FreeBSD x86_64 in a VM: the build, the tests and `gmake install`, so a
+# change that breaks the FreeBSD port (audio/radiotrope, kept by a ports
+# committer) shows up here first. The VM job is slow, so it runs on main
+# only, by hand, and on PRs that change this file.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main, 'polish/**']
+    paths: [.github/workflows/ci-freebsd.yml]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-freebsd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build, test and install on FreeBSD
+        # v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b
+        env:
+          CARGO_TERM_COLOR: always
+          SLINT_COMPILER_DENY_WARNINGS: 1
+        with:
+          release: "15.1"
+          mem: 12288
+          sync: rsync
+          copyback: false
+          envs: CARGO_TERM_COLOR SLINT_COMPILER_DENY_WARNINGS
+          prepare: |
+            # The port's dependencies (alsa-lib, fontconfig), the build's
+            # (gmake, cmake, pkgconf, perl, libclang for bindgen), what the
+            # window loads at run time, and fdk-aac and alsa-plugins to
+            # look at below
+            pkg install -y curl gmake cmake-core pkgconf perl5 llvm git jq \
+              alsa-lib alsa-plugins fontconfig freetype2 libxkbcommon \
+              wayland libX11 libxcb mesa-libs fdk-aac
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          run: |
+            set -eu
+            . "$HOME/.cargo/env"
+            freebsd-version
+            rustc --version
+            sysctl -n hw.ncpu hw.physmem
+
+            echo "::group::Audio and AAC+ libraries the player loads"
+            # alsa-lib alone has no way out: FreeBSD has no ALSA kernel
+            # driver, and the OSS bridge (pcm_oss) is in alsa-plugins
+            pkg info -l alsa-lib | grep -E 'asound|alsa.conf' || true
+            pkg info -l alsa-plugins | grep -E 'oss' || true
+            cat /usr/local/etc/alsa/conf.d/50-oss.conf 2>/dev/null || true
+            # The player opens libfdk-aac.so.2
+            ls -l /usr/local/lib/libfdk-aac.so*
+            test -e /usr/local/lib/libfdk-aac.so.2
+            echo "::endgroup::"
+
+            cargo build --workspace --locked --all-targets
+            cargo test --workspace --locked
+
+            echo "::group::gmake install"
+            gmake PROFILE=dev
+            gmake install PROFILE=dev DESTDIR="$PWD/stage" PREFIX=/usr/local
+            (cd stage && find . -type f | sort) | tee staged.txt
+            echo "::endgroup::"
+            v=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "radiotrope") | .version')
+            for p in radiotrope radiotrope-cli; do
+              test "$(stage/usr/local/bin/$p --version)" = "$p $v"
+            done
+            id=app.radiotrope.Radiotrope
+            {
+              for p in radiotrope radiotrope-cli; do
+                echo "./usr/local/bin/$p"
+                echo "./usr/local/share/man/man1/$p.1"
+                echo "./usr/local/share/bash-completion/completions/$p"
+                echo "./usr/local/share/zsh/site-functions/_$p"
+                echo "./usr/local/share/fish/vendor_completions.d/$p.fish"
+              done
+              echo "./usr/local/share/applications/$id.desktop"
+              echo "./usr/local/share/metainfo/$id.metainfo.xml"
+              for s in 16 32 48 64 128 256 512; do
+                echo "./usr/local/share/icons/hicolor/${s}x${s}/apps/$id.png"
+              done
+            } | sort > expected.txt
+            if ! diff -u expected.txt staged.txt; then
+              echo "::error::gmake install staged other files than expected"
+              exit 1
+            fi
+            gmake uninstall DESTDIR="$PWD/stage" PREFIX=/usr/local
+            test -z "$(find stage -type f)"

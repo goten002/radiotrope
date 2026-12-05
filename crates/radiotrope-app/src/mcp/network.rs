@@ -655,7 +655,20 @@ fn is_usable(name: &str, ip: IpAddr, point_to_point: bool) -> bool {
     if cfg!(target_os = "macos") {
         return !is_mac_virtual_name(name);
     }
+    if cfg!(bsd) {
+        return !is_bsd_virtual_name(name);
+    }
     !is_virtual_name(name)
+}
+
+/// The BSDs' software-only interfaces: bridges, jail and VM links (epair,
+/// tap, bhyve's `vm-` switches, VirtualBox), and pf's and IPsec's own
+fn is_bsd_virtual_name(name: &str) -> bool {
+    let kind = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'a' || c == 'b');
+    name.starts_with("vm-")
+        || name.starts_with("vboxnet")
+        || (kind.len() < name.len()
+            && ["bridge", "epair", "tap", "lo", "pflog", "pfsync", "enc"].contains(&kind))
 }
 
 /// macOS's names for the interfaces that virtual machines (`bridge100`,
@@ -1629,6 +1642,26 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(!is_usable("docker0", "172.17.0.1".parse().unwrap(), false));
             assert!(!is_usable("no-such-if0", lan, false));
+        }
+    }
+
+    #[test]
+    fn bsd_interfaces_of_jails_vms_and_pf_are_left_out() {
+        for name in [
+            "bridge0",
+            "epair0a",
+            "epair12b",
+            "tap3",
+            "vm-public",
+            "vboxnet0",
+            "lo0",
+            "pflog0",
+            "enc0",
+        ] {
+            assert!(is_bsd_virtual_name(name), "{name}");
+        }
+        for name in ["em0", "igb1", "re0", "wlan0", "ue0", "vtnet0", "bge0"] {
+            assert!(!is_bsd_virtual_name(name), "{name}");
         }
     }
 

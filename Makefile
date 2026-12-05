@@ -1,4 +1,7 @@
-# Build and install Radiotrope on Linux.
+# Build and install Radiotrope on Linux and the BSDs.
+#
+# This is a GNU make file. On FreeBSD and the other BSDs run `gmake` where
+# this says `make` (in a port: USES=gmake).
 #
 #   make                          build the two programs, man pages and completions
 #   sudo make install             install into /usr/local
@@ -37,9 +40,12 @@ TARGET_DIR  ?= $(or $(CARGO_TARGET_DIR),target)
 BUILD_DIR   := $(TARGET_DIR)/$(if $(filter dev,$(PROFILE)),debug,$(PROFILE))
 GENERATED   := $(TARGET_DIR)/generated
 
+# No `install -D`: on FreeBSD -D means something else. Folders come from
+# `mkdir -p` first.
 INSTALL      ?= install
-INSTALL_PROG := $(INSTALL) -Dm755
-INSTALL_DATA := $(INSTALL) -Dm644
+INSTALL_PROG := $(INSTALL) -m 755
+INSTALL_DATA := $(INSTALL) -m 644
+MKDIR        ?= mkdir -p
 
 # A direct install (no DESTDIR) refreshes the desktop's icon and launcher
 # caches; packages leave that to their own hooks
@@ -61,6 +67,9 @@ endef
 
 # install_programs PROGRAMS: each with its man page and completions
 define install_programs
+$(MKDIR) "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(MANDIR)/man1" \
+	"$(DESTDIR)$(BASH_COMPLETIONS)" "$(DESTDIR)$(ZSH_COMPLETIONS)" \
+	"$(DESTDIR)$(FISH_COMPLETIONS)"
 for p in $(1); do \
 	$(INSTALL_PROG) $(BUILD_DIR)/$$p "$(DESTDIR)$(BINDIR)/$$p"; \
 	$(INSTALL_DATA) $(GENERATED)/man/$$p.1 "$(DESTDIR)$(MANDIR)/man1/$$p.1"; \
@@ -99,9 +108,11 @@ generated:
 install:
 	@$(call check_built,$(PROGRAMS),make)
 	$(call install_programs,$(PROGRAMS))
+	$(MKDIR) "$(DESTDIR)$(DATADIR)/applications" "$(DESTDIR)$(DATADIR)/metainfo"
 	$(INSTALL_DATA) packaging/linux/$(APP_ID).desktop "$(DESTDIR)$(DATADIR)/applications/$(APP_ID).desktop"
 	$(INSTALL_DATA) packaging/linux/$(APP_ID).metainfo.xml "$(DESTDIR)$(DATADIR)/metainfo/$(APP_ID).metainfo.xml"
 	for s in $(ICON_SIZES); do \
+		$(MKDIR) "$(DESTDIR)$(DATADIR)/icons/hicolor/$${s}x$${s}/apps" && \
 		$(INSTALL_DATA) assets/icons/icon-$$s.png "$(DESTDIR)$(DATADIR)/icons/hicolor/$${s}x$${s}/apps/$(APP_ID).png"; \
 	done
 	$(refresh_caches)
