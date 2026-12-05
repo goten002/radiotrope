@@ -662,13 +662,17 @@ fn is_usable(name: &str, ip: IpAddr, point_to_point: bool) -> bool {
 }
 
 /// The BSDs' software-only interfaces: bridges, jail and VM links (epair,
-/// tap, bhyve's `vm-` switches, VirtualBox), and pf's and IPsec's own
+/// tap and its other name vmnet, bhyve's `vm-` switches, VirtualBox), and
+/// pf's and IPsec's own
 fn is_bsd_virtual_name(name: &str) -> bool {
     let kind = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'a' || c == 'b');
     name.starts_with("vm-")
         || name.starts_with("vboxnet")
         || (kind.len() < name.len()
-            && ["bridge", "epair", "tap", "lo", "pflog", "pfsync", "enc"].contains(&kind))
+            && [
+                "bridge", "epair", "tap", "vmnet", "lo", "pflog", "pfsync", "enc",
+            ]
+            .contains(&kind))
 }
 
 /// macOS's names for the interfaces that virtual machines (`bridge100`,
@@ -1652,6 +1656,7 @@ mod tests {
             "epair0a",
             "epair12b",
             "tap3",
+            "vmnet1",
             "vm-public",
             "vboxnet0",
             "lo0",
@@ -1660,7 +1665,12 @@ mod tests {
         ] {
             assert!(is_bsd_virtual_name(name), "{name}");
         }
-        for name in ["em0", "igb1", "re0", "wlan0", "ue0", "vtnet0", "bge0"] {
+        // Real cards, also ones whose name ends like a kind above or in
+        // the `a`/`b` of an epair
+        for name in [
+            "em0", "igb1", "re0", "wlan0", "ue0", "vtnet0", "bge0", "ena0", "lagg0", "vlan10",
+            "bridge", "tap",
+        ] {
             assert!(!is_bsd_virtual_name(name), "{name}");
         }
     }

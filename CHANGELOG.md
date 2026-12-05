@@ -36,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Windows: an exe icon and version info, no console window in release, and a log file.
 - A system tray icon on Windows and Linux: show or hide the window, Play/Stop, Mute, favorites, recording and Quit from its menu, middle click to play or stop. View has Show Tray Icon, Close to Tray, Minimize to Tray and Start Hidden in Tray; Quit (Ctrl+Q) is in the Open menu.
 - `radiotrope-probe` names itself to stations as `RadiotropeProbe/<version>`, and a program using it as a library can set its own User-Agent with `set_user_agent`.
-
-- FreeBSD and the other BSDs: media keys (MPRIS), the tray icon, Start at Login, the log file and window frame handling now work there as on Linux. They were Linux-only, though they rely only on D-Bus, XDG and X11/Wayland.
+- FreeBSD and the other BSDs: media keys (MPRIS), Start at Login, the log file, the check for a desktop tray and window frame handling now work there as on Linux. They were Linux-only, though they rely only on D-Bus, XDG and X11/Wayland.
 - For packagers: RELEASING.md says what to build, install and depend on (FreeBSD included), and a FreeBSD CI job builds, tests and installs every change to `main`.
 
 ### Changed

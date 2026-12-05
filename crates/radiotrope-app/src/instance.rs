@@ -652,12 +652,28 @@ fn session_runtime_dir() -> Option<PathBuf> {
         let user = ["USER", "LOGNAME"]
             .iter()
             .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()));
-        if let Some(user) = user {
-            dirs.push(Path::new("/var/run/xdg").join(user));
+        if let Some(dir) = user.as_deref().and_then(pam_xdg_dir) {
+            dirs.push(dir);
         }
     }
     dirs.into_iter()
         .find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid))
+}
+
+/// FreeBSD pam_xdg's runtime folder of `user`: `/var/run/xdg/<user>`. The
+/// name comes from the environment, so it must be one plain folder name:
+/// `None` for a path, which would lead out of `/var/run/xdg`.
+#[cfg(unix)]
+fn pam_xdg_dir(user: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut parts = Path::new(user).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(name)), None) if name == user => {
+            Some(Path::new("/var/run/xdg").join(name))
+        }
+        _ => None,
+    }
 }
 
 /// The local app data folder, or in portable mode `data\local` beside the
@@ -712,6 +728,30 @@ mod tests {
         );
         // Nothing to add when nothing is known
         assert!(missing_session_vars(|_| None, &[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pam_xdg_folder_takes_a_plain_user_name_only() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            pam_xdg_dir(OsStr::new("anna")),
+            Some(PathBuf::from("/var/run/xdg/anna"))
+        );
+        // A path in $USER would lead somewhere else
+        for user in [
+            "/home/anna/x",
+            "../anna",
+            "anna/x",
+            "anna/",
+            "./anna",
+            "..",
+            ".",
+            "",
+        ] {
+            assert_eq!(pam_xdg_dir(OsStr::new(user)), None, "{user:?}");
+        }
     }
 
     #[cfg(unix)]

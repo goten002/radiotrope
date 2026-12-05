@@ -41,11 +41,12 @@ BUILD_DIR   := $(TARGET_DIR)/$(if $(filter dev,$(PROFILE)),debug,$(PROFILE))
 GENERATED   := $(TARGET_DIR)/generated
 
 # No `install -D`: on FreeBSD -D means something else. Folders come from
-# `mkdir -p` first.
+# `mkdir -p` first, made 755 whatever the umask is, as `install -D` made
+# them (under root's umask 077 nobody else could read the icons).
 INSTALL      ?= install
 INSTALL_PROG := $(INSTALL) -m 755
 INSTALL_DATA := $(INSTALL) -m 644
-MKDIR        ?= mkdir -p
+MKDIR        := umask 022 && mkdir -p
 
 # A direct install (no DESTDIR) refreshes the desktop's icon and launcher
 # caches; packages leave that to their own hooks

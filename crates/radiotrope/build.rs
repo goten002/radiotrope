@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     // `free_desktop`: the systems with the Linux desktop's D-Bus, XDG and
     // X11/Wayland, which aren't Linux kernel features. `bsd`: the BSDs.
     // Kept the same as in radiotrope-app's build.rs.

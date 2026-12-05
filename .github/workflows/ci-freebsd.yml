@@ -12,6 +12,9 @@ on:
     paths: [.github/workflows/ci-freebsd.yml]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-freebsd-${{ github.ref }}
   cancel-in-progress: true
@@ -23,6 +26,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The folder is copied into the VM: without the job's token
+          persist-credentials: false
       - name: Build, test and install on FreeBSD
         # v1.6.0
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b
@@ -68,6 +74,10 @@ jobs:
             pkg info -l alsa-lib | grep -E 'asound|alsa.conf' || true
             pkg info -l alsa-plugins | grep -E 'oss' || true
             cat /usr/local/etc/alsa/conf.d/50-oss.conf 2>/dev/null || true
+            # alsa-lib's asound.conf (pkg copies it from the sample) makes
+            # OSS the default device
+            ls -l /usr/local/etc/asound.conf* || true
+            grep -v '^#' /usr/local/etc/asound.conf 2>/dev/null | head -8 || true
             # The player opens libfdk-aac.so.2
             ls -l /usr/local/lib/libfdk-aac.so*
             test -e /usr/local/lib/libfdk-aac.so.2
@@ -105,3 +115,11 @@ jobs:
             fi
             gmake uninstall DESTDIR="$PWD/stage" PREFIX=/usr/local
             test -z "$(find stage -type f)"
+            # Folders are 755 and files 644 or 755 under any umask
+            (umask 077 && gmake install PROFILE=dev DESTDIR="$PWD/stage-umask" PREFIX=/usr/local)
+            wrong=$(find stage-umask -type d ! -perm 755; find stage-umask -type f ! -perm 644 ! -perm 755)
+            if [ -n "$wrong" ]; then
+              echo "$wrong"
+              echo "::error::gmake install followed the umask"
+              exit 1
+            fi

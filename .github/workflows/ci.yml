@@ -78,6 +78,15 @@ jobs:
       - run: make uninstall DESTDIR="$PWD/stage" PREFIX=/usr
       - name: Nothing left after uninstall
         run: test -z "$(find stage -type f)"
+      - name: Folders are 755 and files 644 or 755 under any umask
+        # As `install -D` made them: under root's umask 077 nobody else
+        # could read the icons
+        run: |
+          (umask 077 && make install PROFILE=dev DESTDIR="$PWD/stage-umask" PREFIX=/usr)
+          wrong=$(find stage-umask -type d ! -perm 755; find stage-umask -type f ! -perm 644 ! -perm 755)
+          if [ -n "$wrong" ]; then
+            echo "$wrong"; echo "::error::make install followed the umask"; exit 1
+          fi
       - name: The probe on its own (make probe, install-probe, uninstall-probe)
         run: |
           set -eu
