@@ -36,8 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Windows: an exe icon and version info, no console window in release, and a log file.
 - A system tray icon on Windows and Linux: show or hide the window, Play/Stop, Mute, favorites, recording and Quit from its menu, middle click to play or stop. View has Show Tray Icon, Close to Tray, Minimize to Tray and Start Hidden in Tray; Quit (Ctrl+Q) is in the Open menu.
 - `radiotrope-probe` names itself to stations as `RadiotropeProbe/<version>`, and a program using it as a library can set its own User-Agent with `set_user_agent`.
+- FreeBSD and the other BSDs: media keys (MPRIS), Start at Login, the log file, the check for a desktop tray and window frame handling now work there as on Linux. They were Linux-only, though they rely only on D-Bus, XDG and X11/Wayland.
+- For packagers: RELEASING.md says what to build, install and depend on (FreeBSD included), and a FreeBSD CI job builds, tests and installs every change to `main`.
 
 ### Changed
+- `make install` works on FreeBSD and the other BSDs, with `gmake`: it no longer uses `install -D`, which means something else there. Linux installs the same files as before.
 - Station lists (search, top stations, a country or genre) are kept for a day instead of 15 minutes, so opening Search Stations and paging through it asks the directory far less. A station that fails to play is looked up in the directory again on the spot, and streams it lists that the player didn't have are tried at once, so a station that moved keeps playing.
 - Favorites work with no internet connection: nothing of a favorite, its logo included, is removed by age or size, and a logo or a station lookup that can't be renewed keeps what is there.
 - A favorite saved from the directory is checked there once a month: streams the directory has added are added after the favorite's own. Its name, its default stream, its order and streams you added are never changed or removed.

@@ -57,6 +57,7 @@ release is never changed by the workflow: it fails instead.
 | `package-macos.yml` | by hand; PRs that change `packaging/macos/` | the macOS files (artefact `dist-macos`), unsigned; **not called by `release.yml` yet** (see "macOS" below) |
 | `winget.yml` | a release is published (when enabled) | the WinGet submission |
 | `ci.yml` | pushes and PRs to `main` | build, tests, lint; the Linux install and packaging-script checks |
+| `ci-freebsd.yml` | pushes to `main`; by hand; PRs that change it | FreeBSD x86_64 in a VM: build, `cargo test --workspace`, `gmake install` and its file list |
 
 The Linux builds run natively on `ubuntu-24.04` (x86_64) and
 `ubuntu-24.04-arm` (aarch64), inside an `ubuntu:22.04` container, so the
@@ -197,6 +198,56 @@ step can be tried before a tag exists. To try the update itself, see
 
 `GITHUB_TOKEN` covers the release itself and the attestations; nothing else
 is needed for Linux.
+
+## For packagers
+
+For distributions and ports we don't maintain (the FreeBSD port
+`audio/radiotrope` is one): the build needs no patches, and `make install`
+puts everything in place.
+
+- **Build and install.** `make`, then `make install DESTDIR=<stage>
+  PREFIX=/usr` (or `/usr/local`). The Makefile is GNU make: on FreeBSD and
+  the other BSDs run `gmake` (in a port: `USES=gmake`). If your framework
+  runs cargo itself, build `-p radiotrope-app -p radiotrope-cli` and run
+  `gmake generated` for the man pages and completions; `TARGET_DIR` (or
+  `CARGO_TARGET_DIR`) and `PROFILE` say where `install` finds them.
+  `BINDIR`, `MANDIR` and the completion folders can be set too.
+- **No update checks.** Build with `RADIOTROPE_UPDATES=off` in the
+  environment, so the player never tells users about GitHub releases that
+  their package manager installs for them (`notify` keeps the "new
+  version" note without the download).
+- **The programs.** `radiotrope` (the player) and `radiotrope-cli` (the
+  terminal player). Not `radiotrope-probe`: the station checker ships only
+  as its own download, and `make install` leaves it out on purpose.
+- **Names.** The app id is `app.radiotrope.Radiotrope`: the desktop file
+  (`share/applications/app.radiotrope.Radiotrope.desktop`), the AppStream
+  file (`share/metainfo/app.radiotrope.Radiotrope.metainfo.xml`), the icons
+  (`share/icons/hicolor/<n>x<n>/apps/app.radiotrope.Radiotrope.png`, 16 to
+  512 px) and the window's class all use it. Install the icons under this
+  name, not `radiotrope.png`, or the menu entry has no icon.
+- **AAC+.** The player loads `libfdk-aac.so.2` at run time if it is there
+  (FreeBSD: `audio/fdk-aac`; Debian: `libfdk-aac2`). Make it optional: without
+  it AAC+ stations play with the built-in AAC-LC decoder.
+- **FreeBSD run-time dependencies.**
+  - `audio/alsa-lib` **and** `audio/alsa-plugins`. Sound goes through ALSA's
+    library, and FreeBSD has no ALSA kernel driver: alsa-lib alone has
+    nowhere to play. alsa-lib's own `etc/asound.conf` (pkg copies it from
+    `asound.conf.sample`) already makes OSS the default device, but the
+    OSS bridge it names (`pcm_oss`) is in alsa-plugins: without it the
+    default device fails to open.
+  - `x11-fonts/fontconfig`, `x11/libxkbcommon`, and the X11 or Wayland
+    libraries with Mesa's GL.
+  - Optional: `audio/fdk-aac` (AAC+), a D-Bus session (media keys over
+    MPRIS, the tray icon).
+  - Not needed: OpenSSL (`USES=ssl`). TLS is rustls; only the system's CA
+    file is read.
+- **What works on FreeBSD** as on Linux: media keys (MPRIS), the tray icon,
+  Start at Login (XDG autostart), the log file in
+  `$XDG_STATE_HOME/radiotrope`, window frame handling on X11 and Wayland,
+  and the network checks of the Agents dialog. Linux only: the Raspberry
+  Pi's Wi-Fi settings (iwd) and the AppImage's self-update.
+- **CI.** `ci-freebsd.yml` builds, tests and runs `gmake install` on
+  FreeBSD x86_64 for every push to `main`.
 
 ## AUR
 

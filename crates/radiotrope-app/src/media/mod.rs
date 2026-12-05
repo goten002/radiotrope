@@ -4,8 +4,9 @@
 //! and the system's media panel control the player, and the panel shows
 //! what it plays:
 //!
-//! - Linux: MPRIS (`org.mpris.MediaPlayer2.radiotrope`), which the GNOME,
-//!   KDE and COSMIC media widgets and `playerctl` use ([`mpris`])
+//! - Linux and the BSDs: MPRIS (`org.mpris.MediaPlayer2.radiotrope`),
+//!   which the GNOME, KDE and COSMIC media widgets and `playerctl` use
+//!   ([`mpris`])
 //! - Windows: the System Media Transport Controls, the media card of the
 //!   volume flyout and the lock screen ([`smtc`])
 //! - macOS: Now Playing in Control Center and the media keys
@@ -30,7 +31,7 @@ use crate::app::state::{AppSnapshot, PlayerPhase};
 use crate::context::lock;
 use crate::App;
 
-#[cfg(target_os = "linux")]
+#[cfg(free_desktop)]
 mod mpris;
 #[cfg(target_os = "macos")]
 mod now_playing;
@@ -159,10 +160,10 @@ pub(crate) enum Command {
     /// The previous favorite, as the P key
     Previous,
     /// Show the window (MPRIS)
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(free_desktop), allow(dead_code))]
     Raise,
     /// Quit as the menu's Quit does (MPRIS)
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(free_desktop), allow(dead_code))]
     Quit,
 }
 
@@ -353,7 +354,7 @@ fn act(ui: &App, command: Command) {
 
 /// Register with the system
 fn start(ui: &App, commands: Commands) -> Result<Box<dyn Controls>, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(free_desktop)]
     {
         let _ = ui;
         Ok(Box::new(mpris::Mpris::start(commands)?))
@@ -367,7 +368,7 @@ fn start(ui: &App, commands: Commands) -> Result<Box<dyn Controls>, String> {
         let _ = ui;
         Ok(Box::new(now_playing::NowPlaying::start(commands)?))
     }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    #[cfg(not(any(free_desktop, windows, target_os = "macos")))]
     {
         let _ = (ui, commands);
         Err("not available on this system".to_string())

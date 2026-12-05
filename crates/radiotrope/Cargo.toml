@@ -44,6 +44,10 @@ libloading = { workspace = true, optional = true }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 reqwest = { workspace = true, features = ["system-proxy"] }
 
+[build-dependencies]
+# The `free_desktop` and `bsd` cfgs (build.rs)
+cfg_aliases = "0.2"
+
 [dev-dependencies]
 mpeg2ts = { workspace = true }
 proptest = { workspace = true }

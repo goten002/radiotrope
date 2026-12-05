@@ -5969,6 +5969,7 @@ name = "radiotrope"
 version = "0.1.0"
 dependencies = [
  "biquad",
+ "cfg_aliases",
  "chardetng",
  "crossbeam-channel",
  "encoding_rs",
@@ -5996,6 +5997,7 @@ version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "bytes",
+ "cfg_aliases",
  "chrono",
  "clap",
  "crossbeam-channel",

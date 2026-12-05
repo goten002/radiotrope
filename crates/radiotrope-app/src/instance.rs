@@ -634,8 +634,10 @@ fn mac_runtime_dir(local: Option<PathBuf>, temp: impl Fn() -> PathBuf) -> PathBu
         .unwrap_or_else(temp)
 }
 
-/// `$XDG_RUNTIME_DIR`, or systemd's `/run/user/<uid>` when an agent started
-/// us without it: the player (started from the desktop) uses that folder
+/// `$XDG_RUNTIME_DIR`, or where the session keeps it when an agent started
+/// us without it: the player (started from the desktop) uses that folder.
+/// systemd's `/run/user/<uid>`, and on FreeBSD pam_xdg's
+/// `/var/run/xdg/<user>`.
 #[cfg(unix)]
 fn session_runtime_dir() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
@@ -645,9 +647,33 @@ fn session_runtime_dir() -> Option<PathBuf> {
     }
     // SAFETY: getuid has no preconditions and cannot fail
     let uid = unsafe { libc::getuid() };
-    let dir = PathBuf::from(format!("/run/user/{uid}"));
-    let meta = std::fs::metadata(&dir).ok()?;
-    (meta.is_dir() && meta.uid() == uid).then_some(dir)
+    let mut dirs = vec![PathBuf::from(format!("/run/user/{uid}"))];
+    if cfg!(target_os = "freebsd") {
+        let user = ["USER", "LOGNAME"]
+            .iter()
+            .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()));
+        if let Some(dir) = user.as_deref().and_then(pam_xdg_dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.into_iter()
+        .find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid))
+}
+
+/// FreeBSD pam_xdg's runtime folder of `user`: `/var/run/xdg/<user>`. The
+/// name comes from the environment, so it must be one plain folder name:
+/// `None` for a path, which would lead out of `/var/run/xdg`.
+#[cfg(unix)]
+fn pam_xdg_dir(user: &std::ffi::OsStr) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut parts = Path::new(user).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(name)), None) if name == user => {
+            Some(Path::new("/var/run/xdg").join(name))
+        }
+        _ => None,
+    }
 }
 
 /// The local app data folder, or in portable mode `data\local` beside the
@@ -702,6 +728,30 @@ mod tests {
         );
         // Nothing to add when nothing is known
         assert!(missing_session_vars(|_| None, &[]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pam_xdg_folder_takes_a_plain_user_name_only() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            pam_xdg_dir(OsStr::new("anna")),
+            Some(PathBuf::from("/var/run/xdg/anna"))
+        );
+        // A path in $USER would lead somewhere else
+        for user in [
+            "/home/anna/x",
+            "../anna",
+            "anna/x",
+            "anna/",
+            "./anna",
+            "..",
+            ".",
+            "",
+        ] {
+            assert_eq!(pam_xdg_dir(OsStr::new(user)), None, "{user:?}");
+        }
     }
 
     #[cfg(unix)]
