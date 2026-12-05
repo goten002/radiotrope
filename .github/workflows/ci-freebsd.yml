@@ -29,16 +29,24 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
           SLINT_COMPILER_DENY_WARNINGS: 1
-          # The runner has 16 GB; a VM of 12 GB with every core compiling
-          # ran out of memory
-          CARGO_BUILD_JOBS: 3
+          # The VM ran out of memory compiling the app (the Slint UI's
+          # code) with debug info and every core: no debug info, two jobs,
+          # and swap below
+          CARGO_BUILD_JOBS: 2
+          CARGO_PROFILE_DEV_DEBUG: 0
         with:
           release: "15.1"
-          mem: 8192
+          mem: 12288
           sync: rsync
           copyback: false
-          envs: CARGO_TERM_COLOR SLINT_COMPILER_DENY_WARNINGS CARGO_BUILD_JOBS
+          envs: CARGO_TERM_COLOR SLINT_COMPILER_DENY_WARNINGS CARGO_BUILD_JOBS CARGO_PROFILE_DEV_DEBUG
           prepare: |
+            # 8 GB of swap: the VM has none
+            dd if=/dev/zero of=/usr/swap0 bs=1m count=8192 status=none
+            chmod 0600 /usr/swap0
+            swapon "/dev/$(mdconfig -a -t vnode -f /usr/swap0)"
+            swapinfo -h
+            df -h /
             # The port's dependencies (alsa-lib, fontconfig), the build's
             # (gmake, cmake, pkgconf, perl, libclang for bindgen), what the
             # window loads at run time, and fdk-aac and alsa-plugins to
