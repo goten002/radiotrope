@@ -634,8 +634,10 @@ fn mac_runtime_dir(local: Option<PathBuf>, temp: impl Fn() -> PathBuf) -> PathBu
         .unwrap_or_else(temp)
 }
 
-/// `$XDG_RUNTIME_DIR`, or systemd's `/run/user/<uid>` when an agent started
-/// us without it: the player (started from the desktop) uses that folder
+/// `$XDG_RUNTIME_DIR`, or where the session keeps it when an agent started
+/// us without it: the player (started from the desktop) uses that folder.
+/// systemd's `/run/user/<uid>`, and on FreeBSD pam_xdg's
+/// `/var/run/xdg/<user>`.
 #[cfg(unix)]
 fn session_runtime_dir() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
@@ -645,9 +647,17 @@ fn session_runtime_dir() -> Option<PathBuf> {
     }
     // SAFETY: getuid has no preconditions and cannot fail
     let uid = unsafe { libc::getuid() };
-    let dir = PathBuf::from(format!("/run/user/{uid}"));
-    let meta = std::fs::metadata(&dir).ok()?;
-    (meta.is_dir() && meta.uid() == uid).then_some(dir)
+    let mut dirs = vec![PathBuf::from(format!("/run/user/{uid}"))];
+    if cfg!(target_os = "freebsd") {
+        let user = ["USER", "LOGNAME"]
+            .iter()
+            .find_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()));
+        if let Some(user) = user {
+            dirs.push(Path::new("/var/run/xdg").join(user));
+        }
+    }
+    dirs.into_iter()
+        .find(|dir| std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid))
 }
 
 /// The local app data folder, or in portable mode `data\local` beside the
