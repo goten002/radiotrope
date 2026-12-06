@@ -203,7 +203,21 @@ To get full AAC+ there, install the library:
 | Ubuntu up to 25.04 | `sudo apt install libfdk-aac2`, with `multiverse` enabled |
 | Ubuntu 25.10 and newer | The packaged `libfdk-aac2` is `fdk-aac-free`, without HE-AAC. Build [fdk-aac](https://github.com/mstorsjo/fdk-aac) and install its `libfdk-aac.so.2` |
 | Fedora | Fedora's own `fdk-aac-free` has no HE-AAC. Install `fdk-aac` from [RPM Fusion](https://rpmfusion.org) in its place |
-| Windows (second choice) | Not needed with Media Foundation. For Windows N without the Media Feature Pack, streams that put out more than 48 kHz, or to prefer FDK (`RADIOTROPE_AAC_DECODER=fdk`): put a 64-bit `fdk-aac.dll` (an MSVC build, such as vcpkg's `fdk-aac`) or `libfdk-aac-2.dll` (MSYS2's `mingw-w64-x86_64-fdk-aac`, with the DLLs it needs) next to `radiotrope.exe` |
+| Windows (second choice) | Not needed with Media Foundation. For Windows N without the Media Feature Pack, streams that put out more than 48 kHz, or to prefer FDK (`RADIOTROPE_AAC_DECODER=fdk`): put `libfdk-aac-2.dll` next to `radiotrope.exe`, built for the same architecture as Radiotrope (x64 or ARM64). See below |
+
+To get the DLL on Windows from [MSYS2](https://www.msys2.org):
+
+1. `winget install MSYS2.MSYS2`
+2. In the MSYS2 terminal: `pacman -S mingw-w64-ucrt-x86_64-fdk-aac` for x64,
+   or `pacman -S mingw-w64-clang-aarch64-fdk-aac` for ARM64
+3. Copy `libfdk-aac-2.dll` from `C:\msys64\ucrt64\bin` (x64) or
+   `C:\msys64\clangarm64\bin` (ARM64) to the folder of `radiotrope.exe`. It
+   needs no other DLL.
+
+The package's version is 3.x; the library's ABI version is still 2, which is
+the one Radiotrope uses. An MSVC build also works, under the name
+`fdk-aac.dll` or `libfdk-aac.dll`: with vcpkg, `fdk-aac[he-aac]` (the plain
+`fdk-aac` has no HE-AAC).
 
 On Linux the library is found by the name `libfdk-aac.so.2`, wherever the
 system looks for libraries. On Windows it is looked for next to the program
@@ -232,7 +246,8 @@ libfdk-aac`), and the first time also which decoder that is:
 `AAC decoder, second choice: FDK (system), libfdk-aac decoder <version>` or
 `AAC decoder, second choice: built-in AAC-LC` and why. To compare the
 decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`, `=mediafoundation` (or
-`=mf`), `=fdk` or `=built-in` picks one that the system has.
+`=mf`), `=fdk` or `=built-in` (or `=builtin`) picks one that the system has;
+if it doesn't have it, the log says so and the usual choice plays.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,

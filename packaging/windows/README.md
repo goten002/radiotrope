@@ -36,7 +36,8 @@ version from Installed apps, and `winget upgrade` keeps working.
 
 AAC+ plays with Windows' own decoder (Media Foundation), loaded at run time:
 nothing to ship. No FDK AAC DLL is shipped either. A user can put
-`fdk-aac.dll` or `libfdk-aac-2.dll` next to `radiotrope.exe` as a second
+`fdk-aac.dll`, `libfdk-aac.dll` or `libfdk-aac-2.dll`, built for the same
+architecture (x64 or ARM64), next to `radiotrope.exe` as a second
 choice: for Windows N without the Media Feature Pack, streams above 48 kHz,
 or with `RADIOTROPE_AAC_DECODER=fdk` (see the main README). `stage.ps1` fails
 if an exe links FDK or imports Media Foundation (below).
