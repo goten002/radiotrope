@@ -1832,12 +1832,77 @@ mod tests {
 
         /// `stream` as a system without libfdk-aac plays it
         fn open_built_in(stream: Vec<u8>) -> SymphoniaSource {
-            let format = start_probe(Cursor::new(stream), Some("aac".to_string()))
+            open_with(aac::AacDecoderKind::BuiltIn, stream)
+        }
+
+        /// `stream` played with the decoder `kind`, which the system must
+        /// have. The decoder is made on this thread: `with_decoder` covers
+        /// only this thread, and `new_with_hint` opens on another.
+        fn open_with(kind: aac::AacDecoderKind, stream: Vec<u8>) -> SymphoniaSource {
+            open_with_hint(kind, stream, "aac")
+        }
+
+        /// [`open_with`], for a stream in the format `hint` names
+        fn open_with_hint(
+            kind: aac::AacDecoderKind,
+            stream: Vec<u8>,
+            hint: &str,
+        ) -> SymphoniaSource {
+            let format = start_probe(Cursor::new(stream), Some(hint.to_string()))
                 .unwrap()
                 .recv()
                 .unwrap()
                 .unwrap();
-            aac::with_built_in_only(|| SymphoniaSource::from_probed(format)).unwrap()
+            aac::with_decoder(kind, || SymphoniaSource::from_probed(format)).unwrap()
+        }
+
+        /// How closely `other` follows `reference` (both one channel): the
+        /// lag of `other` (in samples, within a frame of AAC+ either way)
+        /// at which the two line up best, and the signal-to-noise ratio
+        /// in dB at that lag, over the middle half of `reference`.
+        ///
+        /// The best lag is the one with the least difference, not the most
+        /// correlation: the test audio repeats every 0.1 s, so at 32 kHz
+        /// and below two lags a period apart are both in reach, and they
+        /// correlate alike. Only at the true one are the samples the same
+        /// (by correlation, 8 kHz came out at 11 dB for 84).
+        #[cfg(any(windows, feature = "system-fdk"))]
+        fn aligned_snr(reference: &[f32], other: &[f32]) -> (isize, f32) {
+            const MOST_LAG: isize = 2048;
+            let window = reference.len() / 4..reference.len() * 3 / 4;
+            // The pairs in `window` at `lag` that `other` reaches: how
+            // many, their signal and their noise
+            let powers = |lag: isize, window: std::ops::Range<usize>| {
+                window
+                    .filter_map(|i| {
+                        let j = usize::try_from(i as isize + lag).ok()?;
+                        Some((reference[i], *other.get(j)?))
+                    })
+                    .fold((0usize, 0.0f64, 0.0f64), |(count, s, n), (r, o)| {
+                        let (r, o) = (f64::from(r), f64::from(o));
+                        (count + 1, s + r * r, n + (r - o) * (r - o))
+                    })
+            };
+            // The lag from the start of the window only (it is the same
+            // all through), and only among lags with every pair, or a
+            // lag with fewer would have less noise
+            let search = window.start..(window.start + 8192).min(window.end);
+            let (lag, _) = (-MOST_LAG..=MOST_LAG)
+                .filter_map(|lag| {
+                    let (count, _, noise) = powers(lag, search.clone());
+                    (count == search.len()).then_some((lag, noise))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("audio longer than the lags tried");
+            let (_, signal, noise) = powers(lag, window);
+            let snr = 10.0 * (signal / noise.max(f64::MIN_POSITIVE)).log10();
+            (lag, snr as f32)
+        }
+
+        /// The first channel of interleaved `samples`
+        #[cfg(any(windows, feature = "system-fdk"))]
+        fn first_channel(samples: &[f32], channels: u16) -> Vec<f32> {
+            samples.iter().step_by(channels as usize).copied().collect()
         }
 
         /// The length in seconds and the peak of what `source` plays
@@ -2338,10 +2403,7 @@ mod tests {
             ] {
                 let stream = adts(object_type, bit_rate, 44_100, stereo);
                 let play = |kind| {
-                    let source = aac::with_decoder(kind, || {
-                        SymphoniaSource::new_with_hint(Cursor::new(stream.clone()), Some("aac"))
-                    })
-                    .unwrap();
+                    let source = open_with(kind, stream.clone());
                     let format = (source.sample_rate().get(), source.channels().get());
                     let name = source.codec_name().to_string();
                     (format, name, source.collect::<Vec<f32>>())
@@ -2350,6 +2412,9 @@ mod tests {
                 let (fdk_format, fdk_name, fdk) = play(FdkSystem);
                 assert_eq!(apple_format, fdk_format, "{object_type:?}");
                 assert_eq!(apple_name, fdk_name, "{object_type:?}");
+                // Two decoders never round alike: the same samples would
+                // be one decoder played twice
+                assert!(apple != fdk, "{object_type:?}: one decoder played both");
                 let step = apple_format.1 as usize;
                 let left = |samples: &[f32]| -> Vec<f32> {
                     samples.iter().step_by(step).copied().collect()
@@ -2370,6 +2435,374 @@ mod tests {
                     "{object_type:?}: {} s and {} s",
                     secs(&apple),
                     secs(&fdk)
+                );
+            }
+        }
+
+        /// The least signal-to-noise ratio of plain AAC from two decoders,
+        /// lined up: both follow the same standard, so what is left is
+        /// rounding. Against libfdk-aac that is the rounding of its 16-bit
+        /// samples, about 84 dB under this test audio at every rate, the
+        /// same for Media Foundation and the built-in decoder. 60 dB
+        /// leaves room for another build of either, and still hears a
+        /// click a frame at a thirtieth of the audio's level.
+        ///
+        /// (libfdk-aac's audio comes a frame and its limiter's 15 ms later
+        /// than the others': the lags printed, 1685 samples at 44.1 kHz.)
+        #[cfg(any(windows, feature = "system-fdk"))]
+        const SAME_AAC_SNR_DB: f32 = 60.0;
+
+        /// The first channel of plain AAC (a test stream) played by `kind`
+        #[cfg(any(windows, feature = "system-fdk"))]
+        fn plain_aac_with(
+            kind: aac::AacDecoderKind,
+            bit_rate: u32,
+            rate: u32,
+            stereo: bool,
+        ) -> Vec<f32> {
+            let stream = adts(AudioObjectType::Mpeg4LowComplexity, bit_rate, rate, stereo);
+            let source = open_with(kind, stream);
+            let channels = source.channels().get();
+            first_channel(&source.collect::<Vec<f32>>(), channels)
+        }
+
+        /// Media Foundation and libfdk-aac (a DLL next to the test, in the
+        /// Windows job's "libfdk-aac, compared" step) give the same audio.
+        /// That step fails if this test did not run.
+        #[cfg(all(windows, feature = "system-fdk"))]
+        #[test]
+        fn media_foundation_and_fdk_play_the_same() {
+            use aac::AacDecoderKind::{FdkSystem, MediaFoundation};
+            if !MediaFoundation.available() {
+                eprintln!("skipped: Media Foundation is not on this system");
+                return;
+            }
+            if !FdkSystem.available() {
+                eprintln!("skipped: no libfdk-aac to compare Media Foundation with");
+                return;
+            }
+            for (object_type, bit_rate, rate, stereo) in [
+                (AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true),
+                (AudioObjectType::Mpeg4LowComplexity, 128_000, 48_000, true),
+                (AudioObjectType::Mpeg4LowComplexity, 64_000, 22_050, true),
+                (AudioObjectType::Mpeg4LowComplexity, 64_000, 32_000, false),
+                (AudioObjectType::Mpeg4LowComplexity, 16_000, 8_000, false),
+                (AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true),
+                (AudioObjectType::Mpeg4HeAac, 32_000, 44_100, false),
+                (AudioObjectType::Mpeg4HeAac, 48_000, 48_000, true),
+                (AudioObjectType::Mpeg4HeAac, 32_000, 32_000, true),
+                (AudioObjectType::Mpeg4HeAacV2, 32_000, 44_100, true),
+            ] {
+                let name = fixture_name(object_type, bit_rate, rate, stereo);
+                let stream = adts(object_type, bit_rate, rate, stereo);
+                let play = |kind| {
+                    let source = open_with(kind, stream.clone());
+                    let format = (source.sample_rate().get(), source.channels().get());
+                    let label = source.codec_name().to_string();
+                    let slot = source.error_slot();
+                    let stats = source.decoder_stats();
+                    let samples = source.collect::<Vec<f32>>();
+                    assert_eq!(*slot.lock().unwrap(), None, "{name} with {kind}");
+                    assert_eq!(stats.snapshot().1, 0, "{name} with {kind}");
+                    (format, label, samples)
+                };
+                let (mf_format, mf_label, mf) = play(MediaFoundation);
+                let (fdk_format, fdk_label, fdk) = play(FdkSystem);
+                assert_eq!(mf_format, fdk_format, "{name}");
+                assert_eq!(mf_label, fdk_label, "{name}");
+                // Two decoders never round alike: the same samples would
+                // be libfdk-aac played twice (Media Foundation turning
+                // the stream down, or the choice not reaching the decoder)
+                assert!(mf != fdk, "{name}: one decoder played both");
+                let (out_rate, channels) = mf_format;
+                let (mf, fdk) = (first_channel(&mf, channels), first_channel(&fdk, channels));
+                for freq in [220.0, 1760.0, 5000.0] {
+                    if freq * 2.5 > out_rate as f32 {
+                        continue;
+                    }
+                    let (m, f) = (tone(&mf, out_rate, freq), tone(&fdk, out_rate, freq));
+                    assert!(
+                        (m - f).abs() < 0.02,
+                        "{name}: {freq} Hz is {m} with Media Foundation, {f} with FDK"
+                    );
+                }
+                // The same length, less the last frame, which Media
+                // Foundation holds back and is never asked for (PROBE R6):
+                // 128 ms at 8 kHz
+                let frame = if object_type == AudioObjectType::Mpeg4LowComplexity {
+                    1024
+                } else {
+                    2048
+                };
+                let short = fdk.len().checked_sub(mf.len());
+                assert!(
+                    short.is_some_and(|short| short <= frame),
+                    "{name}: {} frames with Media Foundation, {} with FDK",
+                    mf.len(),
+                    fdk.len()
+                );
+                // Plain AAC: the same samples, give or take rounding
+                if object_type == AudioObjectType::Mpeg4LowComplexity {
+                    let (lag, snr) = aligned_snr(&fdk, &mf);
+                    eprintln!("compared: {name}: lag {lag}, {snr:.1} dB");
+                    assert!(snr > SAME_AAC_SNR_DB, "{name}: {snr:.1} dB at lag {lag}");
+                }
+            }
+            eprintln!("tested: Media Foundation and FDK play the same");
+        }
+
+        /// The built-in decoder and libfdk-aac give the same plain AAC: the
+        /// check `media_foundation_and_fdk_play_the_same` makes, on every
+        /// system with libfdk-aac
+        #[cfg(feature = "system-fdk")]
+        #[test]
+        fn the_built_in_decoder_and_fdk_play_plain_aac_the_same() {
+            use aac::AacDecoderKind::{BuiltIn, FdkSystem};
+            if !FdkSystem.available() {
+                eprintln!("skipped: no libfdk-aac with HE-AAC on this system");
+                return;
+            }
+            for (bit_rate, rate, stereo) in [
+                (128_000, 44_100, true),
+                (64_000, 32_000, false),
+                (64_000, 22_050, true),
+                (16_000, 8_000, false),
+            ] {
+                let (lag, snr) = aligned_snr(
+                    &plain_aac_with(FdkSystem, bit_rate, rate, stereo),
+                    &plain_aac_with(BuiltIn, bit_rate, rate, stereo),
+                );
+                eprintln!("compared: {rate} Hz with the built-in decoder: lag {lag}, {snr:.1} dB");
+                assert!(snr > SAME_AAC_SNR_DB, "{rate} Hz: {snr:.1} dB at lag {lag}");
+            }
+            // And the check sees a difference: the left side is not the
+            // right one (a 330 Hz tone on one, 660 Hz on the other)
+            let stereo = adts(AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true);
+            let both = open_with(FdkSystem, stereo).collect::<Vec<f32>>();
+            let (left, right) = (first_channel(&both, 2), first_channel(&both[1..], 2));
+            assert!(aligned_snr(&left, &right).1 < 10.0);
+        }
+
+        /// Media Foundation and the built-in decoder give the same plain
+        /// AAC, sample for sample: no lag, and nothing but rounding between
+        /// them. Unlike the comparison with libfdk-aac this needs no DLL,
+        /// so it runs in every Windows job, ARM64 too.
+        #[cfg(windows)]
+        #[test]
+        fn media_foundation_and_the_built_in_decoder_play_plain_aac_the_same() {
+            use aac::AacDecoderKind::{BuiltIn, MediaFoundation};
+            if !MediaFoundation.available() {
+                eprintln!("skipped: Media Foundation is not on this system");
+                return;
+            }
+            for (bit_rate, rate, stereo) in [
+                (128_000, 44_100, true),
+                (128_000, 48_000, true),
+                (64_000, 32_000, false),
+                (64_000, 22_050, true),
+                (32_000, 16_000, false),
+                (16_000, 8_000, false),
+            ] {
+                let built_in = plain_aac_with(BuiltIn, bit_rate, rate, stereo);
+                let mf = plain_aac_with(MediaFoundation, bit_rate, rate, stereo);
+                assert!(mf != built_in, "{rate} Hz: one decoder played both");
+                let (lag, snr) = aligned_snr(&built_in, &mf);
+                eprintln!("compared: {rate} Hz, Media Foundation with the built-in decoder: lag {lag}, {snr:.1} dB");
+                assert_eq!(lag, 0, "{rate} Hz: {snr:.1} dB");
+                assert!(snr > SAME_AAC_SNR_DB, "{rate} Hz: {snr:.1} dB");
+            }
+        }
+
+        /// The rates Media Foundation plays (8 to 48 kHz out), and the ones
+        /// it turns down at open (above 48 kHz), which libfdk-aac or the
+        /// built-in decoder play instead, with no error
+        #[cfg(windows)]
+        #[test]
+        fn rates_media_foundation_plays_and_the_ones_it_leaves_to_the_others() {
+            use aac::AacDecoderKind::{FdkSystem, MediaFoundation};
+            if !MediaFoundation.available() {
+                eprintln!("skipped: Media Foundation is not on this system");
+                return;
+            }
+            // (profile, bit rate, rate, stereo in, channels out, label,
+            // played by Media Foundation)
+            for (object_type, bit_rate, rate, stereo, channels, label, by_mf) in [
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    16_000,
+                    8_000,
+                    false,
+                    1,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    32_000,
+                    16_000,
+                    false,
+                    1,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    64_000,
+                    22_050,
+                    true,
+                    2,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    32_000,
+                    22_050,
+                    false,
+                    1,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    64_000,
+                    32_000,
+                    false,
+                    1,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    128_000,
+                    44_100,
+                    true,
+                    2,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    128_000,
+                    48_000,
+                    true,
+                    2,
+                    "AAC",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4HeAac,
+                    32_000,
+                    32_000,
+                    true,
+                    2,
+                    "AAC+",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4HeAac,
+                    64_000,
+                    44_100,
+                    true,
+                    2,
+                    "AAC+",
+                    true,
+                ),
+                (
+                    AudioObjectType::Mpeg4HeAac,
+                    48_000,
+                    48_000,
+                    true,
+                    2,
+                    "AAC+",
+                    true,
+                ),
+                // Above 48 kHz: turned down at open
+                (
+                    AudioObjectType::Mpeg4LowComplexity,
+                    128_000,
+                    96_000,
+                    true,
+                    2,
+                    "AAC",
+                    false,
+                ),
+            ] {
+                let name = fixture_name(object_type, bit_rate, rate, stereo);
+                let source = open_with(MediaFoundation, adts(object_type, bit_rate, rate, stereo));
+                // Who plays it. Media Foundation and libfdk-aac both decode
+                // SBR, so they are told apart only where there is no
+                // libfdk-aac (the "Media Foundation" step in CI): a stream
+                // left to the others is then the built-in decoder's.
+                if !FdkSystem.available() {
+                    assert_eq!(
+                        aac::decodes_sbr(source.decoder.as_ref()),
+                        by_mf,
+                        "{name}: played by Media Foundation"
+                    );
+                }
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (rate, channels),
+                    "{name}"
+                );
+                assert_eq!(source.codec_name(), label, "{name}");
+                let slot = source.error_slot();
+                let stats = source.decoder_stats();
+                let samples = source.collect::<Vec<f32>>();
+                assert_eq!(*slot.lock().unwrap(), None, "{name}");
+                assert_eq!(stats.snapshot().1, 0, "{name}");
+                // Whole, less the last frame or two the decoder holds back
+                let secs = samples.len() as f32 / (rate * u32::from(channels)) as f32;
+                assert!((1.2..1.7).contains(&secs), "{name}: {secs} s");
+                let left = first_channel(&samples, channels);
+                assert!(tone(&left, rate, 220.0) > 0.05, "{name}: 220 Hz");
+            }
+        }
+
+        /// HE-AAC v1 with a mono core plays on two channels, the same on
+        /// both (PROBE R5, as libfdk-aac and AudioToolbox do), from ADTS
+        /// and from fMP4 that names SBR. Plain AAC in mono stays mono.
+        #[cfg(windows)]
+        #[test]
+        fn mono_aac_plus_with_media_foundation() {
+            use aac::AacDecoderKind::MediaFoundation;
+            if !MediaFoundation.available() {
+                eprintln!("skipped: Media Foundation is not on this system");
+                return;
+            }
+            let stream = adts(AudioObjectType::Mpeg4HeAac, 32_000, 44_100, false);
+            let check = |source: SymphoniaSource, from: &str| {
+                assert_eq!(source.codec_name(), "AAC+", "{from}");
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (44_100, MF_MONO_AAC_PLUS_CHANNELS),
+                    "{from}"
+                );
+                let slot = source.error_slot();
+                let samples = source.collect::<Vec<f32>>();
+                assert_eq!(*slot.lock().unwrap(), None, "{from}");
+                let (left, right) = (first_channel(&samples, 2), first_channel(&samples[1..], 2));
+                let apart = left
+                    .iter()
+                    .zip(&right)
+                    .fold(0.0f32, |most, (l, r)| most.max((l - r).abs()));
+                assert!(apart < 0.01, "{from}: the sides differ by {apart}");
+                let secs = left.len() as f32 / 44_100.0;
+                assert!((1.4..1.7).contains(&secs), "{from}: {secs} s");
+                assert!(tone(&left, 44_100, 220.0) > 0.05, "{from}: 220 Hz");
+            };
+            check(open_with(MediaFoundation, stream.clone()), "ADTS");
+            let fmp4 = fmp4(&stream, 5, 44_100, 10, 0).concat();
+            check(open_with_hint(MediaFoundation, fmp4, "mp4"), "fMP4");
+            // Plain AAC in mono: one channel
+            for (bit_rate, rate) in [(32_000, 22_050), (64_000, 32_000)] {
+                let mono = adts(AudioObjectType::Mpeg4LowComplexity, bit_rate, rate, false);
+                let source = open_with(MediaFoundation, mono);
+                assert_eq!(source.codec_name(), "AAC");
+                assert_eq!(
+                    (source.sample_rate().get(), source.channels().get()),
+                    (rate, 1)
                 );
             }
         }
