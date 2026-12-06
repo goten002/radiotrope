@@ -34,9 +34,12 @@ portable zip only tells about a newer version. WinGet installs the same
 setup program: after an update from inside the player, WinGet reads the new
 version from Installed apps, and `winget upgrade` keeps working.
 
-No FDK AAC DLL is shipped. A user can put `fdk-aac.dll` or `libfdk-aac-2.dll`
-next to `radiotrope.exe` for full HE-AAC (see the main README). `stage.ps1`
-fails if an exe links FDK.
+AAC+ plays with Windows' own decoder (Media Foundation), loaded at run time:
+nothing to ship. No FDK AAC DLL is shipped either. A user can put
+`fdk-aac.dll` or `libfdk-aac-2.dll` next to `radiotrope.exe` as a second
+choice: for Windows N without the Media Feature Pack, streams above 48 kHz,
+or with `RADIOTROPE_AAC_DECODER=fdk` (see the main README). `stage.ps1` fails
+if an exe links FDK or imports Media Foundation (below).
 
 ## Permanent identifiers
 
@@ -65,11 +68,24 @@ to find an earlier install for upgrades and uninstall.
 - **clang-cl on ARM64:** `aws-lc-sys` (rustls's crypto) can't build its ARM64
   code with MSVC's `cl.exe`. The workflow puts LLVM's `clang-cl` on `PATH`,
   but only while `aws-lc-sys` is in `Cargo.lock`.
-- **The AAC+ tests are skipped on Windows ARM64.** The engine's AAC+ tests
-  encode their samples with the `fdk-aac` crate, a dev-dependency. FDK's
-  header doesn't recognise MSVC's ARM64 macro and stops the build, so that
-  dev-dependency and the test module are left out on that target only. The
-  programs themselves never contain FDK.
+- **The AAC+ tests read committed test streams.** They are encoded with the
+  `fdk-aac` crate (a dev-dependency) and kept in
+  `crates/radiotrope/tests/fixtures/aac`, so Windows ARM64 runs the AAC+
+  tests too: FDK's header doesn't recognise MSVC's ARM64 macro and stops the
+  build, so that dev-dependency is left out on that target only. The
+  programs themselves never contain FDK. For the same reason the
+  comparison of Media Foundation with libfdk-aac (a DLL built in CI and
+  put next to the tests) runs on x64 only.
+- **Never import `mfplat.dll` or any `mf*.dll`.** The engine plays AAC+ with
+  Windows' own decoder and loads `mfplat.dll` from `System32` at run time
+  (`mediafoundation/sys.rs`, through `GetProcAddress`): Windows N without
+  the Media Feature Pack has no such DLLs and would not start a program that
+  imports one, not even to play MP3. So no direct `MF*` call and no crate
+  that links Media Foundation. `imports.ps1` checks the exes (the `mf*`
+  family, `evr.dll` and `msauddecmft.dll`): the engine's unit test on its
+  test exe, CI on the three debug exes in every Windows job, and `stage.ps1`
+  on the release exes. `package-windows.yml` checks that it flags
+  `System32\mfpmp.exe`, which does import Media Foundation.
 - `stage.ps1` also checks each exe's PE machine type against the architecture.
 
 To build locally (in PowerShell, from the repository root, with Inno Setup 6.3

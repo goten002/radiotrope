@@ -122,6 +122,21 @@ jobs:
             if ($out -ne "$p ${{ steps.version.outputs.version }}") { throw "unexpected: $out" }
           }
 
+      # stage.ps1's import check flags a program that imports Media
+      # Foundation: Windows' own mfpmp.exe does
+      - name: The Media Foundation import check works
+        shell: pwsh
+        run: |
+          . packaging\windows\imports.ps1
+          $known = "$env:windir\System32\mfpmp.exe"
+          if (-not (Test-Path $known)) { Write-Output "::notice::no $known to try the check on"; exit 0 }
+          try { Assert-NoMediaFoundation $known } catch {
+            # (Only the check's own failure counts, not a tool that didn't run)
+            if ("$_" -notmatch 'imports Media Foundation \(.*mfplat\.dll') { throw }
+            Write-Output "flagged, as it should be: $_"; exit 0
+          }
+          throw "the check missed $known, which imports mfplat.dll"
+
       - name: Stage and zip
         shell: pwsh
         run: packaging\windows\stage.ps1 -Target ${{ matrix.target }} -Arch ${{ matrix.arch }} -Version ${{ steps.version.outputs.version }}

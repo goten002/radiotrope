@@ -5989,6 +5989,7 @@ dependencies = [
  "symphonia-adapter-libopus",
  "sys-locale",
  "thiserror 2.0.21",
+ "windows",
 ]
 
 [[package]]

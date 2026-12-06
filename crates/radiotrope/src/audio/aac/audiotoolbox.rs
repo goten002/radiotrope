@@ -45,7 +45,7 @@ use symphonia::core::{codec_profile, support_audio_codec};
 use self::converter::{Converter, Format};
 use self::detect::{AdtsHeader, Detector};
 use self::sys::{kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2};
-use super::{open_without_audio_toolbox, AAC_SAMPLE_RATES, AOT_AAC_LC, AOT_PS, AOT_SBR};
+use super::{open_fallback, AAC_SAMPLE_RATES, AOT_AAC_LC, AOT_PS, AOT_SBR};
 
 /// Frames that may pass before the parser says what the stream is. It
 /// knows from the first frame that has an SBR payload or real audio; a
@@ -411,7 +411,7 @@ impl RegisterableAudioDecoder for AppleAac {
             Ok(decoder) => Ok(Box::new(Self(decoder))),
             Err(error) => {
                 log::warn!("AAC: not playing with AudioToolbox ({error})");
-                open_without_audio_toolbox(params, opts)
+                open_fallback(params, opts)
             }
         }
     }
