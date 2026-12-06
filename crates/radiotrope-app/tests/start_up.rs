@@ -199,3 +199,101 @@ fn the_mcp_relay_starts_the_player_with_its_start_up_options() {
     let quit = sandbox.command(&["--quit"], true).output().unwrap();
     assert_eq!(quit.status.code(), Some(0), "{quit:?}");
 }
+
+/// Whether `child` is still running after `wait`
+fn still_running(child: &mut Child, wait: Duration) -> bool {
+    wait_for(child, wait).is_none()
+}
+
+#[test]
+fn players_with_data_folders_of_their_own_run_side_by_side() {
+    let Some(wayland) = display_or_skip("data folders") else {
+        return;
+    };
+    let sandbox = Sandbox::new("data-dirs", wayland);
+    let a = sandbox.path().join("radio a");
+    let b = sandbox.path().join("radio b");
+    let dir_arg = |dir: &Path| format!("--data-dir={}", dir.display());
+    let start = |dir: &Path| {
+        sandbox
+            .command(&[&dir_arg(dir), "--renderer=software"], true)
+            .spawn()
+            .unwrap()
+    };
+    let mut player_a = start(&a);
+    let mut player_b = start(&b);
+    let log =
+        |dir: &Path| std::fs::read_to_string(dir.join("local/radiotrope.log")).unwrap_or_default();
+    assert!(
+        still_running(&mut player_a, Duration::from_secs(8)),
+        "{}",
+        log(&a)
+    );
+    assert!(
+        still_running(&mut player_b, Duration::from_secs(1)),
+        "{}",
+        log(&b)
+    );
+    // Everything is in the folders
+    for dir in [&a, &b] {
+        assert!(dir.join("local/radiotrope.log").exists(), "{dir:?}");
+        assert!(
+            dir.join("config").is_dir() || dir.join("cache").is_dir(),
+            "{dir:?}"
+        );
+    }
+    // A second start with the same folder hands over to its player
+    let again = sandbox.command(&[&dir_arg(&a)], true).output().unwrap();
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+    assert!(still_running(&mut player_a, Duration::from_millis(500)));
+
+    // --quit reaches only the player of its folder
+    let quit = sandbox
+        .command(&[&dir_arg(&a), "--quit"], true)
+        .output()
+        .unwrap();
+    assert_eq!(quit.status.code(), Some(0), "{quit:?}");
+    assert_eq!(
+        finish(player_a, Duration::from_secs(30)).and_then(|s| s.code()),
+        Some(0)
+    );
+    assert!(still_running(&mut player_b, Duration::from_secs(1)));
+    // The usual player isn't running: --quit without the option finds none,
+    // and leaves this one alone
+    let quit = sandbox.command(&["--quit"], true).output().unwrap();
+    assert_eq!(quit.status.code(), Some(0), "{quit:?}");
+    assert!(still_running(&mut player_b, Duration::from_secs(1)));
+    let quit = sandbox
+        .command(&[&dir_arg(&b), "--quit"], true)
+        .output()
+        .unwrap();
+    assert_eq!(quit.status.code(), Some(0), "{quit:?}");
+    assert_eq!(
+        finish(player_b, Duration::from_secs(30)).and_then(|s| s.code()),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_data_folder_that_cant_be_made_is_an_error() {
+    // No display needed: the player stops before it opens a window
+    let wayland = wayland_socket().unwrap_or_else(|| PathBuf::from("/nonexistent"));
+    let sandbox = Sandbox::new("bad-dir", wayland);
+    let file = sandbox.path().join("a file");
+    std::fs::write(&file, "").unwrap();
+    let inside = file.join("radio");
+    let output = sandbox
+        .command(&[&format!("--data-dir={}", inside.display())], true)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("can't use the data folder"), "{err}");
+    // The variable too: no quiet fall back to the usual folders
+    let output = sandbox
+        .command(&[], true)
+        .env("RADIOTROPE_DATA_DIR", &inside)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}

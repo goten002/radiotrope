@@ -122,7 +122,15 @@ fn main() {
     log_file::log_panics();
 
     init_logging();
-    let args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
+    let mut args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
+    // --data-dir: before anything reads a folder. Kept absolute, for the
+    // player the relay starts.
+    match radiotrope_app::data::storage::use_data_dir(args.start.data_dir.as_deref()) {
+        Ok(dir) => args.start.data_dir = dir,
+        Err(e) => start_up_failed(&e.to_string()),
+    }
+    #[cfg(windows)]
+    windows_console::log_if_unread();
     if let Some(kind) = args
         .start
         .aac_decoder
@@ -1076,11 +1084,17 @@ mod start_up_tests {
             "--aac-decoder=FDK",
             "--renderer",
             "software",
+            "--data-dir",
+            "/srv/radio test",
         ])
         .unwrap();
         assert_eq!(
             args.start.to_args(),
-            ["--aac-decoder=FDK", "--renderer=software"]
+            [
+                "--data-dir=/srv/radio test",
+                "--aac-decoder=FDK",
+                "--renderer=software"
+            ]
         );
         // Nothing to hand on: the player starts as it always did
         let plain = Args::try_parse_from(["radiotrope", "--mcp"]).unwrap();

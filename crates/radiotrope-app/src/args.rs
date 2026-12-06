@@ -104,6 +104,12 @@ pub struct StartUp {
     /// the package allow. Also: RADIOTROPE_UPDATES.
     #[arg(long, value_name = "MODE", ignore_case = true, value_parser = ["off", "notify", "self"])]
     pub updates: Option<String>,
+
+    /// Keep everything in this folder (made if missing): settings,
+    /// favorites, the cache and the log. It runs as a player of its own,
+    /// beside the usual one. Also: RADIOTROPE_DATA_DIR.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl StartUp {
@@ -111,14 +117,23 @@ impl StartUp {
     /// hands to the player it starts
     pub fn to_args(&self) -> Vec<std::ffi::OsString> {
         let mut args = Vec::new();
-        let mut add = |name: &str, value: Option<&str>| {
+        let mut add = |name: &str, value: Option<&std::ffi::OsStr>| {
             if let Some(value) = value {
-                args.push(format!("--{name}={value}").into());
+                let mut arg = std::ffi::OsString::from(format!("--{name}="));
+                arg.push(value);
+                args.push(arg);
             }
         };
-        add("aac-decoder", self.aac_decoder.as_deref());
-        add("renderer", self.renderer.as_deref());
-        add("updates", self.updates.as_deref());
+        add("data-dir", self.data_dir.as_deref().map(|d| d.as_os_str()));
+        add(
+            "aac-decoder",
+            self.aac_decoder.as_deref().map(std::ffi::OsStr::new),
+        );
+        add(
+            "renderer",
+            self.renderer.as_deref().map(std::ffi::OsStr::new),
+        );
+        add("updates", self.updates.as_deref().map(std::ffi::OsStr::new));
         args
     }
 }

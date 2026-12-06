@@ -1990,7 +1990,7 @@ fn show_agent_lines(ui: &App, app: AgentApp) {
     ui.set_agents_app(index as i32);
     crate::show_agent_lines(ui);
     // The program's own path, which differs on every machine
-    ui.set_agents_local_command(setup::local_line(app, "radiotrope").into());
+    ui.set_agents_local_command(setup::local_line(app, "radiotrope", None).into());
 }
 
 fn seed_statistics(ui: &App) {

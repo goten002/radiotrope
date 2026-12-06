@@ -55,6 +55,11 @@ pub struct Cli {
     /// Also: RADIOTROPE_AAC_DECODER.
     #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
     pub aac_decoder: Option<String>,
+
+    /// The data folder of a Radiotrope app started with --data-dir: its
+    /// favorites and settings. Also: RADIOTROPE_DATA_DIR.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl Cli {

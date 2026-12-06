@@ -53,6 +53,11 @@ const NEEDS_TERMINAL: &str =
 fn main() -> ExitCode {
     init_logging();
     let cli = Cli::parse();
+    // Before anything reads a folder
+    if let Err(error) = radiotrope_library::data::storage::use_data_dir(cli.data_dir.as_deref()) {
+        eprintln!("radiotrope-cli: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Some(kind) = cli
         .aac_decoder
         .as_deref()
