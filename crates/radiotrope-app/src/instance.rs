@@ -479,14 +479,19 @@ fn pipe_name(sid: &str, dir: &Path) -> String {
     }
 }
 
-/// FNV-1a of the path, without regard to case (Windows paths ignore it)
+/// FNV-1a of the path. On Windows and macOS without regard to case, as
+/// their file systems usually ignore it; on Linux and the BSDs `/x/Radio`
+/// and `/x/radio` are two folders, so two players.
 fn path_hash(dir: &Path) -> u64 {
-    dir.to_string_lossy()
-        .to_lowercase()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+    let text = dir.to_string_lossy();
+    let text = if cfg!(any(windows, target_os = "macos")) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    };
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Who a process runs as: its user's SID, e.g. "S-1-5-21-...-1001"
@@ -588,7 +593,11 @@ fn runtime_dir() -> io::Result<PathBuf> {
 
     // SAFETY: getuid has no preconditions and cannot fail
     let uid = unsafe { libc::getuid() };
-    let own = radiotrope_app::data::storage::data_dir_option();
+    // The folder as the file system knows it: a link to it, or `..` in
+    // the path, finds the same player
+    let own = radiotrope_app::data::storage::data_dir_option()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let own = own.as_deref();
     let temp = || std::env::temp_dir().join(temp_dir_name(uid, own));
     let dir = if cfg!(target_os = "macos") {
         let local = radiotrope_app::data::storage::local_dir().ok();
@@ -798,6 +807,12 @@ mod tests {
         assert_eq!(runtime_dir_name(Some(a)), runtime_dir_name(Some(a)));
         assert!(temp_dir_name(1000, Some(a)).starts_with("radiotrope-1000-"));
         assert_ne!(temp_dir_name(1000, Some(a)), temp_dir_name(1000, Some(b)));
+        // Case tells two folders apart where the file system does
+        let upper = Path::new("/home/anna/Radio-Test");
+        assert_eq!(
+            runtime_dir_name(Some(a)) == runtime_dir_name(Some(upper)),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
@@ -861,11 +876,13 @@ mod tests {
         assert!(portable_a.starts_with(&format!("radiotrope-{sid}-")));
         assert_ne!(portable_a, format!("radiotrope-{sid}"));
         assert_ne!(portable_a, portable_b);
-        // Windows paths ignore case
-        assert_eq!(
-            portable_a,
-            pipe_name(sid, Path::new("d:/radiotrope/DATA/local"))
-        );
+        // Windows paths ignore case (the pipe is Windows' only)
+        if cfg!(windows) {
+            assert_eq!(
+                portable_a,
+                pipe_name(sid, Path::new("d:/radiotrope/DATA/local"))
+            );
+        }
     }
 
     #[cfg(windows)]
