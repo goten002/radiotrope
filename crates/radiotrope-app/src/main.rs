@@ -228,7 +228,12 @@ fn main() {
         }
     };
 
-    // The renderer: before anything of Slint's is made
+    // View > Zoom: before any thread starts, and before the window is made
+    view_options::apply_zoom();
+
+    // The renderer: before anything of Slint's is made. After the zoom,
+    // whose variable is set while only this thread runs: picking a
+    // renderer makes Slint's event loop at once.
     let renderer = renderer::resolve(
         args.start.renderer.as_deref(),
         std::env::var(renderer::VARIABLE).ok().as_deref(),
@@ -236,9 +241,6 @@ fn main() {
     if let Err(e) = renderer::apply(&renderer) {
         start_up_failed(&window_error(&e, &renderer));
     }
-
-    // View > Zoom: before any thread starts, and before the window is made
-    view_options::apply_zoom();
 
     // Shared command channel + state
     let (cmd_tx, cmd_rx) = bounded(64);
