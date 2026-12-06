@@ -6,6 +6,8 @@
 //! - On macOS the system decodes it: AudioToolbox's AAC decoders are part
 //!   of every Mac, so AAC and AAC+ play through them with nothing to
 //!   install.
+//! - On Windows too: Media Foundation's AAC decoder is part of Windows 10
+//!   and 11, except the N and KN editions without the Media Feature Pack.
 //! - Elsewhere it takes the Fraunhofer FDK AAC library. Its licence
 //!   doesn't go with the GPL, so the program doesn't contain it: with the
 //!   `system-fdk` feature it looks for the system's `libfdk-aac` when it
@@ -16,9 +18,11 @@
 //! v2).
 //!
 //! The order on macOS is AudioToolbox, then libfdk-aac if it loads (for a
-//! stream AudioToolbox turns down), then the built-in decoder.
-//! `RADIOTROPE_AAC_DECODER` (`audiotoolbox`, `fdk` or `built-in`) picks one
-//! of those that the system has, to compare them.
+//! stream AudioToolbox turns down), then the built-in decoder. On Windows
+//! it is Media Foundation, then libfdk-aac (an `fdk-aac.dll` next to the
+//! program), then the built-in decoder. `RADIOTROPE_AAC_DECODER`
+//! (`audiotoolbox`, `mediafoundation`, `fdk` or `built-in`) picks one of
+//! those that the system has, to compare them.
 //!
 //! Without the feature there is no FDK code in the program at all.
 
@@ -26,7 +30,9 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use symphonia::core::audio::GenericAudioBufferRef;
-use symphonia::core::codecs::audio::well_known::profiles::CODEC_PROFILE_AAC_LC;
+use symphonia::core::codecs::audio::well_known::profiles::{
+    CODEC_PROFILE_AAC_HE, CODEC_PROFILE_AAC_LC,
+};
 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
 use symphonia::core::codecs::audio::{
     AudioCodecParameters, AudioDecoder, AudioDecoderOptions, FinalizeResult,
@@ -47,12 +53,16 @@ use symphonia::default::codecs::AacDecoder as SymphoniaAac;
 mod audiotoolbox;
 #[cfg(feature = "system-fdk")]
 mod fdk;
+#[cfg(windows)]
+mod mediafoundation;
 
 /// The AAC decoder in use
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AacDecoderKind {
     /// macOS's own decoders (AudioToolbox): AAC and AAC+
     AudioToolbox,
+    /// Windows' own decoder (Media Foundation): AAC and AAC+
+    MediaFoundation,
     /// The system's libfdk-aac, loaded at run time: AAC and AAC+
     FdkSystem,
     /// The decoder in the program: AAC-LC only
@@ -60,11 +70,12 @@ pub enum AacDecoderKind {
 }
 
 impl AacDecoderKind {
-    /// The name to show: "AudioToolbox (macOS)", "FDK (system)" or
-    /// "built-in AAC-LC"
+    /// The name to show: "AudioToolbox (macOS)", "Media Foundation
+    /// (Windows)", "FDK (system)" or "built-in AAC-LC"
     pub fn label(self) -> &'static str {
         match self {
             Self::AudioToolbox => "AudioToolbox (macOS)",
+            Self::MediaFoundation => "Media Foundation (Windows)",
             Self::FdkSystem => "FDK (system)",
             Self::BuiltIn => "built-in AAC-LC",
         }
@@ -80,16 +91,24 @@ impl AacDecoderKind {
     fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "audiotoolbox" => Some(Self::AudioToolbox),
+            "mediafoundation" | "mf" => Some(Self::MediaFoundation),
             "fdk" => Some(Self::FdkSystem),
             "built-in" | "builtin" => Some(Self::BuiltIn),
             _ => None,
         }
     }
 
-    /// Whether this system has the decoder. Asking about FDK loads it.
+    /// Whether this system has the decoder. Asking about FDK loads it,
+    /// and asking about Media Foundation starts it.
     pub(super) fn available(self) -> bool {
         match self {
             Self::AudioToolbox => cfg!(target_os = "macos"),
+            Self::MediaFoundation => {
+                #[cfg(windows)]
+                return mediafoundation::system().is_some();
+                #[cfg(not(windows))]
+                false
+            }
             Self::FdkSystem => {
                 #[cfg(feature = "system-fdk")]
                 return fdk::system().is_some();
@@ -101,8 +120,9 @@ impl AacDecoderKind {
     }
 
     /// The decoder to play with: `wanted` if the system has it, or else
-    /// the best one it has. On macOS that is AudioToolbox, and libfdk-aac
-    /// is not even looked for.
+    /// the best one it has. On macOS that is AudioToolbox and on Windows
+    /// Media Foundation (if it is there), and libfdk-aac is not even
+    /// looked for.
     fn choose(wanted: Option<Self>) -> Self {
         if let Some(wanted) = wanted {
             if wanted.available() {
@@ -110,7 +130,7 @@ impl AacDecoderKind {
             }
             log::warn!("AAC decoder: no {wanted} on this system");
         }
-        [Self::AudioToolbox, Self::FdkSystem]
+        [Self::AudioToolbox, Self::MediaFoundation, Self::FdkSystem]
             .into_iter()
             .find(|kind| kind.available())
             .unwrap_or(Self::BuiltIn)
@@ -128,9 +148,9 @@ const DECODER_VARIABLE: &str = "RADIOTROPE_AAC_DECODER";
 
 /// The AAC decoder this program plays AAC with.
 ///
-/// The first call finds it: AudioToolbox on macOS, or else the system's
-/// libfdk-aac if it loads (with the `system-fdk` feature), or else the
-/// built-in decoder. The answer then stays the same for as long as the
+/// The first call finds it: AudioToolbox on macOS, Media Foundation on
+/// Windows, or else the system's libfdk-aac if it loads (with the
+/// `system-fdk` feature), or else the built-in decoder. The answer then stays the same for as long as the
 /// program runs.
 pub fn aac_decoder() -> AacDecoderKind {
     static CHOSEN: OnceLock<AacDecoderKind> = OnceLock::new();
@@ -138,13 +158,19 @@ pub fn aac_decoder() -> AacDecoderKind {
         let wanted = std::env::var(DECODER_VARIABLE).ok().and_then(|name| {
             let kind = AacDecoderKind::from_name(&name);
             if kind.is_none() {
-                log::warn!("{DECODER_VARIABLE}={name}: not audiotoolbox, fdk or built-in");
+                log::warn!(
+                    "{DECODER_VARIABLE}={name}: not audiotoolbox, mediafoundation, fdk or built-in"
+                );
             }
             kind
         });
         let kind = AacDecoderKind::choose(wanted);
         // (FDK's loader says in the log what it found, and why not)
-        if kind == AacDecoderKind::AudioToolbox || wanted == Some(AacDecoderKind::BuiltIn) {
+        if matches!(
+            kind,
+            AacDecoderKind::AudioToolbox | AacDecoderKind::MediaFoundation
+        ) || wanted == Some(AacDecoderKind::BuiltIn)
+        {
             log::info!("AAC decoder: {kind}");
         }
         kind
@@ -193,6 +219,18 @@ pub(super) fn active() -> AacDecoderKind {
     aac_decoder()
 }
 
+/// Whether `decoder` decodes SBR: AAC+ plays in full with it. The
+/// decoder that plays a stream, which is not always the one chosen: a
+/// stream the system's decoder turns down goes to libfdk-aac or the
+/// built-in decoder.
+pub(super) fn decodes_sbr(decoder: &dyn AudioDecoder) -> bool {
+    decoder
+        .codec_info()
+        .profiles
+        .iter()
+        .any(|profile| profile.profile == CODEC_PROFILE_AAC_HE)
+}
+
 /// Put the AAC decoder in use into `registry`, in place of Symphonia's
 pub(super) fn register(registry: &mut CodecRegistry) {
     registry.register_audio_decoder::<BuiltInAac>();
@@ -201,16 +239,21 @@ pub(super) fn register(registry: &mut CodecRegistry) {
         AacDecoderKind::AudioToolbox => {
             registry.register_audio_decoder::<audiotoolbox::AppleAac>();
         }
+        #[cfg(windows)]
+        AacDecoderKind::MediaFoundation => {
+            registry.register_audio_decoder::<mediafoundation::MfAac>();
+        }
         #[cfg(feature = "system-fdk")]
         AacDecoderKind::FdkSystem => registry.register_audio_decoder::<fdk::FdkAac>(),
         _ => {}
     }
 }
 
-/// The decoder for a stream that AudioToolbox turned down: libfdk-aac if
-/// it loads, or else the built-in one
-#[cfg(target_os = "macos")]
-fn open_without_audio_toolbox(
+/// The decoder for a stream that the system's decoder (AudioToolbox, Media
+/// Foundation) turned down: libfdk-aac if it loads, or else the built-in
+/// one
+#[cfg(any(target_os = "macos", windows))]
+fn open_fallback(
     params: &AudioCodecParameters,
     opts: &AudioDecoderOptions,
 ) -> Result<Box<dyn AudioDecoder>> {
@@ -357,9 +400,14 @@ mod tests {
             AacDecoderKind::AudioToolbox.to_string(),
             "AudioToolbox (macOS)"
         );
+        assert_eq!(
+            AacDecoderKind::MediaFoundation.to_string(),
+            "Media Foundation (Windows)"
+        );
         assert_eq!(AacDecoderKind::FdkSystem.to_string(), "FDK (system)");
         assert_eq!(AacDecoderKind::BuiltIn.to_string(), "built-in AAC-LC");
         assert!(AacDecoderKind::AudioToolbox.decodes_he_aac());
+        assert!(AacDecoderKind::MediaFoundation.decodes_he_aac());
         assert!(AacDecoderKind::FdkSystem.decodes_he_aac());
         assert!(!AacDecoderKind::BuiltIn.decodes_he_aac());
     }
@@ -390,9 +438,48 @@ mod tests {
     }
 
     #[test]
+    fn windows_plays_aac_with_media_foundation_and_nothing_else_does() {
+        let media_foundation = AacDecoderKind::MediaFoundation;
+        if cfg!(windows) {
+            // Wherever Windows has it (not on N without the Media Feature
+            // Pack), it is the choice
+            assert_eq!(
+                AacDecoderKind::choose(None) == media_foundation,
+                media_foundation.available()
+            );
+        } else {
+            assert!(!media_foundation.available());
+            assert_ne!(AacDecoderKind::choose(None), media_foundation);
+            assert_ne!(
+                AacDecoderKind::choose(Some(media_foundation)),
+                media_foundation
+            );
+        }
+    }
+
+    /// The CI gate on Windows: a runner without Media Foundation prints
+    /// the skip, which fails the "AAC decoders (Media Foundation)" step
+    #[cfg(windows)]
+    #[test]
+    fn media_foundation_is_the_decoder_on_windows() {
+        let kind = aac_decoder();
+        if kind != AacDecoderKind::MediaFoundation {
+            eprintln!("skipped: Media Foundation is not the AAC decoder here ({kind})");
+            return;
+        }
+        assert!(AacDecoderKind::MediaFoundation.available());
+        assert_eq!(fdk_version(), None, "FDK is not loaded for a log line");
+    }
+
+    #[test]
     fn a_decoder_can_be_asked_for_by_name() {
         let named = AacDecoderKind::from_name;
         assert_eq!(named("audiotoolbox"), Some(AacDecoderKind::AudioToolbox));
+        assert_eq!(named("mf"), Some(AacDecoderKind::MediaFoundation));
+        assert_eq!(
+            named("MediaFoundation"),
+            Some(AacDecoderKind::MediaFoundation)
+        );
         assert_eq!(named("FDK"), Some(AacDecoderKind::FdkSystem));
         assert_eq!(named(" built-in "), Some(AacDecoderKind::BuiltIn));
         assert_eq!(named("builtin"), Some(AacDecoderKind::BuiltIn));
@@ -405,7 +492,11 @@ mod tests {
             AacDecoderKind::BuiltIn
         );
         let usual = AacDecoderKind::choose(None);
-        for kind in [AacDecoderKind::AudioToolbox, AacDecoderKind::FdkSystem] {
+        for kind in [
+            AacDecoderKind::AudioToolbox,
+            AacDecoderKind::MediaFoundation,
+            AacDecoderKind::FdkSystem,
+        ] {
             let chosen = AacDecoderKind::choose(Some(kind));
             assert_eq!(chosen, if kind.available() { kind } else { usual });
         }
@@ -416,8 +507,14 @@ mod tests {
     fn without_the_feature_there_is_no_fdk() {
         assert!(!AacDecoderKind::FdkSystem.available());
         assert_ne!(aac_decoder(), AacDecoderKind::FdkSystem);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert_eq!(aac_decoder(), AacDecoderKind::BuiltIn);
+        // Windows: its own decoder, or the built-in one on N editions
+        #[cfg(windows)]
+        assert!(matches!(
+            aac_decoder(),
+            AacDecoderKind::MediaFoundation | AacDecoderKind::BuiltIn
+        ));
         assert_eq!(fdk_version(), None);
     }
 
@@ -452,6 +549,17 @@ mod tests {
         assert_eq!(core_config(&[0x12, 0x10]), None);
         assert_eq!(core_config(&explicit_config(5, 2)[..2]), None);
         assert_eq!(core_config(&[]), None);
+    }
+
+    #[test]
+    fn the_decoder_that_plays_says_whether_it_decodes_sbr() {
+        let mut params = AudioCodecParameters::new();
+        params
+            .for_codec(CODEC_ID_AAC)
+            .with_sample_rate(44_100)
+            .with_extra_data(explicit_config(5, 2).into_boxed_slice());
+        let built_in = BuiltInAac::open(&params, &AudioDecoderOptions::default()).unwrap();
+        assert!(!decodes_sbr(built_in.as_ref()));
     }
 
     #[test]

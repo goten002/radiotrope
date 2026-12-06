@@ -44,6 +44,17 @@ libloading = { workspace = true, optional = true }
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 reqwest = { workspace = true, features = ["system-proxy"] }
 
+# Windows' own AAC decoder (Media Foundation). Its few plain functions are
+# loaded at run time: the programs must not import mfplat.dll (see
+# audio/aac/mediafoundation/sys.rs)
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
 [build-dependencies]
 # The `free_desktop` and `bsd` cfgs (build.rs)
 cfg_aliases = "0.2"

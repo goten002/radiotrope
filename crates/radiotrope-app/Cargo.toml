@@ -93,7 +93,7 @@ x11rb = { version = "0.14", default-features = false, optional = true }
 widestring = "1"
 # Media keys and the media card of the volume flyout (System Media
 # Transport Controls); the version Slint's and the tray's crates use
-windows = { version = "0.62", optional = true, features = [
+windows = { workspace = true, optional = true, features = [
     "Foundation",
     "Media",
     "Storage",
