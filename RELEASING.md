@@ -216,6 +216,12 @@ puts everything in place.
   environment, so the player never tells users about GitHub releases that
   their package manager installs for them (`notify` keeps the "new
   version" note without the download).
+- **Run-time options.** Nothing to set. Users without a usable OpenGL
+  start with `--renderer=software` (or `RADIOTROPE_RENDERER=software`); the
+  player says so itself when its window can't open. `--data-dir` runs a
+  second player with its own folder: a package's pre-upgrade `--quit` closes
+  only the usual one. The README's "Command line and environment" lists
+  all options and variables.
 - **The programs.** `radiotrope` (the player) and `radiotrope-cli` (the
   terminal player). Not `radiotrope-probe`: the station checker ships only
   as its own download, and `make install` leaves it out on purpose.

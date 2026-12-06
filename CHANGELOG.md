@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 ## [Unreleased]
 
 ### Added
+- Command-line options for how a start runs, each with an environment variable of the same name (the option wins): `--renderer=auto|femtovg|software` (`RADIOTROPE_RENDERER`) for computers without a usable OpenGL; `--data-dir=<DIR>` (`RADIOTROPE_DATA_DIR`) keeps everything in one folder and runs as a player of its own; `--aac-decoder` (`RADIOTROPE_AAC_DECODER`) and `--log-level` (`RADIOTROPE_LOG_LEVEL`) in all three programs; `--updates=off|notify|self` lowers the update mode for one start. `radiotrope --help` lists them as start-up options; the README has a new "Command line and environment" section. `radiotrope --mcp` passes them to the player it starts.
 - Raspberry Pi kiosk: Search Stations has the on-screen keyboard, as the Wi-Fi password has. A tap on the search field brings it up and the dialog ends above it, so the field and the first results stay in sight on an 800 x 480 or 640 x 480 screen. Search (or Enter) searches and puts it away, as do its new Hide key and a tap on the results. A tap on the text box of the country or genre list brings it up under the list too; Done there picks the first match. Desktop builds are unchanged.
 - Updates: Help > Check for Updates, and an optional daily check, tell you when a newer version is out (a dot on Help, a row in the menu and a line in About with a link to what's new; never a pop-up). The Windows install and the AppImage can download the update, check its signature and restart into it, each on your click. Packages from a package manager (AUR) and the Raspberry Pi image never check; `RADIOTROPE_UPDATES=off|notify` turns it down anywhere. A check sends nothing but the request itself.
 - `make install` for Linux (with `PREFIX` and `DESTDIR`): the programs, the launcher, icons up to 512 px, an AppStream entry for software centres, man pages, and bash, zsh and fish completions.
@@ -79,6 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Stations > Undo Favorites Import. The import dialog already shows what an import will do before it changes anything. Phones can still undo an import they sent.
 
 ### Fixed
+- Without a usable OpenGL the player exited at once with status 0 and only a log line. It now says it can't open its window and how to start it with `--renderer=software`: on stderr, in the log file, and in a message box (Windows; macOS and Linux when not started from a terminal), and exits with status 1.
+- A bad command-line option started from a shortcut showed nothing: the error is now also shown in a message box where nobody reads the terminal.
 - Editing a favorite no longer throws its logo away before the new one has arrived: with no internet the logo used to be lost, even after a simple rename.
 - A favorite keeps its logo when another of its streams is picked in Search Stations. The logo was left behind under the old stream and had to be downloaded again, so it was missing offline.
 - An agent that cancels a play request it is waiting on (or closes its network connection) is let go at once; the request used to wait out its full time, up to 30 seconds. The station keeps starting either way.

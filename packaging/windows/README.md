@@ -120,6 +120,14 @@ A portable copy uses its own lock and named pipe, so it runs as a separate
 player from an installed copy. Recordings still go to the folder chosen in
 the app (by default `Music\Radiotrope`).
 
+`--data-dir=<DIR>` (or `RADIOTROPE_DATA_DIR`) does the same from any folder,
+and wins over the portable marker.
+
+**The installer closes only the usual player.** Its `--quit` has no
+`--data-dir`, so a player started with one (or a portable copy run from the
+installed folder) keeps `radiotrope.exe` busy; the Restart Manager is the
+fallback for it.
+
 ## The installer
 
 - **Install scope:** per-user by default, with no administrator prompt. The
@@ -190,6 +198,9 @@ It can also be run by hand from the Actions tab, for a given version.
 
 - The GUI on Windows on ARM: the OpenGL renderer on Snapdragon drivers (it
   falls back to the software renderer), audio and the tray icon.
+- A computer without OpenGL 2 (the Basic Display driver in a VM): whether
+  the player says so and exits, or fails some other way. `--renderer=software`
+  is the way out either way. CI starts the player with it.
 - Upgrading over a player that is playing or recording, and the tray icon
   going away. CI starts the player (software renderer, no sound device),
   then upgrades over it. The player exits on both x64 and ARM64.

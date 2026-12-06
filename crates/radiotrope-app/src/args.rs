@@ -168,6 +168,8 @@ Examples:
   radiotrope                  Open the player
   radiotrope --mcp            Let an AI agent use the open player
   radiotrope --quit           Close the open player
+  radiotrope --renderer=software
+                              If the window doesn't open (no usable OpenGL)
 
 Environment:
   RUST_LOG=radiotrope=debug   More log output; send it to a file with 2>log.txt
