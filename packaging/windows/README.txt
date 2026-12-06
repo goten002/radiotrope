@@ -56,8 +56,8 @@ AAC+ (HE-AAC) stations
 
 AAC+ stations play in full with Windows' own decoder (Media Foundation),
 with nothing to install. On Windows N, add Microsoft's free Media Feature
-Pack (Settings > Apps > Optional features, then restart); without it AAC+
-stations play at AAC-LC quality.
+Pack (Optional features in Settings, under System or Apps; then restart);
+without it AAC+ stations play at AAC-LC quality.
 
 Windows' decoder puts out at most 48 kHz, in mono or stereo: other streams
 go to the next decoder. As a second choice (Windows N without the pack,

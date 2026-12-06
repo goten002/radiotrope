@@ -185,7 +185,7 @@ through the system's own decoder (AudioToolbox on macOS, Media Foundation on
 Windows 10 and 11). Windows N and KN editions have no Media Foundation until
 you add Microsoft's free
 [Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-n-8622b390-4ce6-43c9-9b42-549e5328e407)
-(Settings > Apps > Optional features, then restart).
+(Optional features in Settings, under System or Apps; then restart).
 
 On **Linux** Radiotrope uses the Fraunhofer FDK AAC library when the system
 has it: the library is not part of Radiotrope, which looks for it when it
@@ -225,10 +225,14 @@ log says `AAC decoder: AudioToolbox (macOS)`,
 `AAC decoder: FDK (system), libfdk-aac decoder <version>`, or
 `AAC decoder: built-in AAC-LC` and why. On Windows without Media Foundation
 it first says `AAC decoder: no Media Foundation on this Windows (an N
-edition? Install the Media Feature Pack: Settings > Apps > Optional
-features)`. To compare the decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`,
-`=mediafoundation` (or `=mf`), `=fdk` or `=built-in` picks one that the
-system has.
+edition? Install the Media Feature Pack: Optional features in Settings,
+under System or Apps)`. When a stream goes to the next decoder, the log says
+why (`AAC: Media Foundation failed on 8 packets in a row: going on with
+libfdk-aac`), and the first time also which decoder that is:
+`AAC decoder, second choice: FDK (system), libfdk-aac decoder <version>` or
+`AAC decoder, second choice: built-in AAC-LC` and why. To compare the
+decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`, `=mediafoundation` (or
+`=mf`), `=fdk` or `=built-in` picks one that the system has.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,
@@ -305,9 +309,8 @@ built.
 ### macOS (experimental)
 
 macOS 12 Monterey and newer, on Apple Silicon and Intel: one universal
-download. Radiotrope builds and runs on macOS, but the Mac version is still
-being finished: full AAC+ and the media keys are not done yet, and it has
-had little testing on real Macs.
+download. Radiotrope builds and runs on macOS, with full AAC+ and the media
+keys, but the Mac version has had little testing on real Macs.
 
 | Download | What it is |
 |----------|------------|

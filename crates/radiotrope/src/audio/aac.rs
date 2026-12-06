@@ -146,6 +146,17 @@ impl fmt::Display for AacDecoderKind {
 /// The variable that picks the decoder, to compare them
 const DECODER_VARIABLE: &str = "RADIOTROPE_AAC_DECODER";
 
+/// The decoder chosen, once it is
+static CHOSEN: OnceLock<AacDecoderKind> = OnceLock::new();
+
+/// Whether the decoder is chosen already. libfdk-aac loaded after that is
+/// not the choice: it is for a stream the system's own decoder hands over,
+/// and its loader says so in the log.
+#[cfg(feature = "system-fdk")]
+fn is_chosen() -> bool {
+    CHOSEN.get().is_some()
+}
+
 /// The AAC decoder this program plays AAC with.
 ///
 /// The first call finds it: AudioToolbox on macOS, Media Foundation on
@@ -153,7 +164,6 @@ const DECODER_VARIABLE: &str = "RADIOTROPE_AAC_DECODER";
 /// `system-fdk` feature), or else the built-in decoder. The answer then
 /// stays the same for as long as the program runs.
 pub fn aac_decoder() -> AacDecoderKind {
-    static CHOSEN: OnceLock<AacDecoderKind> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
         let wanted = std::env::var(DECODER_VARIABLE).ok().and_then(|name| {
             let kind = AacDecoderKind::from_name(&name);

@@ -280,21 +280,28 @@ fn adts_config(params: &AudioCodecParameters) -> Option<Vec<u8>> {
 }
 
 /// The system's libfdk-aac, if there is one that decodes HE-AAC. Looked
-/// for once: the first call loads it.
+/// for once: the first call loads it, and says in the log what it found.
+/// Loaded after the decoder was chosen, it is the second choice (for a
+/// stream AudioToolbox or Media Foundation hands over), and the log says
+/// that, not that the program's decoder changed.
 pub(super) fn system() -> Option<&'static Fdk> {
     static SYSTEM: OnceLock<Option<Fdk>> = OnceLock::new();
     SYSTEM
-        .get_or_init(|| match Fdk::load() {
-            Ok(fdk) => {
-                log::info!(
-                    "AAC decoder: FDK (system), libfdk-aac decoder {}",
-                    fdk.version
-                );
-                Some(fdk)
-            }
-            Err(error) => {
-                log::info!("AAC decoder: built-in AAC-LC ({error})");
-                None
+        .get_or_init(|| {
+            let what = if super::is_chosen() {
+                "AAC decoder, second choice"
+            } else {
+                "AAC decoder"
+            };
+            match Fdk::load() {
+                Ok(fdk) => {
+                    log::info!("{what}: FDK (system), libfdk-aac decoder {}", fdk.version);
+                    Some(fdk)
+                }
+                Err(error) => {
+                    log::info!("{what}: built-in AAC-LC ({error})");
+                    None
+                }
             }
         })
         .as_ref()
