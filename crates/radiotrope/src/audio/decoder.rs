@@ -2491,12 +2491,20 @@ mod tests {
                         "{name}: {freq} Hz is {m} with Media Foundation, {f} with FDK"
                     );
                 }
-                let secs = |samples: &[f32]| samples.len() as f32 / out_rate as f32;
+                // The same length, less the last frame, which Media
+                // Foundation holds back and is never asked for (PROBE R6):
+                // 128 ms at 8 kHz
+                let frame = if object_type == AudioObjectType::Mpeg4LowComplexity {
+                    1024
+                } else {
+                    2048
+                };
+                let short = fdk.len().checked_sub(mf.len());
                 assert!(
-                    (secs(&mf) - secs(&fdk)).abs() < 0.1,
-                    "{name}: {} s and {} s",
-                    secs(&mf),
-                    secs(&fdk)
+                    short.is_some_and(|short| short <= frame),
+                    "{name}: {} frames with Media Foundation, {} with FDK",
+                    mf.len(),
+                    fdk.len()
                 );
                 // Plain AAC: the same samples, give or take rounding
                 if object_type == AudioObjectType::Mpeg4LowComplexity {
