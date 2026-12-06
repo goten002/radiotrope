@@ -75,7 +75,8 @@ pub fn codec_type_to_name(codec: AudioCodecId) -> String {
 const AOT_USAC: u32 = 42;
 
 /// Whether an AAC stream is AAC+ (HE-AAC v1 or v2), given the rate its
-/// first frame decoded at.
+/// first frame decoded at, and whether the decoder that plays it decodes
+/// SBR (`decodes_sbr`).
 ///
 /// AAC+ codes the audio at half the rate, and SBR rebuilds the top half,
 /// so FDK puts out twice the rate the stream declares. ADTS (ICY, HLS TS)
@@ -83,13 +84,13 @@ const AOT_USAC: u32 = 42;
 /// AudioSpecificConfig, or names SBR there outright. The rare single-rate
 /// SBR, which keeps the rate, reads as plain AAC, and so does USAC.
 ///
-/// The name says what plays: without libfdk-aac only the AAC-LC core of
-/// an AAC+ stream does, at the rate it declares, and that is plain AAC.
-fn is_aac_plus(params: &AudioCodecParameters, decoded_rate: u32) -> bool {
+/// The name says what plays: without a decoder for AAC+ only the AAC-LC
+/// core of an AAC+ stream does, at the rate it declares, and that is plain
+/// AAC. That is the decoder of this stream, not the one the program
+/// chose: a stream the system's decoder turns down goes to another.
+fn is_aac_plus(params: &AudioCodecParameters, decoded_rate: u32, decodes_sbr: bool) -> bool {
     let core_rate = match params.extra_data.as_deref().and_then(audio_specific_config) {
-        Some((AOT_SBR | AOT_PS, core)) => {
-            return aac::active().decodes_he_aac() || decoded_rate > core
-        }
+        Some((AOT_SBR | AOT_PS, core)) => return decodes_sbr || decoded_rate > core,
         Some((AOT_USAC, _)) => return false,
         Some((_, rate)) => Some(rate),
         None => params.sample_rate,
@@ -379,7 +380,11 @@ impl SymphoniaSource {
         self.named_at_rate = self.sample_rate;
         let mut name = codec_type_to_name(self.codec_params.codec);
         if self.codec_params.codec == CODEC_ID_AAC
-            && is_aac_plus(&self.codec_params, self.sample_rate)
+            && is_aac_plus(
+                &self.codec_params,
+                self.sample_rate,
+                aac::decodes_sbr(self.decoder.as_ref()),
+            )
         {
             name = "AAC+".to_string();
         }
@@ -1634,17 +1639,63 @@ mod tests {
 
     // --- AAC and AAC+ ---
 
-    // The samples are encoded with FDK, which doesn't build with MSVC for
-    // ARM64 (see Cargo.toml)
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
     mod aac_plus {
         use super::*;
-        use fdk_aac::enc::{
-            AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport,
-        };
         use symphonia::core::codecs::audio::AudioCodecParameters;
 
+        /// The AAC profiles the test streams are encoded in
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum AudioObjectType {
+            Mpeg4LowComplexity,
+            Mpeg4HeAac,
+            Mpeg4HeAacV2,
+        }
+
+        /// Every test stream, as (profile, bit rate, rate, stereo). Each is
+        /// a file in `tests/fixtures/aac`, so that every system decodes the
+        /// same bytes, Windows ARM64 too, where FDK's encoder doesn't build.
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        const FIXTURES: &[(AudioObjectType, u32, u32, bool)] = &[
+            (AudioObjectType::Mpeg4LowComplexity, 128_000, 44_100, true),
+            (AudioObjectType::Mpeg4LowComplexity, 128_000, 48_000, true),
+            (AudioObjectType::Mpeg4LowComplexity, 64_000, 32_000, false),
+            (AudioObjectType::Mpeg4LowComplexity, 64_000, 22_050, true),
+            (AudioObjectType::Mpeg4LowComplexity, 32_000, 22_050, false),
+            (AudioObjectType::Mpeg4LowComplexity, 32_000, 16_000, false),
+            (AudioObjectType::Mpeg4LowComplexity, 16_000, 8_000, false),
+            (AudioObjectType::Mpeg4LowComplexity, 128_000, 96_000, true),
+            (AudioObjectType::Mpeg4HeAac, 64_000, 44_100, true),
+            (AudioObjectType::Mpeg4HeAac, 32_000, 44_100, false),
+            (AudioObjectType::Mpeg4HeAac, 48_000, 48_000, true),
+            (AudioObjectType::Mpeg4HeAac, 32_000, 32_000, true),
+            (AudioObjectType::Mpeg4HeAac, 64_000, 96_000, true),
+            (AudioObjectType::Mpeg4HeAacV2, 32_000, 44_100, true),
+        ];
+
+        /// The file a test stream is kept in
+        fn fixture_name(
+            object_type: AudioObjectType,
+            bit_rate: u32,
+            rate: u32,
+            stereo: bool,
+        ) -> String {
+            let profile = match object_type {
+                AudioObjectType::Mpeg4LowComplexity => "lc",
+                AudioObjectType::Mpeg4HeAac => "he",
+                AudioObjectType::Mpeg4HeAacV2 => "hev2",
+            };
+            let channels = if stereo { "stereo" } else { "mono" };
+            format!("{profile}-{}k-{rate}-{channels}.aac", bit_rate / 1000)
+        }
+
+        fn fixture_path(name: &str) -> std::path::PathBuf {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/aac")
+                .join(name)
+        }
+
         /// Stereo test audio: tones across the band, different left and right
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         fn music(rate: u32, secs: f32) -> Vec<i16> {
             (0..(rate as f32 * secs) as usize)
                 .flat_map(|i| {
@@ -1660,7 +1711,28 @@ mod tests {
         /// Test audio encoded by FDK as ADTS, the way ICY stations and HLS
         /// TS segments send AAC. Like them, it signals SBR and PS only
         /// inside the frames: every ADTS header says AAC-LC.
+        ///
+        /// Read from its file in `tests/fixtures/aac`. A stream with no
+        /// file is a failure that names the file: see `FIXTURES`.
         fn adts(object_type: AudioObjectType, bit_rate: u32, rate: u32, stereo: bool) -> Vec<u8> {
+            let name = fixture_name(object_type, bit_rate, rate, stereo);
+            std::fs::read(fixture_path(&name)).unwrap_or_else(|error| {
+                panic!("tests/fixtures/aac/{name}: {error} (add it to FIXTURES and run write_aac_fixtures)")
+            })
+        }
+
+        /// The test audio, encoded by the `fdk-aac` crate. Not on Windows
+        /// ARM64: FDK doesn't build with MSVC there (see Cargo.toml).
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        fn encode(object_type: AudioObjectType, bit_rate: u32, rate: u32, stereo: bool) -> Vec<u8> {
+            use fdk_aac::enc::{BitRate, ChannelMode, Encoder, EncoderParams, Transport};
+            let object_type = match object_type {
+                AudioObjectType::Mpeg4LowComplexity => {
+                    fdk_aac::enc::AudioObjectType::Mpeg4LowComplexity
+                }
+                AudioObjectType::Mpeg4HeAac => fdk_aac::enc::AudioObjectType::Mpeg4HeAac,
+                AudioObjectType::Mpeg4HeAacV2 => fdk_aac::enc::AudioObjectType::Mpeg4HeAacV2,
+            };
             let encoder = Encoder::new(EncoderParams {
                 bit_rate: BitRate::Cbr(bit_rate),
                 sample_rate: rate,
@@ -1689,6 +1761,38 @@ mod tests {
             stream
         }
 
+        /// Writes the files of `FIXTURES`:
+        /// `cargo test -p radiotrope write_aac_fixtures -- --ignored`
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        #[test]
+        #[ignore = "writes the test streams into tests/fixtures/aac"]
+        fn write_aac_fixtures() {
+            for &(object_type, bit_rate, rate, stereo) in FIXTURES {
+                let path = fixture_path(&fixture_name(object_type, bit_rate, rate, stereo));
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, encode(object_type, bit_rate, rate, stereo)).unwrap();
+            }
+        }
+
+        /// The files are what the encoder makes: the tests on a system
+        /// without the encoder decode the same streams. On Linux, where
+        /// the files are written: the test audio is made with `sin`, which
+        /// is not the same to the last bit on every system (on macOS the
+        /// encoder's output differs), and one system is enough to tell
+        /// that the files are up to date.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_fixtures_are_what_the_encoder_makes() {
+            for &(object_type, bit_rate, rate, stereo) in FIXTURES {
+                let name = fixture_name(object_type, bit_rate, rate, stereo);
+                assert!(
+                    adts(object_type, bit_rate, rate, stereo)
+                        == encode(object_type, bit_rate, rate, stereo),
+                    "{name} is not what the encoder makes: run write_aac_fixtures"
+                );
+            }
+        }
+
         /// `stream` from its `n`-th ADTS frame on, as when tuning in to a
         /// station that is already playing
         fn from_frame(stream: &[u8], n: usize) -> Vec<u8> {
@@ -1709,12 +1813,15 @@ mod tests {
         }
 
         /// Whether AAC+ plays in full here: on macOS always (AudioToolbox),
-        /// elsewhere if the system has a libfdk-aac with HE-AAC. The tests
-        /// that need it pass without it, saying so.
+        /// on Windows with Media Foundation, elsewhere if the system has a
+        /// libfdk-aac with HE-AAC. The tests that need it pass without it,
+        /// saying so (and CI fails on that where it must run).
         fn he_aac_plays() -> bool {
             let plays = aac::aac_decoder().decodes_he_aac();
             if !plays {
-                eprintln!("skipped: no AAC+ decoder (no libfdk-aac with HE-AAC on this system)");
+                eprintln!(
+                    "skipped: no AAC+ decoder (no Media Foundation or libfdk-aac with HE-AAC on this system)"
+                );
             }
             plays
         }
@@ -2107,13 +2214,35 @@ mod tests {
                 eprintln!("skipped: AudioToolbox is not the decoder in use");
                 return;
             }
+            // A mono core with SBR plays on two channels, as with FDK: it
+            // could be HE-AAC v2
+            plays_the_tones_of_each_profile(2);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn media_foundation_plays_the_tones_of_each_profile() {
+            if aac::active() != aac::AacDecoderKind::MediaFoundation {
+                eprintln!("skipped: Media Foundation is not the decoder in use");
+                return;
+            }
+            plays_the_tones_of_each_profile(MF_MONO_AAC_PLUS_CHANNELS);
+        }
+
+        /// The channels Media Foundation plays a mono core with SBR on
+        #[cfg(windows)]
+        const MF_MONO_AAC_PLUS_CHANNELS: u16 = 2;
+
+        /// The system's own decoder (AudioToolbox, Media Foundation) plays
+        /// the tones of the test audio in each profile. A mono core with
+        /// SBR plays on `mono_plus` channels.
+        #[cfg(any(target_os = "macos", windows))]
+        fn plays_the_tones_of_each_profile(mono_plus: u16) {
             // (profile, bit rate, stereo in, channels out, stereo out)
             for (object_type, bit_rate, stereo, channels, wide) in [
                 (AudioObjectType::Mpeg4LowComplexity, 128_000, true, 2, true),
                 (AudioObjectType::Mpeg4HeAac, 64_000, true, 2, true),
-                // A mono core with SBR plays on two channels, as with FDK:
-                // it could be HE-AAC v2
-                (AudioObjectType::Mpeg4HeAac, 32_000, false, 2, false),
+                (AudioObjectType::Mpeg4HeAac, 32_000, false, mono_plus, false),
                 (AudioObjectType::Mpeg4HeAacV2, 32_000, true, 2, true),
             ] {
                 let stream = adts(object_type, bit_rate, 44_100, stereo);
@@ -2125,12 +2254,16 @@ mod tests {
                     "{object_type:?}"
                 );
                 let samples: Vec<f32> = source.collect();
-                let (left, right): (Vec<f32>, Vec<f32>) = samples
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&[l, r]| (l, r))
-                    .unzip();
+                let (left, right): (Vec<f32>, Vec<f32>) = if channels == 1 {
+                    (samples.clone(), samples)
+                } else {
+                    samples
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[l, r]| (l, r))
+                        .unzip()
+                };
                 for side in [&left, &right] {
                     assert!(tone(side, 44_100, 220.0) > 0.05, "{object_type:?}");
                     assert!(tone(side, 44_100, 1760.0) > 0.05, "{object_type:?}");
@@ -2153,6 +2286,21 @@ mod tests {
                 eprintln!("skipped: AudioToolbox is not the decoder in use");
                 return;
             }
+            follows_a_stream_that_turns_into_aac_plus();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn media_foundation_follows_a_stream_that_turns_into_aac_plus() {
+            if aac::active() != aac::AacDecoderKind::MediaFoundation {
+                eprintln!("skipped: Media Foundation is not the decoder in use");
+                return;
+            }
+            follows_a_stream_that_turns_into_aac_plus();
+        }
+
+        #[cfg(any(target_os = "macos", windows))]
+        fn follows_a_stream_that_turns_into_aac_plus() {
             // Both declare 22.05 kHz stereo in their headers: plain AAC
             // for a while, then HE-AAC that plays at 44.1 kHz (an HLS
             // stream can do that on one track)
@@ -2282,9 +2430,7 @@ mod tests {
         fn without_the_library_a_track_that_declares_he_aac_is_plain_aac() {
             // MP4 naming SBR outright: only the core plays, at its own rate
             let track = mp4_track(Some(44_100), Some(config(5, 7)));
-            aac::with_built_in_only(|| {
-                assert!(!is_aac_plus(&track, 22_050));
-            });
+            assert!(!is_aac_plus(&track, 22_050, false));
         }
 
         #[test]
@@ -2331,6 +2477,60 @@ mod tests {
             ));
             assert_eq!(info.codec_name, "AAC");
             assert_eq!((info.sample_rate, info.channels), (22_050, 1));
+        }
+
+        #[test]
+        fn plain_aac_at_22_khz_stays_plain_aac() {
+            // A decoder that put plain AAC out at twice its rate (as some
+            // do for low rates) would make it look like AAC+
+            let source = SymphoniaSource::new_with_hint(
+                Cursor::new(adts(
+                    AudioObjectType::Mpeg4LowComplexity,
+                    64_000,
+                    22_050,
+                    true,
+                )),
+                Some("aac"),
+            )
+            .unwrap();
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(
+                (source.sample_rate().get(), source.channels().get()),
+                (22_050, 2)
+            );
+            let slot = source.error_slot();
+            let (secs, peak) = played(source);
+            assert!((1.4..1.7).contains(&secs), "{secs} s");
+            assert!(peak > 0.2, "peak {peak}");
+            assert_eq!(*slot.lock().unwrap(), None);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_stream_media_foundation_turns_down_is_not_called_aac_plus() {
+            use aac::AacDecoderKind::{FdkSystem, MediaFoundation};
+            if aac::active() != MediaFoundation {
+                eprintln!("skipped: Media Foundation is not the decoder in use");
+                return;
+            }
+            // fMP4 that names SBR over a 48 kHz core: 96 kHz out, more than
+            // Windows' decoder plays. It goes to the next decoder.
+            let stream = adts(AudioObjectType::Mpeg4HeAac, 64_000, 96_000, true);
+            let parts = fmp4(&stream, 5, 96_000, 10, 0);
+            let source =
+                SymphoniaSource::new_with_hint(Cursor::new(parts.concat()), Some("mp4")).unwrap();
+            if FdkSystem.available() {
+                // libfdk-aac plays it in full: that is AAC+
+                assert_eq!(source.codec_name(), "AAC+");
+                return;
+            }
+            // The built-in decoder plays its core: plain AAC, at 48 kHz
+            assert_eq!(source.codec_name(), "AAC");
+            assert_eq!(source.sample_rate().get(), 48_000);
+            let slot = source.error_slot();
+            let (secs, _) = played(source);
+            assert!((1.4..1.7).contains(&secs), "{secs} s");
+            assert_eq!(*slot.lock().unwrap(), None);
         }
 
         #[test]
@@ -2445,7 +2645,19 @@ mod tests {
             // rates say. The sample entry often gives the output rate.
             for object_type in [5, 29] {
                 let track = mp4_track(Some(44_100), Some(config(object_type, 7)));
-                assert!(is_aac_plus(&track, 44_100), "object type {object_type}");
+                assert!(
+                    is_aac_plus(&track, 44_100, true),
+                    "object type {object_type}"
+                );
+                assert!(
+                    is_aac_plus(&track, 44_100, false),
+                    "object type {object_type}"
+                );
+                // A decoder with SBR at a single rate keeps the rate
+                assert!(
+                    is_aac_plus(&track, 22_050, true),
+                    "object type {object_type}"
+                );
             }
         }
 
@@ -2454,9 +2666,9 @@ mod tests {
             // Implicit signalling: the config has AAC-LC at the core rate,
             // while the sample entry may already say 44100
             let he_aac = mp4_track(Some(44_100), Some(config(2, 7)));
-            assert!(is_aac_plus(&he_aac, 44_100));
+            assert!(is_aac_plus(&he_aac, 44_100, true));
             let plain = mp4_track(Some(44_100), Some(config(2, 4)));
-            assert!(!is_aac_plus(&plain, 44_100));
+            assert!(!is_aac_plus(&plain, 44_100, true));
         }
 
         #[test]
@@ -2468,7 +2680,7 @@ mod tests {
             assert_eq!(audio_specific_config(config), Some((42, 24_000)));
             // USAC (xHE-AAC) shows as plain AAC, whatever rate it plays at
             let track = mp4_track(Some(48_000), Some(Box::from(config)));
-            assert!(!is_aac_plus(&track, 48_000));
+            assert!(!is_aac_plus(&track, 48_000, true));
         }
 
         #[test]
@@ -2513,10 +2725,10 @@ mod tests {
         #[test]
         fn a_broken_config_falls_back_to_the_track_rate() {
             let track = mp4_track(Some(22_050), Some(Box::new([0x12])));
-            assert!(is_aac_plus(&track, 44_100));
-            assert!(!is_aac_plus(&track, 22_050));
+            assert!(is_aac_plus(&track, 44_100, true));
+            assert!(!is_aac_plus(&track, 22_050, true));
             let unknown = mp4_track(None, None);
-            assert!(!is_aac_plus(&unknown, 44_100));
+            assert!(!is_aac_plus(&unknown, 44_100, true));
         }
     }
 

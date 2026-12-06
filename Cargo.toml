@@ -65,6 +65,10 @@ clap_complete = "4.5"
 # Utilities
 # Opening the system's libfdk-aac at run time
 libloading = "0.8"
+# Windows' APIs: Media Foundation (the engine) and the media keys (the
+# app). The version Slint's and the tray's crates use. Each crate turns on
+# the features it needs.
+windows = "0.62"
 thiserror = "2.0"
 # The engine reports through the log facade; each program picks a logger
 log = "0.4"

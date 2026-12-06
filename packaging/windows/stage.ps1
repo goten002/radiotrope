@@ -5,8 +5,9 @@
 .DESCRIPTION
   Copies the two programs from target\<Target>\release, the licences and
   README.txt into <OutDir>\stage\<Arch>\Radiotrope, checks that each exe is
-  built for <Arch> and links the C runtime statically (it must run on a PC
-  without the Visual C++ Redistributable), and writes
+  built for <Arch>, links the C runtime statically (it must run on a PC
+  without the Visual C++ Redistributable) and doesn't import Media
+  Foundation (it must start on Windows N), and writes
   <OutDir>\radiotrope-<Version>-windows-<Arch>.zip.
 
   The portable marker is NOT put in the zip: it runs in normal mode until
@@ -57,23 +58,8 @@ function Get-PeMachine([string] $Path) {
     return [BitConverter]::ToUInt16($bytes, $pe + 4)
 }
 
-# A tool that lists a PE file's imported DLLs: llvm-readobj (both runner
-# images have LLVM), or dumpbin from Visual Studio
-function Get-Imports([string] $Path) {
-    $readobj = (Get-Command llvm-readobj -ErrorAction SilentlyContinue).Source
-    if (-not $readobj -and (Test-Path "$env:ProgramFiles\LLVM\bin\llvm-readobj.exe")) {
-        $readobj = "$env:ProgramFiles\LLVM\bin\llvm-readobj.exe"
-    }
-    if ($readobj) {
-        return (& $readobj --coff-imports $Path | Select-String '^\s*Name:\s*(\S+\.dll)' |
-                ForEach-Object { $_.Matches[0].Groups[1].Value })
-    }
-    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-    $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Host*\*\dumpbin.exe' | Select-Object -First 1
-    if (-not $dumpbin) { throw 'Neither llvm-readobj nor dumpbin was found' }
-    return (& $dumpbin /dependents $Path | Select-String '^\s+(\S+\.dll)\s*$' |
-            ForEach-Object { $_.Matches[0].Groups[1].Value })
-}
+# Get-Imports and Assert-NoMediaFoundation
+. (Join-Path $PSScriptRoot 'imports.ps1')
 
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
@@ -94,6 +80,7 @@ foreach ($p in $programs) {
     }
     $fdk = $imports | Where-Object { $_ -match 'fdk' }
     if ($fdk) { throw "$p.exe links FDK AAC ($fdk); it must only load it at run time" }
+    Assert-NoMediaFoundation $exe $imports
     Copy-Item $exe $stage
 }
 

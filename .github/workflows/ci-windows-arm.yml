@@ -8,7 +8,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # aac-win: integration branch for AAC-WIN; remove when merged
+    branches: [main, aac-win]
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,6 +59,28 @@ jobs:
             sed 's/\x1b\[[0-9;]*[mK]//g' test.log | grep -E "^test .* FAILED$|panicked at|^error" | head -20 | sed 's/^/::error::/'
             exit 1
           fi
+      # AAC and AAC+ through Windows' own decoder (Media Foundation): every
+      # AAC test must run here. A skip means the runner has no Media
+      # Foundation, or it wasn't chosen, and fails the step.
+      - name: AAC decoders (Media Foundation)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p radiotrope aac -- --nocapture 2>&1 | tee aac.log
+          if grep -q -e "skipped: no AAC+ decoder" -e "skipped: Media Foundation" aac.log; then
+            grep -e "skipped:" aac.log | sort -u | sed 's/^/::error::/'
+            exit 1
+          fi
+          # And the test that says so ran: the filter above found the tests
+          if ! grep -q "tested: the AAC decoder is Media Foundation (Windows)" aac.log; then
+            echo "::error::the Media Foundation tests did not run"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: aac-log-windows-arm64
+          path: aac.log
       - name: Programs start
         shell: bash
         run: |
@@ -65,3 +88,8 @@ jobs:
           for p in radiotrope radiotrope-cli radiotrope-probe; do
             target/debug/$p.exe --version
           done
+      # The programs load Media Foundation at run time: one that imports it
+      # would not start on Windows N without the Media Feature Pack
+      - name: Programs don't import Media Foundation
+        shell: pwsh
+        run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe, target\debug\radiotrope-probe.exe
