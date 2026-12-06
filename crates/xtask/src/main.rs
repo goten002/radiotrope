@@ -174,7 +174,8 @@ mod tests {
                 );
             }
         }
-        assert!(found >= 3, "the options were not found");
+        // The app has all five, the terminal player three, the checker two
+        assert_eq!(found, 10, "an option with a variable is missing");
     }
 
     #[test]

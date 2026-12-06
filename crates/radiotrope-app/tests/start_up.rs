@@ -3,9 +3,11 @@
 //!
 //! These need a Wayland display (`WAYLAND_DISPLAY`): hiding OpenGL there
 //! is easy (`__EGL_VENDOR_LIBRARY_DIRS=/nonexistent`), and on X11 Slint
-//! falls back to software drawing by itself. CI runs them under a
-//! headless Weston. Without a display they are skipped, unless
-//! `RADIOTROPE_REQUIRE_WAYLAND` is set.
+//! falls back to software drawing by itself. They open real windows, so
+//! they run only when `RADIOTROPE_START_UP_TESTS` is set (and then fail
+//! without a display): CI runs them under a headless Weston. Locally, e.g.
+//! `RADIOTROPE_START_UP_TESTS=1 cargo test -p radiotrope-app --test start_up`
+//! in a Wayland session.
 
 #![cfg(all(target_os = "linux", feature = "desktop"))]
 
@@ -26,16 +28,18 @@ fn wayland_socket() -> Option<PathBuf> {
     socket.exists().then_some(socket)
 }
 
-/// The display, or `None` to skip (a panic when it is required)
+/// The display, or `None` to skip: when the tests aren't asked for. Asked
+/// for without a display, they fail.
 fn display_or_skip(test: &str) -> Option<PathBuf> {
-    let socket = wayland_socket();
-    if socket.is_none() {
-        assert!(
-            std::env::var_os("RADIOTROPE_REQUIRE_WAYLAND").is_none(),
-            "{test}: no Wayland display, and RADIOTROPE_REQUIRE_WAYLAND is set"
-        );
-        eprintln!("{test}: skipped, no Wayland display");
+    if std::env::var_os("RADIOTROPE_START_UP_TESTS").is_none() {
+        eprintln!("{test}: skipped, RADIOTROPE_START_UP_TESTS is not set");
+        return None;
     }
+    let socket = wayland_socket();
+    assert!(
+        socket.is_some(),
+        "{test}: no Wayland display, and RADIOTROPE_START_UP_TESTS is set"
+    );
     socket
 }
 
@@ -192,6 +196,12 @@ fn the_mcp_relay_starts_the_player_with_its_start_up_options() {
     drop(relay.stdin.take());
     let status = finish(relay, Duration::from_secs(30));
     assert!(status.is_some(), "the relay did not exit");
+    // The player runs on its own: wait for its line, then a little longer
+    // for a window that fails
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !sandbox.log().contains("Renderer: software (--renderer)") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
     std::thread::sleep(Duration::from_secs(2));
     let log = sandbox.log();
     assert!(log.contains("Renderer: software (--renderer)"), "{log}");
