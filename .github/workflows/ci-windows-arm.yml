@@ -93,3 +93,8 @@ jobs:
       - name: Programs don't import Media Foundation
         shell: pwsh
         run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe, target\debug\radiotrope-probe.exe
+      # Media Foundation is compared with libfdk-aac on x64 only (ci.yml):
+      # FDK's header doesn't know MSVC's ARM64 macro, so it isn't built here
+      - name: AAC decoders (libfdk-aac, compared)
+        shell: bash
+        run: echo "::notice::the FDK comparison runs on Windows x64 only (FDK isn't built for ARM64 with MSVC)"

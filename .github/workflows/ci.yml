@@ -344,6 +344,49 @@ jobs:
       - name: Programs don't import Media Foundation
         shell: pwsh
         run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe, target\debug\radiotrope-probe.exe
+      # The same tests with libfdk-aac in Media Foundation's place, and the
+      # two compared (media_foundation_and_fdk_play_the_same). The library
+      # is built from the same tarball as the Linux "AAC decoders" job, and
+      # put next to the test exe, where the loader looks (test only; nothing
+      # of it is shipped). It is taken away after, so the cache never brings
+      # it into the Media Foundation step above.
+      - name: AAC decoders (libfdk-aac, compared)
+        shell: bash
+        run: |
+          set -euo pipefail
+          fdk="$RUNNER_TEMP/fdk-aac"
+          mkdir -p "$fdk/src"
+          curl -fsSL --retry 3 -o "$fdk/fdk-aac.tar.gz" https://github.com/mstorsjo/fdk-aac/archive/refs/tags/v2.0.3.tar.gz
+          echo "e25671cd96b10bad896aa42ab91a695a9e573395262baed4e4a2ff178d6a3a78  $fdk/fdk-aac.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$fdk/fdk-aac.tar.gz" -C "$fdk/src" --strip-components=1
+          cmake -S "$fdk/src" -B "$fdk/build" -DBUILD_SHARED_LIBS=ON -DBUILD_PROGRAMS=OFF
+          cmake --build "$fdk/build" --config Release --parallel
+          dll=$(find "$fdk/build" -name '*fdk-aac*.dll' | head -1)
+          test -n "$dll" || { echo "::error::no fdk-aac DLL was built"; exit 1; }
+          cargo test -p radiotrope --no-run
+          cp "$dll" target/debug/deps/fdk-aac.dll
+          RADIOTROPE_AAC_DECODER=fdk cargo test -p radiotrope aac -- --nocapture 2>&1 | tee aac-fdk.log
+          # The library was found and played every AAC+ test...
+          if grep -q -e "skipped: no libfdk-aac" -e "skipped: no AAC+ decoder" aac-fdk.log; then
+            grep -e "skipped:" aac-fdk.log | sort -u | sed 's/^/::error::/'
+            exit 1
+          fi
+          # ...and the comparison ran
+          if ! grep -q "tested: Media Foundation and FDK play the same" aac-fdk.log; then
+            echo "::error::Media Foundation and FDK were not compared"
+            exit 1
+          fi
+          grep "compared:" aac-fdk.log | sed 's/^/::notice::/'
+      - name: Take libfdk-aac away
+        if: always()
+        shell: bash
+        run: rm -f target/debug/deps/fdk-aac.dll
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: aac-fdk-log-windows
+          path: aac-fdk.log
+          if-no-files-found: warn
 
   # The release packaging's scripts and recipes: shellcheck, the PKGBUILDs'
   # .SRCINFO, the Flatpak manifest. (The packages themselves are built and

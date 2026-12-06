@@ -70,7 +70,9 @@ to find an earlier install for upgrades and uninstall.
   `crates/radiotrope/tests/fixtures/aac`, so Windows ARM64 runs the AAC+
   tests too: FDK's header doesn't recognise MSVC's ARM64 macro and stops the
   build, so that dev-dependency is left out on that target only. The
-  programs themselves never contain FDK.
+  programs themselves never contain FDK. For the same reason the
+  comparison of Media Foundation with libfdk-aac (a DLL built in CI and
+  put next to the tests) runs on x64 only.
 - **No import of Media Foundation.** The engine plays AAC+ with Windows' own
   decoder and loads `mfplat.dll` at run time: Windows N without the Media
   Feature Pack has no such DLL and would not start a program that imports
