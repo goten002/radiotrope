@@ -774,26 +774,19 @@ mod tests {
     #[test]
     fn the_argument_beats_the_variable() {
         use std::ffi::OsStr;
-        let here = std::env::current_dir().unwrap();
         let pick = |arg: Option<&str>, var: Option<&str>| {
             pick_data_dir(arg.map(Path::new), var.map(OsStr::new)).unwrap()
         };
-        assert_eq!(
-            pick(Some("/radio/a"), Some("/radio/b")),
-            Some(PathBuf::from("/radio/a"))
-        );
-        assert_eq!(
-            pick(None, Some("/radio/b")),
-            Some(PathBuf::from("/radio/b"))
-        );
+        // Made absolute: on Windows "/radio/a" gets the drive
+        let abs = |path: &str| Some(std::path::absolute(path).unwrap());
+        assert_eq!(pick(Some("/radio/a"), Some("/radio/b")), abs("/radio/a"));
+        assert_eq!(pick(None, Some("/radio/b")), abs("/radio/b"));
         assert_eq!(pick(None, None), None);
         // Empty means unset
         assert_eq!(pick(None, Some("")), None);
-        assert_eq!(
-            pick(Some(""), Some("/radio/b")),
-            Some(PathBuf::from("/radio/b"))
-        );
-        // A relative folder is made absolute
+        assert_eq!(pick(Some(""), Some("/radio/b")), abs("/radio/b"));
+        // A relative folder is made absolute, in the working folder
+        let here = std::env::current_dir().unwrap();
         assert_eq!(pick(Some("radio"), None), Some(here.join("radio")));
     }
 
