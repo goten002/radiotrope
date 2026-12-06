@@ -1864,7 +1864,8 @@ mod tests {
         /// The best lag is the one with the least difference, not the most
         /// correlation: the test audio repeats every 0.1 s, so at 32 kHz
         /// and below two lags a period apart are both in reach, and they
-        /// correlate alike. Only at the true one are the samples the same.
+        /// correlate alike. Only at the true one are the samples the same
+        /// (by correlation, 8 kHz came out at 11 dB for 84).
         #[cfg(any(windows, feature = "system-fdk"))]
         fn aligned_snr(reference: &[f32], other: &[f32]) -> (isize, f32) {
             const MOST_LAG: isize = 2048;
@@ -2441,21 +2442,15 @@ mod tests {
         /// The least signal-to-noise ratio of plain AAC from two decoders,
         /// lined up: both follow the same standard, so what is left is
         /// rounding. Against libfdk-aac that is the rounding of its 16-bit
-        /// samples, about 84 dB under this test audio, the same for Media
-        /// Foundation and the built-in decoder. 60 dB leaves room for
-        /// another build of either, and still hears a click a frame at a
-        /// thirtieth of the audio's level.
+        /// samples, about 84 dB under this test audio at every rate, the
+        /// same for Media Foundation and the built-in decoder. 60 dB
+        /// leaves room for another build of either, and still hears a
+        /// click a frame at a thirtieth of the audio's level.
         ///
-        /// At 32 kHz and above only. Below, the decoders differ far more
-        /// (8 kHz against libfdk-aac: about 11 dB; most likely bands the
-        /// encoder left to be filled with noise, which no two decoders
-        /// make alike), so the ratio is only printed there.
+        /// (libfdk-aac's audio comes a frame and its limiter's 15 ms later
+        /// than the others': the lags printed, 1685 samples at 44.1 kHz.)
         #[cfg(any(windows, feature = "system-fdk"))]
         const SAME_AAC_SNR_DB: f32 = 60.0;
-
-        /// The lowest rate [`SAME_AAC_SNR_DB`] is asked for from
-        #[cfg(windows)]
-        const SAME_AAC_FROM_RATE: u32 = 32_000;
 
         /// The first channel of plain AAC (a test stream) played by `kind`
         #[cfg(any(windows, feature = "system-fdk"))]
@@ -2550,9 +2545,7 @@ mod tests {
                 if object_type == AudioObjectType::Mpeg4LowComplexity {
                     let (lag, snr) = aligned_snr(&fdk, &mf);
                     eprintln!("compared: {name}: lag {lag}, {snr:.1} dB");
-                    if rate >= SAME_AAC_FROM_RATE {
-                        assert!(snr > SAME_AAC_SNR_DB, "{name}: {snr:.1} dB at lag {lag}");
-                    }
+                    assert!(snr > SAME_AAC_SNR_DB, "{name}: {snr:.1} dB at lag {lag}");
                 }
             }
             eprintln!("tested: Media Foundation and FDK play the same");
@@ -2569,7 +2562,12 @@ mod tests {
                 eprintln!("skipped: no libfdk-aac with HE-AAC on this system");
                 return;
             }
-            for (bit_rate, rate, stereo) in [(128_000, 44_100, true), (64_000, 32_000, false)] {
+            for (bit_rate, rate, stereo) in [
+                (128_000, 44_100, true),
+                (64_000, 32_000, false),
+                (64_000, 22_050, true),
+                (16_000, 8_000, false),
+            ] {
                 let (lag, snr) = aligned_snr(
                     &plain_aac_with(FdkSystem, bit_rate, rate, stereo),
                     &plain_aac_with(BuiltIn, bit_rate, rate, stereo),
@@ -2610,10 +2608,8 @@ mod tests {
                 assert!(mf != built_in, "{rate} Hz: one decoder played both");
                 let (lag, snr) = aligned_snr(&built_in, &mf);
                 eprintln!("compared: {rate} Hz, Media Foundation with the built-in decoder: lag {lag}, {snr:.1} dB");
-                if rate >= SAME_AAC_FROM_RATE {
-                    assert_eq!(lag, 0, "{rate} Hz: {snr:.1} dB");
-                    assert!(snr > SAME_AAC_SNR_DB, "{rate} Hz: {snr:.1} dB");
-                }
+                assert_eq!(lag, 0, "{rate} Hz: {snr:.1} dB");
+                assert!(snr > SAME_AAC_SNR_DB, "{rate} Hz: {snr:.1} dB");
             }
         }
 
