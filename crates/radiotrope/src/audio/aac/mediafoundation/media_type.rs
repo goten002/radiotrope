@@ -21,6 +21,14 @@ pub(crate) struct Format {
     pub channels: u32,
 }
 
+impl Format {
+    /// Whether it is a format the engine is handed: a rate, on one or two
+    /// channels
+    pub(super) fn plays(&self) -> bool {
+        self.rate > 0 && (1..=2).contains(&self.channels)
+    }
+}
+
 /// `MF_MT_USER_DATA` for AAC: the part of `HEAACWAVEINFO` after its
 /// `WAVEFORMATEX` (12 bytes, little-endian), then the AudioSpecificConfig
 pub(super) fn user_data(payload: u16, profile_level: u16, config: &[u8]) -> Vec<u8> {
@@ -101,7 +109,7 @@ pub(super) fn offered(mft: &IMFTransform) -> Vec<(IMFMediaType, Option<Format>)>
 pub(super) fn pick_output(mft: &IMFTransform) -> Option<(IMFMediaType, Format)> {
     offered(mft).into_iter().find_map(|(media_type, format)| {
         format
-            .filter(|format| (1..=2).contains(&format.channels))
+            .filter(Format::plays)
             .map(|format| (media_type, format))
     })
 }

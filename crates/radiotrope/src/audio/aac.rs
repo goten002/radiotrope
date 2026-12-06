@@ -150,8 +150,8 @@ const DECODER_VARIABLE: &str = "RADIOTROPE_AAC_DECODER";
 ///
 /// The first call finds it: AudioToolbox on macOS, Media Foundation on
 /// Windows, or else the system's libfdk-aac if it loads (with the
-/// `system-fdk` feature), or else the built-in decoder. The answer then stays the same for as long as the
-/// program runs.
+/// `system-fdk` feature), or else the built-in decoder. The answer then
+/// stays the same for as long as the program runs.
 pub fn aac_decoder() -> AacDecoderKind {
     static CHOSEN: OnceLock<AacDecoderKind> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
@@ -458,7 +458,9 @@ mod tests {
     }
 
     /// The CI gate on Windows: a runner without Media Foundation prints
-    /// the skip, which fails the "AAC decoders (Media Foundation)" step
+    /// the skip, which fails the "AAC decoders (Media Foundation)" step.
+    /// The step also looks for the line printed at the end, so it fails
+    /// if this test did not run at all.
     #[cfg(windows)]
     #[test]
     fn media_foundation_is_the_decoder_on_windows() {
@@ -469,6 +471,7 @@ mod tests {
         }
         assert!(AacDecoderKind::MediaFoundation.available());
         assert_eq!(fdk_version(), None, "FDK is not loaded for a log line");
+        eprintln!("tested: the AAC decoder is {kind}");
     }
 
     #[test]

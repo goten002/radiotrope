@@ -130,7 +130,11 @@ jobs:
           . packaging\windows\imports.ps1
           $known = "$env:windir\System32\mfpmp.exe"
           if (-not (Test-Path $known)) { Write-Output "::notice::no $known to try the check on"; exit 0 }
-          try { Assert-NoMediaFoundation $known } catch { Write-Output "flagged, as it should be: $_"; exit 0 }
+          try { Assert-NoMediaFoundation $known } catch {
+            # (Only the check's own failure counts, not a tool that didn't run)
+            if ("$_" -notmatch 'imports Media Foundation \(.*mfplat\.dll') { throw }
+            Write-Output "flagged, as it should be: $_"; exit 0
+          }
           throw "the check missed $known, which imports mfplat.dll"
 
       - name: Stage and zip

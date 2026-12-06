@@ -3,6 +3,7 @@
 
 use std::mem::ManuallyDrop;
 
+use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Media::MediaFoundation::{
     CMSAACDecMFT, IMFMediaType, IMFSample, IMFTransform, MFSampleExtension_Discontinuity,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -21,6 +22,10 @@ use super::sys::Mf;
 /// Output types changed in a row before the decoder counts as broken
 /// (Firefox stops at 100 too)
 const MAX_TYPE_CHANGES: u32 = 100;
+
+/// Output samples taken for one input before the decoder counts as
+/// broken: it gives one, and a few after a change of its output
+const MAX_OUTPUTS: u32 = 64;
 
 /// The most bytes one output sample can hold: 2048 frames (with SBR) on
 /// up to 8 channels of 32-bit float, twice over
@@ -45,8 +50,6 @@ pub(crate) struct Transform {
     duration: i64,
     /// The next input sample follows a jump in the stream
     discontinuity: bool,
-    /// The length (100 ns units) and frames of the last output sample
-    pub(crate) last_output: (i64, usize),
 }
 
 // SAFETY: Media Foundation's objects are free-threaded: they live in the
@@ -55,7 +58,8 @@ pub(crate) struct Transform {
 // thread at a time (`&mut self`), and may move from the thread that made
 // it to the one that decodes. `new` turns down a thread in an STA.
 unsafe impl Send for Transform {}
-// SAFETY: as above; `&self` gives no access to the decoder
+// SAFETY: as above. Only `&mut self` methods reach the decoder (`format`
+// reads a field), and the decoder is thread-safe by itself.
 unsafe impl Sync for Transform {}
 
 impl Transform {
@@ -118,7 +122,6 @@ impl Transform {
             time: 0,
             duration: 1024 * UNITS / i64::from(rate),
             discontinuity: false,
-            last_output: (0, 0),
         })
     }
 
@@ -129,6 +132,9 @@ impl Transform {
 
     /// Hands the decoder one access unit
     pub(crate) fn push(&mut self, data: &[u8]) -> Result<(), Error> {
+        if data.is_empty() {
+            return Err("an empty access unit".to_string());
+        }
         let sample = self
             .input_sample(data)
             .map_err(|error| format!("input sample: {error}"))?;
@@ -146,13 +152,20 @@ impl Transform {
 
     fn input_sample(&mut self, data: &[u8]) -> windows::core::Result<IMFSample> {
         let buffer = self.mf.memory_buffer(data.len() as u32)?;
-        // SAFETY: the buffer holds at least `data.len()` bytes, locked
-        // while they are copied in
+        // SAFETY: the buffer holds at least `data.len()` bytes (its
+        // `capacity`), locked while they are copied in
         unsafe {
             let mut at = std::ptr::null_mut();
-            buffer.Lock(&mut at, None, None)?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len());
+            let mut capacity = 0;
+            buffer.Lock(&mut at, Some(&mut capacity), None)?;
+            let fits = !at.is_null() && capacity as usize >= data.len();
+            if fits {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len());
+            }
             buffer.Unlock()?;
+            if !fits {
+                return Err(E_UNEXPECTED.into());
+            }
             buffer.SetCurrentLength(data.len() as u32)?;
         }
         let sample = self.mf.sample()?;
@@ -175,7 +188,9 @@ impl Transform {
     /// word (Firefox has seen it).
     pub(crate) fn pull(&mut self, mut each: impl FnMut(Format, &[f32])) -> Result<(), Error> {
         let mut changes = 0;
-        loop {
+        // (Bounded: a decoder that never asks for more input must not hold
+        // the decode thread for good)
+        for _ in 0..MAX_OUTPUTS + MAX_TYPE_CHANGES {
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
                 pSample: ManuallyDrop::new(self.output.clone()),
@@ -203,10 +218,6 @@ impl Transform {
                     self.format = self.current_format()?;
                     let pcm =
                         read_float(&sample).map_err(|error| format!("output sample: {error}"))?;
-                    let frames = pcm.len() / self.format.channels as usize;
-                    // SAFETY: a plain call
-                    let duration = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
-                    self.last_output = (duration, frames);
                     each(self.format, &pcm);
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
@@ -220,14 +231,19 @@ impl Transform {
                 Err(error) => return Err(format!("ProcessOutput: {error}")),
             }
         }
+        Err("the decoder keeps putting out audio for one input".to_string())
     }
 
-    /// The format of the output type set now
-    fn current_format(&self) -> Result<Format, Error> {
+    /// The format of the output type set now: float on one or two
+    /// channels, as `pick_output` asked for. Anything else is an error:
+    /// the samples could not be laid out.
+    fn current_format(&mut self) -> Result<Format, Error> {
         // SAFETY: a plain call
         let current = unsafe { self.mft.GetOutputCurrentType(0) }
             .map_err(|error| format!("GetOutputCurrentType: {error}"))?;
-        media_type::float_format(&current).ok_or_else(|| "the output is not float".to_string())
+        media_type::float_format(&current)
+            .filter(Format::plays)
+            .ok_or_else(|| "the output is not float on 1 or 2 channels".to_string())
     }
 
     /// Drops what the decoder holds: a jump in the stream, or an error.
@@ -259,13 +275,17 @@ fn read_float(sample: &IMFSample) -> windows::core::Result<Vec<f32>> {
         let mut at = std::ptr::null_mut();
         let mut length = 0;
         buffer.Lock(&mut at, None, Some(&mut length))?;
-        let bytes = std::slice::from_raw_parts(at, length as usize);
-        let pcm = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_ne_bytes(b))
-            .collect();
+        // (An empty buffer may come with no address: not a slice)
+        let pcm = if at.is_null() || length == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(at, length as usize)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_ne_bytes(b))
+                .collect()
+        };
         buffer.Unlock()?;
         Ok(pcm)
     }

@@ -208,9 +208,13 @@ pub(super) mod imports {
 mod tests {
     use super::*;
 
-    /// DLLs that only Windows with Media Foundation has
-    const MEDIA_FOUNDATION: [&str; 4] =
-        ["mfplat.dll", "mfreadwrite.dll", "mf.dll", "msauddecmft.dll"];
+    /// Whether `dll` (lower case) is one that only Windows with Media
+    /// Foundation has: `mfplat.dll`, `mf.dll`, `mfreadwrite.dll` and the
+    /// rest of the `mf*` family, the renderer and the decoder itself. As
+    /// `packaging/windows/imports.ps1` has it.
+    fn is_media_foundation(dll: &str) -> bool {
+        dll.starts_with("mf") || dll == "evr.dll" || dll == "msauddecmft.dll"
+    }
 
     #[test]
     fn the_program_does_not_import_media_foundation() {
@@ -218,11 +222,24 @@ mod tests {
         let names = imports::of(&exe).expect("the test program's imports");
         // The reader works: every Windows program imports kernel32
         assert!(names.iter().any(|name| name == "kernel32.dll"), "{names:?}");
-        for dll in MEDIA_FOUNDATION {
-            assert!(
-                !names.iter().any(|name| name == dll),
-                "the program imports {dll}: Windows N without the Media Feature Pack would not start it"
-            );
+        let found: Vec<_> = names
+            .iter()
+            .filter(|dll| is_media_foundation(dll))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "the program imports {found:?}: Windows N without the Media Feature Pack would not start it"
+        );
+    }
+
+    #[test]
+    fn media_foundations_dlls_are_told_from_the_others() {
+        for dll in ["mfplat.dll", "mf.dll", "mfreadwrite.dll", "mfcore.dll"] {
+            assert!(is_media_foundation(dll), "{dll}");
+        }
+        assert!(is_media_foundation("evr.dll") && is_media_foundation("msauddecmft.dll"));
+        for dll in ["kernel32.dll", "ole32.dll", "combase.dll", "winmm.dll"] {
+            assert!(!is_media_foundation(dll), "{dll}");
         }
     }
 
@@ -239,6 +256,7 @@ mod tests {
         };
         let names = imports::of(&exe).expect("mfpmp.exe's imports");
         assert!(names.iter().any(|name| name == "mfplat.dll"), "{names:?}");
+        assert!(names.iter().any(|name| is_media_foundation(name)));
     }
 
     #[test]

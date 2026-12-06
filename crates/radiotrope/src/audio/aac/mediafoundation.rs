@@ -61,6 +61,11 @@ const SYNC_EXTENSION: u32 = 0x2B7;
 /// The frames a decode can give: a few output samples of 2048
 const MAX_FRAMES: usize = 4 * 2048;
 
+/// The most trims kept for audio that hasn't come out. The decoder holds
+/// one packet; one it drops without an error leaves its trim behind, and
+/// a stream of those must not grow the list for good.
+const MAX_TRIMS: usize = 16;
+
 /// What a track declares: its AAC-LC core
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Declared {
@@ -115,7 +120,7 @@ impl Declared {
         let mut bits = BitReaderLtr::new(config);
         let mut read = |width| bits.read_bits_leq32(width).map_err(|_| SHORT);
         let object_type = read(5)?;
-        // (An explicit 24-bit rate, index 15, is turned down by the caller)
+        // (Index 15 says a 24-bit rate follows: not one of AAC's own)
         let rate_index = read(4)?;
         if rate_index == 15 {
             return Err("an explicit rate");
@@ -167,23 +172,37 @@ impl Declared {
 /// it: the first call finds out, and says in the log why not
 pub(super) fn system() -> Option<&'static Mf> {
     static SYSTEM: OnceLock<Option<&'static Mf>> = OnceLock::new();
-    *SYSTEM.get_or_init(|| {
-        let found = sys::media_foundation().ok_or_else(|| "no Media Foundation".to_string());
-        // A decoder for plain AAC: the one thing every stream needs
-        let found =
-            found.and_then(|mf| Transform::new(mf, 44_100, 2, &lc_config(44_100, 2)).map(|_| mf));
-        match found {
-            Ok(mf) => Some(mf),
-            Err(error) => {
-                log::debug!("Media Foundation: {error}");
-                log::info!(
-                    "AAC decoder: no Media Foundation on this Windows (an N edition? \
+    *SYSTEM.get_or_init(|| match find() {
+        Ok(mf) => Some(mf),
+        Err(error) => {
+            log::debug!("Media Foundation: {error}");
+            log::info!(
+                "AAC decoder: no Media Foundation on this Windows (an N edition? \
                      Install the Media Feature Pack: Settings > Apps > Optional features)"
-                );
-                None
-            }
+            );
+            None
         }
     })
+}
+
+/// Starts Media Foundation and makes a decoder for plain AAC, the one
+/// thing every stream needs.
+///
+/// On a thread of its own: the answer is kept for as long as the program
+/// runs, so it must not depend on the thread that asks first. One in a
+/// single-threaded apartment (the UI's) gets no decoder, and would turn
+/// Media Foundation off for every stream.
+fn find() -> std::result::Result<&'static Mf, String> {
+    let find = || {
+        let mf = sys::media_foundation().ok_or("no Media Foundation")?;
+        Transform::new(mf, 44_100, 2, &lc_config(44_100, 2)).map(|_| mf)
+    };
+    std::thread::Builder::new()
+        .name("media-foundation".to_string())
+        .spawn(find)
+        .map_err(|error| format!("no thread to start it on: {error}"))?
+        .join()
+        .map_err(|_| "starting it panicked".to_string())?
 }
 
 /// One stream decoded by Windows' AAC decoder
@@ -221,6 +240,14 @@ impl MfDecoder {
             _ => CHANNEL_LAYOUT_STEREO,
         };
         AudioSpec::new(format.rate, channels)
+    }
+
+    /// Keeps the trim of a packet handed in, for when its audio comes out
+    fn expect(trims: &mut VecDeque<(usize, usize)>, trim: (usize, usize)) {
+        trims.push_back(trim);
+        if trims.len() > MAX_TRIMS {
+            trims.pop_front();
+        }
     }
 
     /// Adds one output sample to `pcm`, less the trim of its packet. A
@@ -280,10 +307,11 @@ impl AudioDecoder for MfDecoder {
         if let Err(error) = self.transform.push(packet.data) {
             return self.failed(&error);
         }
-        self.trims.push_back((
+        let trim = (
             packet.trim_start.get() as usize,
             packet.trim_end.get() as usize,
-        ));
+        );
+        Self::expect(&mut self.trims, trim);
         self.pcm.clear();
         self.pcm_format = None;
         let (trims, pcm, pcm_format) = (&mut self.trims, &mut self.pcm, &mut self.pcm_format);
@@ -544,6 +572,12 @@ mod tests {
         };
         MfDecoder::take(&mut trims, &mut pcm, &mut format, doubled, &samples[..4]);
         assert_eq!((pcm.len(), format), (4, Some(doubled)));
+        // Packets whose audio never comes out leave only a few trims
+        for n in 0..100 {
+            MfDecoder::expect(&mut trims, (n, 0));
+        }
+        assert_eq!(trims.len(), MAX_TRIMS);
+        assert_eq!(trims.back(), Some(&(99, 0)));
     }
 
     // --- with Windows' decoder ---
@@ -663,6 +697,61 @@ mod tests {
         .unwrap();
         assert_eq!(spec.rate(), 44_100);
         assert!(frames > 44_100, "{frames} frames");
+    }
+
+    #[test]
+    fn the_trims_kept_stay_in_step_with_the_decoder() {
+        let Some(mut decoder) = open(&adts_track(44_100, true)) else {
+            return;
+        };
+        let units = access_units("lc-128k-44100-stereo.aac");
+        play(&mut decoder, &units);
+        // One packet held by the decoder, one trim kept for it
+        assert_eq!(decoder.trims.len(), 1);
+        // And never more than the few it can hold, however long it plays
+        // and whatever it drops (the stream again, from its start)
+        for _ in 0..3 {
+            for unit in &units {
+                let packet = PacketRef::new(0, 0u32.into(), 1024u32.into(), unit);
+                let _ = decoder.decode_ref(&packet);
+                assert!(decoder.trims.len() <= MAX_TRIMS);
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_packet_is_an_error_and_the_decoder_goes_on() {
+        let Some(mut decoder) = open(&adts_track(44_100, true)) else {
+            return;
+        };
+        let packet = PacketRef::new(0, 0u32.into(), 1024u32.into(), &[]);
+        assert!(decoder.decode_ref(&packet).is_err());
+        let (frames, _) = play(&mut decoder, &access_units("lc-128k-44100-stereo.aac"));
+        assert!(frames > 44_100, "{frames} frames");
+    }
+
+    #[test]
+    fn media_foundation_is_found_from_a_single_threaded_apartment_too() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        if system().is_none() {
+            eprintln!("skipped: Media Foundation is not on this system");
+            return;
+        }
+        // The first to ask may be the UI's thread: the answer is the same
+        let found = std::thread::spawn(|| {
+            // SAFETY: this thread's own apartment, left before it ends
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let found = find().map(|_| ());
+                CoUninitialize();
+                found
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(found, Ok(()));
     }
 
     #[test]

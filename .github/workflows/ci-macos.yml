@@ -10,7 +10,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main, 'polish/**']
+    # aac-win: integration branch for AAC-WIN; remove when merged
+    branches: [main, 'polish/**', aac-win]
   workflow_dispatch:
 
 env:

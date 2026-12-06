@@ -16,8 +16,10 @@
 param([string[]] $Exe = @())
 $ErrorActionPreference = 'Stop'
 
-# The DLLs that only Windows with Media Foundation has
-$MediaFoundationDlls = '^(mfplat|mfreadwrite|mf|msauddecmft)\.dll$'
+# The DLLs that only Windows with Media Foundation has: mfplat.dll, mf.dll,
+# mfreadwrite.dll and the rest of the mf* family, the renderer and the
+# decoder itself (as the engine's own test has it, in mediafoundation/sys.rs)
+$MediaFoundationDlls = '^(mf[a-z0-9]*|evr|msauddecmft)\.dll$'
 
 # A tool that lists a PE file's imported DLLs: llvm-readobj (both runner
 # images have LLVM), or dumpbin from Visual Studio
@@ -38,8 +40,12 @@ function Get-Imports([string] $Path) {
             ForEach-Object { $_.Matches[0].Groups[1].Value })
 }
 
-# Fails if the program at $Path imports a Media Foundation DLL
+# Fails if the program at $Path imports a Media Foundation DLL. No imports
+# at all is a failure too: every program has some, so the tool didn't read
+# the file, and the check would pass on nothing.
 function Assert-NoMediaFoundation([string] $Path, [string[]] $Imports = (Get-Imports $Path)) {
+    if (-not (Test-Path -LiteralPath $Path)) { throw "$Path is missing" }
+    if (-not $Imports) { throw "No imports were read from $Path" }
     $mf = @($Imports | Where-Object { $_ -match $MediaFoundationDlls })
     if ($mf) {
         throw "$(Split-Path -Leaf $Path) imports Media Foundation ($($mf -join ', ')): it must load it at run time, or Windows N won't start it"
