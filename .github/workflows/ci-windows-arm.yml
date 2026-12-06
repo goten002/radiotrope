@@ -8,8 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    # aac-win: integration branch for AAC-WIN; remove when merged
-    branches: [main, aac-win]
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
