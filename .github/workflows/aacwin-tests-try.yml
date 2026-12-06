@@ -109,6 +109,11 @@ jobs:
             echo "::error::Media Foundation and FDK were not compared"
             exit 1
           fi
+          # ...and Media Foundation that keeps failing hands over to it
+          if ! grep -q "tested: Media Foundation hands over to the libfdk-aac decoder" aac-fdk.log; then
+            echo "::error::the hand-over to libfdk-aac was not tested"
+            exit 1
+          fi
           grep "compared:" aac-fdk.log | sed 's/^/::notice::/'
       - name: Take libfdk-aac away
         if: always()

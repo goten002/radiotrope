@@ -2687,37 +2687,6 @@ mod tests {
             }
         }
 
-        /// An HE-AAC stream whose ADTS headers say 48 kHz (a 48 kHz core,
-        /// 96 kHz out) can't be told from plain AAC at open, so it reaches
-        /// Media Foundation. Microsoft's page says the decoder stops at
-        /// 48 kHz; the Windows of the CI runners plays it in full (PROBE
-        /// R20). If this fails on some Windows, such a stream needs the
-        /// mid-stream hand-over.
-        #[cfg(windows)]
-        #[test]
-        fn aac_plus_at_96_khz_that_looks_like_plain_aac_plays() {
-            use aac::AacDecoderKind::MediaFoundation;
-            if !MediaFoundation.available() {
-                eprintln!("skipped: Media Foundation is not on this system");
-                return;
-            }
-            let stream = adts(AudioObjectType::Mpeg4HeAac, 64_000, 96_000, true);
-            let mut source = open_with(MediaFoundation, stream);
-            let slot = source.error_slot();
-            let stats = source.decoder_stats();
-            let samples = source.by_ref().collect::<Vec<f32>>();
-            assert_eq!(*slot.lock().unwrap(), None);
-            assert_eq!(stats.snapshot().1, 0);
-            assert_eq!(
-                (source.sample_rate().get(), source.channels().get()),
-                (96_000, 2)
-            );
-            assert_eq!(source.codec_name(), "AAC+");
-            let secs = samples.len() as f32 / (96_000.0 * 2.0);
-            assert!((1.2..1.7).contains(&secs), "{secs} s");
-            assert!(tone(&first_channel(&samples, 2), 96_000, 220.0) > 0.05);
-        }
-
         /// HE-AAC v1 with a mono core plays on two channels, the same on
         /// both (PROBE R5, as libfdk-aac and AudioToolbox do), from ADTS
         /// and from fMP4 that names SBR. Plain AAC in mono stays mono.
