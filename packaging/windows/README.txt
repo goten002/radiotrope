@@ -62,6 +62,7 @@ without it AAC+ stations play at AAC-LC quality.
 Windows' decoder puts out at most 48 kHz, in mono or stereo: other streams
 go to the next decoder. As a second choice (Windows N without the pack,
 streams above 48 kHz, or to prefer it with RADIOTROPE_AAC_DECODER=fdk), put
-an fdk-aac.dll (or libfdk-aac-2.dll) built for this architecture next to
+an fdk-aac.dll (or libfdk-aac.dll, libfdk-aac-2.dll) built for the same
+architecture as Radiotrope (x64 or ARM64) next to
 radiotrope.exe. Radiotrope does not ship one; see "AAC+ stations" in the
 README on GitHub.

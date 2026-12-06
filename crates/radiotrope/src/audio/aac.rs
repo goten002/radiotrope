@@ -175,16 +175,28 @@ pub fn aac_decoder() -> AacDecoderKind {
             kind
         });
         let kind = AacDecoderKind::choose(wanted);
-        // (FDK's loader says in the log what it found, and why not)
-        if matches!(
-            kind,
-            AacDecoderKind::AudioToolbox | AacDecoderKind::MediaFoundation
-        ) || wanted == Some(AacDecoderKind::BuiltIn)
-        {
-            log::info!("AAC decoder: {kind}");
+        match kind {
+            // FDK's loader said so when it loaded
+            AacDecoderKind::FdkSystem => {}
+            AacDecoderKind::BuiltIn if wanted != Some(AacDecoderKind::BuiltIn) => {
+                match builtin_reason() {
+                    Some(reason) => log::info!("AAC decoder: {kind} ({reason})"),
+                    None => log::info!("AAC decoder: {kind}"),
+                }
+            }
+            _ => log::info!("AAC decoder: {kind}"),
         }
         kind
     })
+}
+
+/// Why the built-in decoder plays when it wasn't asked for: libfdk-aac
+/// did not load
+fn builtin_reason() -> Option<&'static str> {
+    #[cfg(feature = "system-fdk")]
+    return fdk::not_loaded();
+    #[cfg(not(feature = "system-fdk"))]
+    None
 }
 
 /// The system library's version (FDK's AAC decoder module, such as

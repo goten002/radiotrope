@@ -279,32 +279,48 @@ fn adts_config(params: &AudioCodecParameters) -> Option<Vec<u8>> {
     Some(lc_config(rate, channels))
 }
 
+/// The system's libfdk-aac, or why there is none, looked for once
+fn loaded() -> &'static std::result::Result<Fdk, String> {
+    static SYSTEM: OnceLock<std::result::Result<Fdk, String>> = OnceLock::new();
+    SYSTEM.get_or_init(|| {
+        let second = super::is_chosen();
+        let result = Fdk::load().map_err(|error| error.to_string());
+        match (&result, second) {
+            (Ok(fdk), false) => {
+                log::info!(
+                    "AAC decoder: FDK (system), libfdk-aac decoder {}",
+                    fdk.version
+                );
+            }
+            (Ok(fdk), true) => log::info!(
+                "AAC decoder, second choice: FDK (system), libfdk-aac decoder {}",
+                fdk.version
+            ),
+            // The built-in decoder takes the stream AudioToolbox or Media
+            // Foundation handed over
+            (Err(error), true) => {
+                log::info!("AAC decoder, second choice: built-in AAC-LC ({error})")
+            }
+            // Not the choice yet: what is chosen instead says so itself
+            // (`aac_decoder`), with this reason if it is the built-in one
+            (Err(error), false) => log::debug!("libfdk-aac not loaded: {error}"),
+        }
+        result
+    })
+}
+
 /// The system's libfdk-aac, if there is one that decodes HE-AAC. Looked
 /// for once: the first call loads it, and says in the log what it found.
 /// Loaded after the decoder was chosen, it is the second choice (for a
 /// stream AudioToolbox or Media Foundation hands over), and the log says
 /// that, not that the program's decoder changed.
 pub(super) fn system() -> Option<&'static Fdk> {
-    static SYSTEM: OnceLock<Option<Fdk>> = OnceLock::new();
-    SYSTEM
-        .get_or_init(|| {
-            let what = if super::is_chosen() {
-                "AAC decoder, second choice"
-            } else {
-                "AAC decoder"
-            };
-            match Fdk::load() {
-                Ok(fdk) => {
-                    log::info!("{what}: FDK (system), libfdk-aac decoder {}", fdk.version);
-                    Some(fdk)
-                }
-                Err(error) => {
-                    log::info!("{what}: built-in AAC-LC ({error})");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    loaded().as_ref().ok()
+}
+
+/// Why the system's libfdk-aac is not used, if it isn't
+pub(super) fn not_loaded() -> Option<&'static str> {
+    loaded().as_ref().err().map(String::as_str)
 }
 
 /// What a failed call is reported as
