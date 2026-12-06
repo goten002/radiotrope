@@ -42,8 +42,8 @@ Windows. [macOS](#macos-experimental) is experimental. Or build from source with
 ([rustup](https://rustup.rs)).
 
 > [!NOTE]
-> AAC and AAC+ stations play in every build. Full-quality AAC+ (HE-AAC)
-> needs the FDK AAC library installed on the system: see
+> AAC and AAC+ stations play in every build. On Linux, full-quality AAC+
+> (HE-AAC) needs the FDK AAC library installed on the system: see
 > [AAC+ stations](#aac-stations-he-aac).
 
 ### Linux packages
@@ -180,14 +180,19 @@ which used the name `radiotrope`:
 Radiotrope has its own decoder for plain AAC (AAC-LC). AAC+ (HE-AAC v1 and
 v2, which many low-bitrate stations use) needs more.
 
-On **macOS** there is nothing to install: AAC and AAC+ play through the
-system's own decoders (AudioToolbox).
+On **macOS and Windows** there is nothing to install: AAC and AAC+ play
+through the system's own decoder (AudioToolbox on macOS, Media Foundation on
+Windows 10 and 11). Windows N and KN editions have no Media Foundation until
+you add Microsoft's free
+[Media Feature Pack](https://support.microsoft.com/windows/media-feature-pack-for-windows-n-8622b390-4ce6-43c9-9b42-549e5328e407)
+(Settings > Apps > Optional features, then restart).
 
-On **Linux and Windows** Radiotrope uses the Fraunhofer FDK AAC library when
-the system has it: the library is not part of Radiotrope, which looks for it
-when it first plays AAC. Without it an AAC+ station still plays, but only its
-AAC-LC core: half the bandwidth, so it sounds dull, and mono for HE-AAC v2. It
-then shows as "AAC" instead of "AAC+".
+On **Linux** Radiotrope uses the Fraunhofer FDK AAC library when the system
+has it: the library is not part of Radiotrope, which looks for it when it
+first plays AAC. Without it an AAC+ station still plays, but only its AAC-LC
+core: half the bandwidth, so it sounds dull, and mono for HE-AAC v2. It then
+shows as "AAC" instead of "AAC+". The same goes for Windows N without the
+Media Feature Pack.
 
 To get full AAC+ there, install the library:
 
@@ -198,20 +203,32 @@ To get full AAC+ there, install the library:
 | Ubuntu up to 25.04 | `sudo apt install libfdk-aac2`, with `multiverse` enabled |
 | Ubuntu 25.10 and newer | The packaged `libfdk-aac2` is `fdk-aac-free`, without HE-AAC. Build [fdk-aac](https://github.com/mstorsjo/fdk-aac) and install its `libfdk-aac.so.2` |
 | Fedora | Fedora's own `fdk-aac-free` has no HE-AAC. Install `fdk-aac` from [RPM Fusion](https://rpmfusion.org) in its place |
-| Windows | Put a 64-bit `fdk-aac.dll` (an MSVC build, such as vcpkg's `fdk-aac`) or `libfdk-aac-2.dll` (MSYS2's `mingw-w64-x86_64-fdk-aac`, with the DLLs it needs) next to `radiotrope.exe` |
+| Windows (second choice) | Not needed with Media Foundation. For Windows N without the Media Feature Pack, streams that put out more than 48 kHz, or to prefer FDK (`RADIOTROPE_AAC_DECODER=fdk`): put a 64-bit `fdk-aac.dll` (an MSVC build, such as vcpkg's `fdk-aac`) or `libfdk-aac-2.dll` (MSYS2's `mingw-w64-x86_64-fdk-aac`, with the DLLs it needs) next to `radiotrope.exe` |
 
 On Linux the library is found by the name `libfdk-aac.so.2`, wherever the
 system looks for libraries. On Windows it is looked for next to the program
 and in the system folder, not on the `PATH`. A build of the library without
-HE-AAC is not used. To see which decoder is in use, start with
-`RUST_LOG=radiotrope=info`: the log says `AAC decoder: FDK (system)`,
-`AAC decoder: built-in AAC-LC` and why, or on macOS
-`AAC decoder: AudioToolbox (macOS)`.
+HE-AAC is not used.
 
-On macOS, a stream that the system's decoder turns down goes to libfdk-aac if
-one is installed (Homebrew or MacPorts), and then to the built-in decoder. To
-compare the decoders, `RADIOTROPE_AAC_DECODER=fdk` or `=built-in` (or
-`=audiotoolbox`) picks one that the system has.
+The order is the system's own decoder (macOS, Windows), then libfdk-aac if it
+loads (on macOS from Homebrew or MacPorts), then the built-in decoder.
+Windows' decoder puts out at most 48 kHz and plays mono and stereo only, so a
+stream above 48 kHz or in surround goes to libfdk-aac or the built-in
+decoder. If it keeps failing on a stream, or finds out only while playing
+that the stream is above 48 kHz, the stream goes over to the next decoder
+then and there, after a few lost packets (with the built-in decoder an AAC+
+stream then plays its AAC-LC core).
+
+To see which decoder is in use, start with `RUST_LOG=radiotrope=info`. The
+log says `AAC decoder: AudioToolbox (macOS)`,
+`AAC decoder: Media Foundation (Windows)`,
+`AAC decoder: FDK (system), libfdk-aac decoder <version>`, or
+`AAC decoder: built-in AAC-LC` and why. On Windows without Media Foundation
+it first says `AAC decoder: no Media Foundation on this Windows (an N
+edition? Install the Media Feature Pack: Settings > Apps > Optional
+features)`. To compare the decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`,
+`=mediafoundation` (or `=mf`), `=fdk` or `=built-in` picks one that the
+system has.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,
@@ -254,8 +271,10 @@ Get-FileHash .\radiotrope-0.1.0-setup.exe    # compare with the line for this fi
 
 If the hashes match, choose **More info > Run anyway**.
 
-**Full AAC+.** No FDK AAC DLL is included. To use one, put it next to
-`radiotrope.exe`, as described in [AAC+ stations](#aac-stations-he-aac).
+**AAC+.** AAC+ stations play in full with Windows' own decoder (Media
+Foundation), with nothing to install. On Windows N, add the Media Feature
+Pack. No FDK AAC DLL is included; to use one as a second choice, see
+[AAC+ stations](#aac-stations-he-aac).
 
 **Uninstall** from **Settings > Apps > Installed apps**, or with
 `winget uninstall Radiotrope.Radiotrope`. The uninstaller asks whether to
