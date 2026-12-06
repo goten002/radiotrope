@@ -506,6 +506,10 @@ To turn updates down or off:
   or write that word into a file named `update-mode`: in
   `/etc/radiotrope/` or `<prefix>/share/radiotrope/` on Linux, next to
   `radiotrope.exe` on Windows.
+- For one start: `radiotrope --updates=off` (or `notify`), for example in a
+  shortcut.
+- The lowest of all these wins: `self` anywhere lowers nothing, and nothing
+  raises what another one holds back.
 - When building: `RADIOTROPE_UPDATES=off|notify|self make` (or `cargo build`)
   sets the most the build will ever do. Nothing at run time can raise it.
   Distribution packages should build with `off`.

@@ -131,6 +131,14 @@ fn main() {
     {
         radiotrope::audio::prefer_aac_decoder(kind);
     }
+    if let Some(mode) = args
+        .start
+        .updates
+        .as_deref()
+        .and_then(radiotrope_app::update::Mode::parse)
+    {
+        radiotrope_app::update::limit_this_run(mode);
+    }
 
     #[cfg(feature = "ui-snapshots")]
     if let Some(out_dir) = args.ui_snapshots {

@@ -98,6 +98,12 @@ pub struct StartUp {
     )]
     #[cfg_attr(feature = "ui-snapshots", arg(conflicts_with = "ui_snapshots"))]
     pub renderer: Option<String>,
+
+    /// Updates for this run, at most: off (no checks, no update rows),
+    /// notify (never installs) or self. It only lowers what the build and
+    /// the package allow. Also: RADIOTROPE_UPDATES.
+    #[arg(long, value_name = "MODE", ignore_case = true, value_parser = ["off", "notify", "self"])]
+    pub updates: Option<String>,
 }
 
 impl StartUp {
@@ -112,6 +118,7 @@ impl StartUp {
         };
         add("aac-decoder", self.aac_decoder.as_deref());
         add("renderer", self.renderer.as_deref());
+        add("updates", self.updates.as_deref());
         args
     }
 }
