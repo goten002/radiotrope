@@ -1775,8 +1775,12 @@ mod tests {
         }
 
         /// The files are what the encoder makes: the tests on a system
-        /// without the encoder decode the same streams
-        #[cfg(not(windows))]
+        /// without the encoder decode the same streams. On Linux, where
+        /// the files are written: the test audio is made with `sin`, which
+        /// is not the same to the last bit on every system (on macOS the
+        /// encoder's output differs), and one system is enough to tell
+        /// that the files are up to date.
+        #[cfg(target_os = "linux")]
         #[test]
         fn the_fixtures_are_what_the_encoder_makes() {
             for &(object_type, bit_rate, rate, stereo) in FIXTURES {
