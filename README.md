@@ -775,6 +775,21 @@ A second start while the player runs only brings its window forward: its
 start-up options are left out, and the player keeps its own. `radiotrope --mcp`
 with options starts the player with them when none runs.
 
+More about `--data-dir`:
+
+- A folder that can't be made is an error, from the option and from the
+  variable alike: the player doesn't fall back to the usual folders. In the
+  Flatpak and the Snap, pick a folder the sandbox can write to.
+- Each folder has its own player: `--quit`, a second start and agents reach
+  the player of the same folder. Two folders whose names differ only in
+  upper and lower case are two players on Linux and the BSDs, one on
+  Windows and macOS.
+- Start at Login is one entry per user (a file on Linux and macOS, the
+  `Radiotrope` Run value on Windows). Turned on in a player with a data
+  folder, the entry starts that player, with the option, and no longer the
+  usual one; every player's tick shows the one entry. A Windows portable
+  copy does the same with its own path.
+
 Examples:
 
 ```sh
