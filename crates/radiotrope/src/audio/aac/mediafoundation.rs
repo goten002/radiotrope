@@ -15,9 +15,28 @@
 //! - Windows N and KN have no Media Foundation unless the Media Feature
 //!   Pack is installed. The program must still start there, so it does
 //!   not import `mfplat.dll`: see `sys`.
+//! - A stream whose output turns out to be above 48 kHz (SBR found in
+//!   the frames over a 32 to 48 kHz core: ADTS says nothing of it) goes
+//!   to the next decoder at its first output. Some Windows builds play it,
+//!   but Microsoft's page says they don't, and the others always do.
+//! - A stream it keeps failing on (`MAX_FAILURES` errors in a row) goes
+//!   to the next decoder mid-way, with the same options: the audio goes
+//!   on after a few lost packets. One error now and then doesn't: a
+//!   packet that gives audio starts the count over. One that gives none
+//!   does not: the decoder is emptied after an error, so the packet after
+//!   it never gives any. There is no way back: with the built-in decoder
+//!   an AAC+ stream then plays its AAC-LC core until it is opened again.
+//! - Known limit: a stream the decoder skips without an error (frames
+//!   with a coupling channel element: "will skip audio frames with
+//!   CCEs") plays as silence, and nothing hands it over. Rare for radio.
 //! - Output lags input by one access unit: the decoder looks one ahead.
-//!   The last one of a stream is not drained (about 23 to 46 ms, at the
-//!   end of a stream only).
+//!   The last one of a stream is not drained (23 to 46 ms, at the end of
+//!   a stream only). Symphonia's decoder has no call that hands out audio
+//!   at the end (`finalize` gives none), and a drain after every packet
+//!   would end the stream each time. A radio stream doesn't end: when it
+//!   does (the station stops, or the program goes to another), the gap
+//!   before the next audio is far longer, and a file's last 46 ms are its
+//!   fade-out.
 
 mod media_type;
 mod sys;
@@ -49,11 +68,18 @@ use symphonia::core::{codec_profile, support_audio_codec};
 use self::media_type::Format;
 use self::sys::Mf;
 use self::transform::Transform;
-use super::{lc_config, open_fallback, AAC_SAMPLE_RATES, AOT_AAC_LC, AOT_PS, AOT_SBR};
+use super::{decodes_sbr, lc_config, open_fallback, AAC_SAMPLE_RATES, AOT_AAC_LC, AOT_PS, AOT_SBR};
 
 /// The core rates the decoder takes: the rates it puts out are 8 to
 /// 48 kHz, "after SBR is applied" (Microsoft's "AAC Decoder" page)
 const CORE_RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+
+/// The highest rate the decoder puts out (Microsoft's "AAC Decoder" page)
+const MAX_RATE: u32 = 48_000;
+
+/// Decode errors in a row before the stream goes to another decoder. A
+/// packet that gives audio starts the count over.
+const MAX_FAILURES: u32 = 8;
 
 /// The sync word of a backward-compatible extension in an AAC-LC config
 const SYNC_EXTENSION: u32 = 0x2B7;
@@ -216,6 +242,11 @@ struct MfDecoder {
     pcm: Vec<f32>,
     pcm_format: Option<Format>,
     buf: AudioBuffer<f32>,
+    /// Tests: the packets (counted from 0) that fail
+    #[cfg(test)]
+    fails: Option<fn(usize) -> bool>,
+    #[cfg(test)]
+    packets: usize,
 }
 
 impl MfDecoder {
@@ -231,6 +262,10 @@ impl MfDecoder {
             pcm: Vec::with_capacity(MAX_FRAMES * 2),
             pcm_format: None,
             buf: AudioBuffer::new(Self::spec(format), MAX_FRAMES),
+            #[cfg(test)]
+            fails: None,
+            #[cfg(test)]
+            packets: 0,
         })
     }
 
@@ -304,6 +339,14 @@ impl AudioDecoder for MfDecoder {
     }
 
     fn decode_ref(&mut self, packet: &PacketRef) -> Result<GenericAudioBufferRef<'_>> {
+        #[cfg(test)]
+        {
+            let packet = self.packets;
+            self.packets += 1;
+            if self.fails.is_some_and(|fails| fails(packet)) {
+                return self.failed("made to fail by a test");
+            }
+        }
         if let Err(error) = self.transform.push(packet.data) {
             return self.failed(&error);
         }
@@ -345,33 +388,165 @@ impl AudioDecoder for MfDecoder {
     }
 }
 
+/// The decoder that plays a stream: Windows' own, or the one it handed
+/// the stream to
+enum Inner {
+    Mf(Box<MfDecoder>),
+    Fallback(Box<dyn AudioDecoder>),
+}
+
 /// AAC and AAC+ by Windows' own decoder. A stream it turns down goes to
-/// libfdk-aac if that loads, or else to the built-in decoder.
-pub(super) struct MfAac(MfDecoder);
+/// libfdk-aac if that loads, or else to the built-in decoder: at open, or
+/// mid-way when it puts out more than 48 kHz or keeps failing.
+pub(super) struct MfAac {
+    inner: Inner,
+    /// For the decoder it hands over to
+    opts: AudioDecoderOptions,
+    /// Decode errors with no audio between them
+    failures: u32,
+    /// No other decoder took the stream: Windows' plays it to the end
+    stay: bool,
+    /// Tests: hand over to the built-in decoder, as without libfdk-aac
+    #[cfg(test)]
+    built_in_only: bool,
+    /// Tests: the times the stream went to another decoder
+    #[cfg(test)]
+    hand_overs: u32,
+}
+
+impl MfAac {
+    fn new(decoder: MfDecoder, opts: &AudioDecoderOptions) -> Self {
+        Self {
+            inner: Inner::Mf(Box::new(decoder)),
+            opts: *opts,
+            failures: 0,
+            stay: false,
+            #[cfg(test)]
+            built_in_only: false,
+            #[cfg(test)]
+            hand_overs: 0,
+        }
+    }
+
+    /// The decoder after Windows' one: libfdk-aac or the built-in one
+    fn open_fallback(&self, params: &AudioCodecParameters) -> Result<Box<dyn AudioDecoder>> {
+        #[cfg(test)]
+        if self.built_in_only {
+            return super::BuiltInAac::try_registry_new(params, &self.opts);
+        }
+        open_fallback(params, &self.opts)
+    }
+
+    /// Hands the stream to the next decoder, because Windows' one `why`.
+    /// False if none takes it: Windows' goes on, for good.
+    fn hand_over(&mut self, why: &str) -> bool {
+        let Inner::Mf(mf) = &self.inner else {
+            return true;
+        };
+        match self.open_fallback(&mf.params) {
+            Ok(fallback) => {
+                let name = if decodes_sbr(fallback.as_ref()) {
+                    "libfdk-aac"
+                } else {
+                    "the built-in decoder (AAC-LC only)"
+                };
+                log::warn!("AAC: Media Foundation {why}: going on with {name}");
+                self.inner = Inner::Fallback(fallback);
+                #[cfg(test)]
+                {
+                    self.hand_overs += 1;
+                }
+                true
+            }
+            Err(error) => {
+                log::warn!(
+                    "AAC: Media Foundation {why}, and no other decoder takes the stream \
+                     ({error}): going on with it"
+                );
+                self.stay = true;
+                false
+            }
+        }
+    }
+
+    fn decoder(&self) -> &dyn AudioDecoder {
+        match &self.inner {
+            Inner::Mf(mf) => mf.as_ref(),
+            Inner::Fallback(fallback) => fallback.as_ref(),
+        }
+    }
+
+    fn decoder_mut(&mut self) -> &mut dyn AudioDecoder {
+        match &mut self.inner {
+            Inner::Mf(mf) => mf.as_mut(),
+            Inner::Fallback(fallback) => fallback.as_mut(),
+        }
+    }
+}
 
 impl AudioDecoder for MfAac {
     fn reset(&mut self) {
-        self.0.reset();
+        self.failures = 0;
+        self.decoder_mut().reset();
     }
 
     fn codec_info(&self) -> &CodecInfo {
-        self.0.codec_info()
+        // The label (AAC or AAC+) follows the decoder that plays
+        self.decoder().codec_info()
     }
 
     fn codec_params(&self) -> &AudioCodecParameters {
-        self.0.codec_params()
+        self.decoder().codec_params()
     }
 
     fn decode_ref(&mut self, packet: &PacketRef) -> Result<GenericAudioBufferRef<'_>> {
-        self.0.decode_ref(packet)
+        if let Inner::Mf(mf) = &mut self.inner {
+            // (What came out, not the buffer: it would hold `self`)
+            let decoded = mf
+                .decode_ref(packet)
+                .map(|buf| (buf.frames(), buf.spec().rate()));
+            match decoded {
+                Ok((frames, rate)) if frames > 0 && rate > MAX_RATE && !self.stay => {
+                    // That audio is dropped: the next decoder plays this
+                    // packet. (The one Windows' decoder held is lost.)
+                    let why =
+                        format!("puts out {rate} Hz, above the {MAX_RATE} Hz it is documented for");
+                    if !self.hand_over(&why) {
+                        return Ok(self.last_decoded());
+                    }
+                }
+                Ok((frames, _)) => {
+                    // Only audio starts the count over. After an error the
+                    // decoder is emptied, and gives none for the next
+                    // packet: if that counted as good, a decoder that errs
+                    // on every output would never reach the limit.
+                    if frames > 0 {
+                        self.failures = 0;
+                    }
+                    return Ok(self.last_decoded());
+                }
+                Err(error) => {
+                    self.failures = self.failures.saturating_add(1);
+                    if self.failures < MAX_FAILURES || self.stay {
+                        return Err(error);
+                    }
+                    let why = format!("failed on {MAX_FAILURES} packets in a row");
+                    if !self.hand_over(&why) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // Handed over: the next decoder plays this packet and the rest
+        self.decoder_mut().decode_ref(packet)
     }
 
     fn finalize(&mut self) -> FinalizeResult {
-        self.0.finalize()
+        self.decoder_mut().finalize()
     }
 
     fn last_decoded(&self) -> GenericAudioBufferRef<'_> {
-        self.0.last_decoded()
+        self.decoder().last_decoded()
     }
 }
 
@@ -381,7 +556,7 @@ impl RegisterableAudioDecoder for MfAac {
         opts: &AudioDecoderOptions,
     ) -> Result<Box<dyn AudioDecoder>> {
         match MfDecoder::open(params) {
-            Ok(decoder) => Ok(Box::new(Self(decoder))),
+            Ok(decoder) => Ok(Box::new(Self::new(decoder, opts))),
             Err(error) => {
                 log::warn!("AAC: not playing with Media Foundation ({error})");
                 open_fallback(params, opts)
@@ -776,5 +951,206 @@ mod tests {
         .unwrap();
         let error = opened.unwrap_err();
         assert!(error.contains("single-threaded apartment"), "{error}");
+    }
+
+    // --- the hand-over to the next decoder ---
+
+    /// `MfAac` on Windows' decoder for `track`. It hands over to the
+    /// built-in decoder (`built_in_only`), or else to the usual next one:
+    /// libfdk-aac if it loads.
+    fn open_aac(track: &AudioCodecParameters, built_in_only: bool) -> Option<MfAac> {
+        let mut aac = MfAac::new(open(track)?, &AudioDecoderOptions::default());
+        aac.built_in_only = built_in_only;
+        Some(aac)
+    }
+
+    /// The frames and rate of each packet decoded, or `None` for an error
+    fn decode_all(aac: &mut MfAac, units: &[Vec<u8>]) -> Vec<Option<(usize, u32)>> {
+        units
+            .iter()
+            .map(|unit| {
+                let packet = PacketRef::new(0, 0u32.into(), 1024u32.into(), unit);
+                let decoded = aac.decode_ref(&packet).ok()?;
+                Some((decoded.frames(), decoded.spec().rate()))
+            })
+            .collect()
+    }
+
+    /// The seconds of audio in `decoded`, all of it at `rate`
+    fn secs_at(decoded: &[Option<(usize, u32)>], rate: u32) -> f32 {
+        let mut frames = 0;
+        for &(n, at) in decoded.iter().flatten() {
+            if n > 0 {
+                assert_eq!(at, rate, "every output at {rate} Hz");
+                frames += n;
+            }
+        }
+        frames as f32 / rate as f32
+    }
+
+    #[test]
+    fn media_foundation_that_keeps_failing_hands_over() {
+        use crate::audio::decoder::is_aac_plus;
+        // AAC+ in ADTS: the track declares the 22.05 kHz core
+        let track = adts_track(22_050, true);
+        let units = access_units("he-64k-44100-stereo.aac");
+        const FROM: usize = 10;
+        let from = FROM;
+        for built_in_only in [true, false] {
+            let Some(mut aac) = open_aac(&track, built_in_only) else {
+                return;
+            };
+            let before = decode_all(&mut aac, &units[..from]);
+            assert!(before.iter().all(Option::is_some));
+            assert!(is_aac_plus(&track, 44_100, decodes_sbr(&aac)));
+            let Inner::Mf(mf) = &mut aac.inner else {
+                panic!("handed over with no error");
+            };
+            mf.fails = Some(|packet| packet >= FROM);
+
+            let after = decode_all(&mut aac, &units[from..]);
+            // The errors before the hand-over; the packet that makes it
+            // MAX_FAILURES is played by the next decoder
+            let errors = after.iter().take_while(|d| d.is_none()).count();
+            assert_eq!(errors, MAX_FAILURES as usize - 1, "{built_in_only}");
+            assert!(
+                after[errors..].iter().all(Option::is_some),
+                "no errors after"
+            );
+            assert_eq!(aac.hand_overs, 1);
+            assert!(matches!(aac.inner, Inner::Fallback(_)));
+
+            // The audio goes on: at the doubled rate with libfdk-aac, at
+            // the core's with the built-in decoder, and the label follows
+            let sbr = decodes_sbr(&aac);
+            assert!(!(built_in_only && sbr));
+            let rate = if sbr { 44_100 } else { 22_050 };
+            let packets = units.len() - from - errors;
+            let secs = secs_at(&after, rate);
+            let expected = packets as f32 * 2048.0 / 44_100.0;
+            assert!(
+                (expected - 0.1..expected + 0.05).contains(&secs),
+                "{secs} s, {expected} s expected"
+            );
+            assert_eq!(is_aac_plus(&track, rate, sbr), sbr, "AAC+ only with SBR");
+            assert_eq!(aac.codec_params().sample_rate, Some(22_050));
+
+            // A reset goes to the decoder that plays now
+            aac.reset();
+            let again = decode_all(&mut aac, &units);
+            assert!(again.iter().all(Option::is_some));
+            assert!(secs_at(&again, rate) > 1.3);
+            assert_eq!(aac.hand_overs, 1);
+            // (For CI: which decoder the usual hand-over went to)
+            if !built_in_only {
+                let name = if sbr { "libfdk-aac" } else { "built-in" };
+                eprintln!("tested: Media Foundation hands over to the {name} decoder");
+            }
+        }
+    }
+
+    #[test]
+    fn media_foundation_that_fails_on_every_output_hands_over() {
+        // An error empties the decoder, so the packet after it goes in
+        // well and gives no audio (the decoder looks one ahead), and the
+        // one after that fails again. No two errors are in a row, yet no
+        // audio plays: it must still hand over.
+        const FROM: usize = 10;
+        let Some(mut aac) = open_aac(&adts_track(44_100, true), true) else {
+            return;
+        };
+        let units = access_units("lc-128k-44100-stereo.aac");
+        let Inner::Mf(mf) = &mut aac.inner else {
+            panic!("handed over with no error");
+        };
+        mf.fails = Some(|packet| packet >= FROM && (packet - FROM) & 1 == 0);
+        let decoded = decode_all(&mut aac, &units);
+        assert_eq!(aac.hand_overs, 1);
+        assert!(matches!(aac.inner, Inner::Fallback(_)));
+        // The packets between the errors gave nothing, and the one that
+        // makes it MAX_FAILURES is played by the next decoder
+        let last = FROM + 2 * (MAX_FAILURES as usize - 1);
+        for (n, decoded) in decoded.iter().enumerate() {
+            let failing = (FROM..last).contains(&n);
+            match decoded {
+                None => assert!(failing && (n - FROM) & 1 == 0, "packet {n}: an error"),
+                Some((frames, _)) if failing => assert_eq!(*frames, 0, "packet {n}"),
+                Some(_) => {}
+            }
+        }
+        let errors = decoded.iter().filter(|d| d.is_none()).count();
+        assert_eq!(errors, MAX_FAILURES as usize - 1);
+        let after = secs_at(&decoded[last..], 44_100);
+        let expected = (units.len() - last) as f32 * 1024.0 / 44_100.0;
+        assert!(
+            (expected - 0.1..expected + 0.05).contains(&after),
+            "{after} s, {expected} s expected"
+        );
+    }
+
+    #[test]
+    fn one_bad_packet_does_not_hand_over() {
+        let Some(mut aac) = open_aac(&adts_track(44_100, true), false) else {
+            return;
+        };
+        let units = access_units("lc-128k-44100-stereo.aac");
+        // A bad packet every so often, and once one fewer in a row than
+        // hand over: each good packet starts the count over
+        let in_a_row = 20..20 + MAX_FAILURES as usize - 1;
+        let bad = |n: usize| n % 10 == 5 || in_a_row.contains(&n);
+        let units: Vec<Vec<u8>> = (0..units.len())
+            .map(|n| if bad(n) { Vec::new() } else { units[n].clone() })
+            .collect();
+        let decoded = decode_all(&mut aac, &units);
+        for (n, decoded) in decoded.iter().enumerate() {
+            assert_eq!(decoded.is_none(), bad(n), "packet {n}");
+        }
+        assert_eq!(aac.hand_overs, 0);
+        assert!(matches!(aac.inner, Inner::Mf(_)));
+        assert!(secs_at(&decoded, 44_100) > 0.9);
+    }
+
+    #[test]
+    fn aac_plus_above_48_khz_goes_to_the_next_decoder() {
+        use crate::audio::decoder::is_aac_plus;
+        // ADTS says a 48 kHz core; SBR in the frames doubles it to 96 kHz,
+        // more than Windows' decoder is documented to put out. It is only
+        // found at the first output.
+        let track = adts_track(48_000, true);
+        assert!(Declared::of(&track).is_ok(), "not turned down at open");
+        let units = access_units("he-64k-96000-stereo.aac");
+        for built_in_only in [true, false] {
+            let Some(mut aac) = open_aac(&track, built_in_only) else {
+                return;
+            };
+            let decoded = decode_all(&mut aac, &units);
+            assert!(decoded.iter().all(Option::is_some), "no errors");
+            assert_eq!(aac.hand_overs, 1);
+            // Nothing above 48 kHz from Windows' decoder: all the audio is
+            // the next decoder's, less the first packet (held, then dropped)
+            let sbr = decodes_sbr(&aac);
+            assert!(!(built_in_only && sbr));
+            let rate = if sbr { 96_000 } else { 48_000 };
+            let secs = secs_at(&decoded, rate);
+            assert!((1.3..1.6).contains(&secs), "{secs} s");
+            assert_eq!(is_aac_plus(&track, rate, sbr), sbr);
+        }
+        // Up to 48 kHz it stays with Windows' decoder: AAC+ and plain AAC
+        // that play at 48 and at 44.1 kHz
+        for (name, core, played) in [
+            ("he-48k-48000-stereo.aac", 24_000, 48_000),
+            ("lc-128k-48000-stereo.aac", 48_000, 48_000),
+            ("he-64k-44100-stereo.aac", 22_050, 44_100),
+            ("lc-128k-44100-stereo.aac", 44_100, 44_100),
+        ] {
+            let Some(mut aac) = open_aac(&adts_track(core, true), true) else {
+                return;
+            };
+            let decoded = decode_all(&mut aac, &access_units(name));
+            assert!(decoded.iter().all(Option::is_some), "{name}: no errors");
+            assert!(secs_at(&decoded, played) > 1.3, "{name}");
+            assert_eq!(aac.hand_overs, 0, "{name}");
+            assert!(matches!(aac.inner, Inner::Mf(_)), "{name}");
+        }
     }
 }
