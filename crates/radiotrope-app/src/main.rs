@@ -1083,6 +1083,20 @@ mod start_up_tests {
     use super::*;
 
     #[test]
+    fn the_command_line_is_valid_in_this_build() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        #[cfg(feature = "ui-snapshots")]
+        assert!(
+            Args::try_parse_from(["radiotrope", "--ui-snapshots=out", "--renderer=software"])
+                .is_err()
+        );
+        // The kiosk build has no FemtoVG
+        let femtovg = Args::try_parse_from(["radiotrope", "--renderer=femtovg"]);
+        assert_eq!(femtovg.is_ok(), cfg!(not(feature = "embedded")));
+    }
+
+    #[test]
     fn the_relay_hands_the_start_up_options_to_the_player() {
         let args = Args::try_parse_from([
             "radiotrope",
