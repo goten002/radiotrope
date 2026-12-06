@@ -137,6 +137,22 @@ jobs:
             sed 's/\x1b\[[0-9;]*[mK]//g' test.log | grep -E "^test .* FAILED$|panicked at|^error" | head -20 | sed 's/^/::error::/'
             exit 1
           fi
+      # The player started for real (tests/start_up.rs): without OpenGL,
+      # with the software renderer, and with data folders of their own.
+      # They need a Wayland display, which a headless Weston gives.
+      - name: Start-up checks (headless Weston)
+        shell: bash
+        env:
+          RADIOTROPE_REQUIRE_WAYLAND: 1
+        run: |
+          set -eu
+          sudo apt-get install -y weston
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --socket=wayland-ci --idle-time=0 >weston.log 2>&1 &
+          for _ in $(seq 100); do test -S "$XDG_RUNTIME_DIR/wayland-ci" && break; sleep 0.1; done
+          test -S "$XDG_RUNTIME_DIR/wayland-ci" || { cat weston.log; exit 1; }
+          WAYLAND_DISPLAY=wayland-ci cargo test -p radiotrope-app --test start_up -- --nocapture
 
   # AAC+ (HE-AAC) plays through the system's libfdk-aac, loaded at run time.
   # The Test job has no such library, so there the AAC+ tests skip and the

@@ -620,8 +620,13 @@ fn main() {
             start_up_failed(&window_error(&e));
         }
     }
-    if let Err(e) = slint::run_event_loop_until_quit() {
-        eprintln!("Event loop ended: {e}");
+    let window_made = watch_window_made(&ui);
+    match loop_end(slint::run_event_loop_until_quit(), window_made.get()) {
+        LoopEnd::Quit => {}
+        // No OpenGL: `show()` only asks for the window, which the event
+        // loop then fails to make
+        LoopEnd::StartUpFailed(e) => start_up_failed(&window_error(&e)),
+        LoopEnd::EndedLater(e) => eprintln!("Event loop ended: {e}"),
     }
     let _ = ui.hide();
     run_exit_work(&finish);
@@ -764,22 +769,88 @@ fn setup_start_at_login(ui: &App) {
     });
 }
 
+/// How the event loop ended
+#[derive(Debug, PartialEq)]
+enum LoopEnd {
+    /// Quit, or the last window closed
+    Quit,
+    /// An error before the window was ever made: the player can't start
+    StartUpFailed(String),
+    /// An error later (the display went away, e.g. at logout): it ends
+    /// the player like closing the window does
+    EndedLater(String),
+}
+
+/// What the end of the event loop means, from its result and whether the
+/// window was ever made
+fn loop_end(result: Result<(), impl std::fmt::Display>, window_made: bool) -> LoopEnd {
+    match result {
+        Ok(()) => LoopEnd::Quit,
+        Err(e) if window_made => LoopEnd::EndedLater(e.to_string()),
+        Err(e) => LoopEnd::StartUpFailed(e.to_string()),
+    }
+}
+
+/// Becomes true once the window and its renderer are made, which happens
+/// inside the event loop. Slint says so only when both worked.
+#[cfg(feature = "desktop")]
+fn watch_window_made(ui: &App) -> std::rc::Rc<std::cell::Cell<bool>> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    let made = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = made.clone();
+    let ui_weak = ui.as_weak();
+    let _ = slint::spawn_local(async move {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        if ui.window().winit_window().await.is_ok() {
+            flag.set(true);
+        }
+    });
+    made
+}
+
+/// The kiosk build's screen is made by `show()` itself
+#[cfg(not(feature = "desktop"))]
+fn watch_window_made(_ui: &App) -> std::rc::Rc<std::cell::Cell<bool>> {
+    std::rc::Rc::new(std::cell::Cell::new(true))
+}
+
 /// What to tell a user whose window didn't open (no display, no usable
 /// graphics driver: a remote session, a VM)
 fn window_error(error: &dyn std::fmt::Display) -> String {
     format!(
-        "Radiotrope can't open its window: {error}. \
-         Try `SLINT_BACKEND=winit-software radiotrope`."
+        "Radiotrope can't open its window: {error}.\n\n{}",
+        SOFTWARE_HINT
     )
 }
 
+/// How to start the player with the software renderer, on this system
+const SOFTWARE_HINT: &str = if cfg!(windows) {
+    "Start it with the software renderer: in cmd, `set SLINT_BACKEND=winit-software` \
+     and then `radiotrope.exe`."
+} else {
+    "Start it with the software renderer: `SLINT_BACKEND=winit-software radiotrope`."
+};
+
 /// Say why the player can't start, in words rather than a panic, and end
-/// it. On Windows, whose release build has no terminal, in a message box
-/// too.
+/// it with status 1
 fn start_up_failed(message: &str) -> ! {
+    tell_user(message);
+    std::process::exit(1);
+}
+
+/// Print `message` on stderr (which is the log file when the player was
+/// started from the desktop), and show it in a message box where nobody
+/// may read either: always on Windows, whose release build has no
+/// terminal; on macOS, Linux and the BSDs when stderr is not a terminal.
+/// None of these boxes needs OpenGL: Windows' and macOS' own, and on Linux
+/// zenity, a GTK program that draws without it (when zenity is installed).
+fn tell_user(message: &str) {
     eprintln!("{message}");
-    #[cfg(all(windows, feature = "desktop"))]
-    {
+    #[cfg(feature = "desktop")]
+    if message_box_wanted() {
         let _ = rfd::MessageDialog::new()
             .set_title("Radiotrope")
             .set_description(message)
@@ -787,7 +858,18 @@ fn start_up_failed(message: &str) -> ! {
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
     }
-    std::process::exit(1);
+}
+
+/// Whether [`tell_user`] shows a message box too
+#[cfg(feature = "desktop")]
+fn message_box_wanted() -> bool {
+    #[cfg(windows)]
+    return true;
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        !std::io::stderr().is_terminal()
+    }
 }
 
 /// Quit the event loop on SIGTERM, SIGINT or SIGHUP. The signals are
@@ -913,5 +995,33 @@ fn remote_window_hooks(
                 }
             });
         })),
+    }
+}
+
+#[cfg(test)]
+mod start_up_tests {
+    use super::*;
+
+    #[test]
+    fn a_loop_that_fails_before_the_window_is_made_is_a_start_up_failure() {
+        let error: Result<(), &str> = Err("Error creating OpenGL display");
+        assert_eq!(
+            loop_end(error, false),
+            LoopEnd::StartUpFailed("Error creating OpenGL display".into())
+        );
+        // Later (the display went away at logout) it ends quietly, as before
+        assert_eq!(
+            loop_end(error, true),
+            LoopEnd::EndedLater("Error creating OpenGL display".into())
+        );
+        assert_eq!(loop_end(Ok::<(), &str>(()), false), LoopEnd::Quit);
+        assert_eq!(loop_end(Ok::<(), &str>(()), true), LoopEnd::Quit);
+    }
+
+    #[test]
+    fn the_window_error_says_how_to_start_with_the_software_renderer() {
+        let message = window_error(&"no OpenGL");
+        assert!(message.starts_with("Radiotrope can't open its window: no OpenGL."));
+        assert!(message.contains("software"), "{message}");
     }
 }
