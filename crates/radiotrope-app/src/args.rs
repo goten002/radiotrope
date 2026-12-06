@@ -84,6 +84,20 @@ pub struct StartUp {
     /// Also: RADIOTROPE_AAC_DECODER.
     #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
     pub aac_decoder: Option<String>,
+
+    /// How the window is drawn: auto (as before; FemtoVG on OpenGL),
+    /// femtovg or software. Software needs no graphics driver: use it when
+    /// the window doesn't open. Also: RADIOTROPE_RENDERER.
+    #[cfg_attr(
+        not(feature = "embedded"),
+        arg(long, value_name = "NAME", ignore_case = true, value_parser = ["auto", "femtovg", "software"])
+    )]
+    #[cfg_attr(
+        feature = "embedded",
+        arg(long, value_name = "NAME", ignore_case = true, value_parser = ["auto", "software"])
+    )]
+    #[cfg_attr(feature = "ui-snapshots", arg(conflicts_with = "ui_snapshots"))]
+    pub renderer: Option<String>,
 }
 
 /// The names `--aac-decoder` takes, with the short ones the variable takes

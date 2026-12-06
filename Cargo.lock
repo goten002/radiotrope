@@ -6017,6 +6017,7 @@ dependencies = [
  "image",
  "interprocess",
  "libc",
+ "log",
  "mdns-sd",
  "minisign",
  "minisign-verify",

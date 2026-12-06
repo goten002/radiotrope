@@ -265,8 +265,8 @@ jobs:
         shell: pwsh
         run: |
           $app = "$env:LOCALAPPDATA\Programs\Radiotrope"
-          $env:SLINT_BACKEND = 'winit-software'
-          $player = Start-Process "$app\radiotrope.exe" -PassThru
+          # The runner has no OpenGL driver
+          $player = Start-Process "$app\radiotrope.exe" -ArgumentList '--renderer=software' -PassThru
           Start-Sleep -Seconds 8
           if ($player.HasExited) {
             Write-Output "::warning::The player did not keep running on this runner (exit $($player.ExitCode)); upgrade-over-a-running-player not tested"

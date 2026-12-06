@@ -36,6 +36,7 @@ mod quit_ui;
 mod recording_ui;
 mod remote;
 mod remote_ui;
+mod renderer;
 mod row_logos;
 mod schedule_ui;
 mod shortcuts;
@@ -199,6 +200,15 @@ fn main() {
         }
     };
 
+    // The renderer: before anything of Slint's is made
+    let renderer = renderer::resolve(
+        args.start.renderer.as_deref(),
+        std::env::var(renderer::VARIABLE).ok().as_deref(),
+    );
+    if let Err(e) = renderer::apply(&renderer) {
+        start_up_failed(&window_error(&e, &renderer));
+    }
+
     // View > Zoom: before any thread starts, and before the window is made
     view_options::apply_zoom();
 
@@ -281,7 +291,7 @@ fn main() {
     }
 
     // Create Slint UI
-    let ui = App::new().unwrap_or_else(|e| start_up_failed(&window_error(&e)));
+    let ui = App::new().unwrap_or_else(|e| start_up_failed(&window_error(&e, &renderer)));
     // What the window's handlers share
     let ctx = AppContext {
         ui: ui.as_weak(),
@@ -625,7 +635,7 @@ fn main() {
     // the window does.
     if !start_hidden {
         if let Err(e) = ui.show() {
-            start_up_failed(&window_error(&e));
+            start_up_failed(&window_error(&e, &renderer));
         }
     }
     let window_made = watch_window_made(&ui);
@@ -633,7 +643,7 @@ fn main() {
         LoopEnd::Quit => {}
         // No OpenGL: `show()` only asks for the window, which the event
         // loop then fails to make
-        LoopEnd::StartUpFailed(e) => start_up_failed(&window_error(&e)),
+        LoopEnd::StartUpFailed(e) => start_up_failed(&window_error(&e, &renderer)),
         LoopEnd::EndedLater(e) => eprintln!("Event loop ended: {e}"),
     }
     let _ = ui.hide();
@@ -826,20 +836,28 @@ fn watch_window_made(_ui: &App) -> std::rc::Rc<std::cell::Cell<bool>> {
 }
 
 /// What to tell a user whose window didn't open (no display, no usable
-/// graphics driver: a remote session, a VM)
-fn window_error(error: &dyn std::fmt::Display) -> String {
-    format!(
-        "Radiotrope can't open its window: {error}.\n\n{}",
-        SOFTWARE_HINT
-    )
+/// graphics driver: a remote session, a VM), and how to start it with the
+/// software renderer when that wasn't the one tried
+fn window_error(error: &dyn std::fmt::Display, renderer: &renderer::Choice) -> String {
+    let message = format!("Radiotrope can't open its window: {error}.");
+    if renderer.renderer == renderer::Renderer::Software {
+        return message;
+    }
+    format!("{message}\n\n{SOFTWARE_HINT}")
 }
 
 /// How to start the player with the software renderer, on this system
 const SOFTWARE_HINT: &str = if cfg!(windows) {
-    "Start it with the software renderer: in cmd, `set SLINT_BACKEND=winit-software` \
-     and then `radiotrope.exe`."
+    "Start it with the software renderer: `radiotrope.exe --renderer=software` \
+     (in a shortcut, add --renderer=software to its Target), or set \
+     RADIOTROPE_RENDERER=software."
+} else if cfg!(target_os = "macos") {
+    "Start it with the software renderer: \
+     `open -a Radiotrope --args --renderer=software`, or set \
+     RADIOTROPE_RENDERER=software."
 } else {
-    "Start it with the software renderer: `SLINT_BACKEND=winit-software radiotrope`."
+    "Start it with the software renderer: `radiotrope --renderer=software`, \
+     or set RADIOTROPE_RENDERER=software."
 };
 
 /// Say why the player can't start, in words rather than a panic, and end
@@ -1054,8 +1072,19 @@ mod start_up_tests {
 
     #[test]
     fn the_window_error_says_how_to_start_with_the_software_renderer() {
-        let message = window_error(&"no OpenGL");
+        let auto = renderer::resolve(None, None);
+        let message = window_error(&"no OpenGL", &auto);
         assert!(message.starts_with("Radiotrope can't open its window: no OpenGL."));
-        assert!(message.contains("software"), "{message}");
+        assert!(message.contains("--renderer=software"), "{message}");
+        assert!(
+            message.contains("RADIOTROPE_RENDERER=software"),
+            "{message}"
+        );
+        // Software failed too: no hint to try it
+        let software = renderer::resolve(Some("software"), None);
+        assert_eq!(
+            window_error(&"no display", &software),
+            "Radiotrope can't open its window: no display."
+        );
     }
 }

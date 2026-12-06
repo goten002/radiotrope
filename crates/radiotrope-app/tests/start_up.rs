@@ -146,3 +146,28 @@ fn without_opengl_the_player_says_why_and_exits_1() {
     assert!(log.contains("Radiotrope can't open its window"), "{log}");
     assert!(log.contains("software"), "{log}");
 }
+
+#[test]
+fn the_software_renderer_needs_no_opengl() {
+    let Some(wayland) = display_or_skip("software renderer") else {
+        return;
+    };
+    let sandbox = Sandbox::new("software", wayland);
+    let mut player = sandbox
+        .command(&["--renderer=software"], true)
+        .spawn()
+        .unwrap();
+    let early = wait_for(&mut player, Duration::from_secs(8));
+    if early.is_some() {
+        panic!("the player exited: {early:?}\n{}", sandbox.log());
+    }
+    let quit = sandbox.command(&["--quit"], true).output().unwrap();
+    assert_eq!(quit.status.code(), Some(0), "{quit:?}");
+    let status = finish(player, Duration::from_secs(30));
+    assert_eq!(status.and_then(|s| s.code()), Some(0), "{}", sandbox.log());
+    assert!(
+        sandbox.log().contains("Renderer: software (--renderer)"),
+        "{}",
+        sandbox.log()
+    );
+}
