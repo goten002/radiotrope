@@ -73,7 +73,7 @@ jobs:
       # The same tests with libfdk-aac in Media Foundation's place, and the
       # two compared (media_foundation_and_fdk_play_the_same). The library
       # is built from the same tarball as the Linux "AAC decoders" job, and
-      # put next to the test exe, where the loader looks (test only; nothing
+      # put next to the test exes, where the loader looks (test only; nothing
       # of it is shipped). It is taken away after, so the cache never brings
       # it into the Media Foundation step above.
       - name: AAC decoders (libfdk-aac, compared)
@@ -90,8 +90,14 @@ jobs:
           cmake --build "$fdk/build" --config Release --parallel
           dll=$(find "$fdk/build" -name '*fdk-aac*.dll' | head -1)
           test -n "$dll" || { echo "::error::no fdk-aac DLL was built"; exit 1; }
-          cargo test -p radiotrope --no-run
-          cp "$dll" target/debug/deps/fdk-aac.dll
+          # Next to each test exe, wherever cargo puts them (the list is kept
+          # for the step that takes the copies away)
+          cargo test -p radiotrope --no-run --message-format=json \
+            | jq -r 'select(.executable != null) | .executable' > fdk-test-exes.txt
+          test -s fdk-test-exes.txt
+          while read -r exe; do
+            cp "$dll" "$(dirname "$(cygpath -u "$exe")")/fdk-aac.dll"
+          done < fdk-test-exes.txt
           RADIOTROPE_AAC_DECODER=fdk cargo test -p radiotrope aac -- --nocapture 2>&1 | tee aac-fdk.log
           # The library was found and played every AAC+ test...
           if grep -q -e "skipped: no libfdk-aac" -e "skipped: no AAC+ decoder" aac-fdk.log; then
@@ -107,7 +113,12 @@ jobs:
       - name: Take libfdk-aac away
         if: always()
         shell: bash
-        run: rm -f target/debug/deps/fdk-aac.dll
+        run: |
+          if [ -f fdk-test-exes.txt ]; then
+            while read -r exe; do
+              rm -f "$(dirname "$(cygpath -u "$exe")")/fdk-aac.dll"
+            done < fdk-test-exes.txt
+          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
