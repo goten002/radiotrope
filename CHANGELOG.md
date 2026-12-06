@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Equalizer presets in groups, with an automatic preamp and new 40 Hz and 12 kHz shelves.
 - "AAC+" label for HE-AAC stations.
 - macOS: AAC+ (HE-AAC v1 and v2) stations play in full quality with the system's own decoder (AudioToolbox), with nothing to install. A stream it turns down goes to libfdk-aac if one is installed, then to the built-in AAC-LC decoder; `RADIOTROPE_AAC_DECODER=audiotoolbox|fdk|built-in` picks a decoder to compare them.
+- Windows: AAC+ (HE-AAC v1 and v2) stations play in full quality with Windows' own decoder (Media Foundation), with nothing to install. A stream it turns down (above 48 kHz, or surround), or one it keeps failing on mid-stream, goes to libfdk-aac if an `fdk-aac.dll` is next to the program, then to the built-in AAC-LC decoder. Windows N needs Microsoft's Media Feature Pack; without it the program still starts and the log says so. `RADIOTROPE_AAC_DECODER=mediafoundation|fdk|built-in` picks a decoder to compare them.
 - Wave and Dot Matrix visualizer modes, visualizers coloured from the station logo, and a View menu switch to turn the visualizer off.
 - System Theme in the View menu: the app follows the light or dark setting of Windows or the Linux desktop (GNOME, KDE and others, X11 or Wayland) and switches live when it changes. New installs start on it; a saved Dark or Light choice is kept.
 - Station browser: logos in the list and clear errors with retry.

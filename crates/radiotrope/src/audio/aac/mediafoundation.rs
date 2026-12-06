@@ -204,7 +204,8 @@ pub(super) fn system() -> Option<&'static Mf> {
             log::debug!("Media Foundation: {error}");
             log::info!(
                 "AAC decoder: no Media Foundation on this Windows (an N edition? \
-                     Install the Media Feature Pack: Settings > Apps > Optional features)"
+                     Install the Media Feature Pack: Optional features in Settings, \
+                     under System or Apps)"
             );
             None
         }

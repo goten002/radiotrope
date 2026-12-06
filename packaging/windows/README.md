@@ -34,9 +34,12 @@ portable zip only tells about a newer version. WinGet installs the same
 setup program: after an update from inside the player, WinGet reads the new
 version from Installed apps, and `winget upgrade` keeps working.
 
-No FDK AAC DLL is shipped. A user can put `fdk-aac.dll` or `libfdk-aac-2.dll`
-next to `radiotrope.exe` for full HE-AAC (see the main README). `stage.ps1`
-fails if an exe links FDK.
+AAC+ plays with Windows' own decoder (Media Foundation), loaded at run time:
+nothing to ship. No FDK AAC DLL is shipped either. A user can put
+`fdk-aac.dll` or `libfdk-aac-2.dll` next to `radiotrope.exe` as a second
+choice: for Windows N without the Media Feature Pack, streams above 48 kHz,
+or with `RADIOTROPE_AAC_DECODER=fdk` (see the main README). `stage.ps1` fails
+if an exe links FDK or imports Media Foundation (below).
 
 ## Permanent identifiers
 
@@ -73,11 +76,16 @@ to find an earlier install for upgrades and uninstall.
   programs themselves never contain FDK. For the same reason the
   comparison of Media Foundation with libfdk-aac (a DLL built in CI and
   put next to the tests) runs on x64 only.
-- **No import of Media Foundation.** The engine plays AAC+ with Windows' own
-  decoder and loads `mfplat.dll` at run time: Windows N without the Media
-  Feature Pack has no such DLL and would not start a program that imports
-  it. `imports.ps1` checks the exes, in CI on every pull request and in
-  `stage.ps1`.
+- **Never import `mfplat.dll` or any `mf*.dll`.** The engine plays AAC+ with
+  Windows' own decoder and loads `mfplat.dll` from `System32` at run time
+  (`mediafoundation/sys.rs`, through `GetProcAddress`): Windows N without
+  the Media Feature Pack has no such DLLs and would not start a program that
+  imports one, not even to play MP3. So no direct `MF*` call and no crate
+  that links Media Foundation. `imports.ps1` checks the exes (the `mf*`
+  family, `evr.dll` and `msauddecmft.dll`): the engine's unit test on its
+  test exe, CI on the three debug exes in every Windows job, and `stage.ps1`
+  on the release exes. `package-windows.yml` checks that it flags
+  `System32\mfpmp.exe`, which does import Media Foundation.
 - `stage.ps1` also checks each exe's PE machine type against the architecture.
 
 To build locally (in PowerShell, from the repository root, with Inno Setup 6.3

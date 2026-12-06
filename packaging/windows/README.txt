@@ -54,7 +54,14 @@ The hash must match the line for that file in SHA256SUMS. Then choose
 AAC+ (HE-AAC) stations
 ----------------------
 
-AAC+ stations play without anything extra, at AAC-LC quality. For full
-HE-AAC, put an fdk-aac.dll (or libfdk-aac-2.dll) built for this
-architecture next to radiotrope.exe. Radiotrope does not ship one; see
-"AAC+ stations" in the README on GitHub.
+AAC+ stations play in full with Windows' own decoder (Media Foundation),
+with nothing to install. On Windows N, add Microsoft's free Media Feature
+Pack (Optional features in Settings, under System or Apps; then restart);
+without it AAC+ stations play at AAC-LC quality.
+
+Windows' decoder puts out at most 48 kHz, in mono or stereo: other streams
+go to the next decoder. As a second choice (Windows N without the pack,
+streams above 48 kHz, or to prefer it with RADIOTROPE_AAC_DECODER=fdk), put
+an fdk-aac.dll (or libfdk-aac-2.dll) built for this architecture next to
+radiotrope.exe. Radiotrope does not ship one; see "AAC+ stations" in the
+README on GitHub.
