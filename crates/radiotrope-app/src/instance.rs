@@ -233,12 +233,15 @@ fn allow_to_come_forward(pid: u32) {
 }
 
 /// Start the player as its own process, detached from ours, so that it keeps
-/// playing after the agent that started it has gone
-pub fn spawn_player() -> io::Result<()> {
+/// playing after the agent that started it has gone. `args` are the
+/// start-up options (`radiotrope --mcp --renderer=software` starts the
+/// player with `--renderer=software`).
+pub fn spawn_player(args: &[std::ffi::OsString]) -> io::Result<()> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(player_program()?);
-    cmd.stdin(Stdio::null())
+    cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Not the agent's working folder, which the player would keep busy (a

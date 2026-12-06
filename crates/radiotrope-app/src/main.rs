@@ -152,7 +152,7 @@ fn main() {
     // `--mcp` relays the agent to the running player and never opens a
     // window of its own
     if args.actions.mcp && !args.actions.standalone {
-        std::process::exit(mcp::local::run_relay());
+        std::process::exit(mcp::local::run_relay(&args.start.to_args()));
     }
 
     // `--quit` closes the running player, e.g. for an installer
@@ -181,13 +181,19 @@ fn main() {
         log_file::set_up();
     }
 
-    // One player per user; a second launch brings the first one forward
+    // One player per user; a second launch brings the first one forward.
+    // Its start-up options are left out: the player keeps its own.
+    // (A link handler is to be registered as `radiotrope -- %u`, so that a
+    // link is never read as an option.)
     let instance = if args.actions.standalone {
         None
     } else {
         match instance::acquire() {
             instance::Acquire::Primary(guard) => Some(Arc::new(guard)),
             instance::Acquire::Running => {
+                if !args.start.to_args().is_empty() {
+                    log::debug!("Radiotrope is already running: this start's options are left out");
+                }
                 if !instance::ask_to_show() {
                     eprintln!("Radiotrope is already running");
                 }
@@ -1053,6 +1059,30 @@ fn remote_window_hooks(
 #[cfg(test)]
 mod start_up_tests {
     use super::*;
+
+    #[test]
+    fn the_relay_hands_the_start_up_options_to_the_player() {
+        let args = Args::try_parse_from([
+            "radiotrope",
+            "--mcp",
+            "--aac-decoder=FDK",
+            "--renderer",
+            "software",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.start.to_args(),
+            ["--aac-decoder=FDK", "--renderer=software"]
+        );
+        // Nothing to hand on: the player starts as it always did
+        let plain = Args::try_parse_from(["radiotrope", "--mcp"]).unwrap();
+        assert!(plain.start.to_args().is_empty());
+        // What is handed on is read back as it was given
+        let mut again = vec!["radiotrope".into()];
+        again.extend(args.start.to_args());
+        let again = Args::try_parse_from(again).unwrap();
+        assert_eq!(again.start.to_args(), args.start.to_args());
+    }
 
     #[test]
     fn a_loop_that_fails_before_the_window_is_made_is_a_start_up_failure() {

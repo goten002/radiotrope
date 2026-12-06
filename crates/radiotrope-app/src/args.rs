@@ -100,6 +100,22 @@ pub struct StartUp {
     pub renderer: Option<String>,
 }
 
+impl StartUp {
+    /// These options as arguments, `--name=value`: what the `--mcp` relay
+    /// hands to the player it starts
+    pub fn to_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args = Vec::new();
+        let mut add = |name: &str, value: Option<&str>| {
+            if let Some(value) = value {
+                args.push(format!("--{name}={value}").into());
+            }
+        };
+        add("aac-decoder", self.aac_decoder.as_deref());
+        add("renderer", self.renderer.as_deref());
+        args
+    }
+}
+
 /// The names `--aac-decoder` takes, with the short ones the variable takes
 /// too
 pub fn aac_decoders() -> PossibleValuesParser {

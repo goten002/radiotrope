@@ -100,6 +100,8 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
+        // A player a failed test left running (a relay's runs on its own)
+        let _ = self.command(&["--quit"], true).output();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -170,4 +172,30 @@ fn the_software_renderer_needs_no_opengl() {
         "{}",
         sandbox.log()
     );
+}
+
+#[test]
+fn the_mcp_relay_starts_the_player_with_its_start_up_options() {
+    let Some(wayland) = display_or_skip("relay") else {
+        return;
+    };
+    let sandbox = Sandbox::new("relay", wayland);
+    // Without OpenGL the player only stays up if it got the option
+    let mut relay = sandbox
+        .command(&["--mcp", "--renderer=software"], true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The agent goes away at once: the relay exits once it has reached the
+    // player, which keeps running
+    drop(relay.stdin.take());
+    let status = finish(relay, Duration::from_secs(30));
+    assert!(status.is_some(), "the relay did not exit");
+    std::thread::sleep(Duration::from_secs(2));
+    let log = sandbox.log();
+    assert!(log.contains("Renderer: software (--renderer)"), "{log}");
+    assert!(!log.contains("can't open its window"), "{log}");
+    let quit = sandbox.command(&["--quit"], true).output().unwrap();
+    assert_eq!(quit.status.code(), Some(0), "{quit:?}");
 }
