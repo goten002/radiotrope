@@ -6107,6 +6107,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "env_logger",
+ "log",
  "mp3lame-encoder",
  "radiotrope",
  "radiotrope-build",

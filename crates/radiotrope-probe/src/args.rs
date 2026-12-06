@@ -63,6 +63,12 @@ pub struct Args {
     /// Also: RADIOTROPE_AAC_DECODER.
     #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
     pub aac_decoder: Option<String>,
+
+    /// How much to log on stderr: error, warn, info, debug or
+    /// trace. Other libraries log their errors only.
+    /// Also: RADIOTROPE_LOG_LEVEL.
+    #[arg(long, value_name = "LEVEL", ignore_case = true, value_parser = ["error", "warn", "info", "debug", "trace"])]
+    pub log_level: Option<String>,
 }
 
 /// The names `--aac-decoder` takes, with the short ones the variable takes

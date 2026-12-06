@@ -12,4 +12,5 @@
 pub mod audio;
 pub mod config;
 pub mod error;
+pub mod log_level;
 pub mod stream;

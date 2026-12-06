@@ -110,6 +110,11 @@ pub struct StartUp {
     /// beside the usual one. Also: RADIOTROPE_DATA_DIR.
     #[arg(long, value_name = "DIR")]
     pub data_dir: Option<std::path::PathBuf>,
+    /// How much to log on stderr (and in the log file): error, warn, info, debug or
+    /// trace. Other libraries log their errors only.
+    /// Also: RADIOTROPE_LOG_LEVEL.
+    #[arg(long, value_name = "LEVEL", ignore_case = true, value_parser = ["error", "warn", "info", "debug", "trace"])]
+    pub log_level: Option<String>,
 }
 
 impl StartUp {
@@ -134,6 +139,10 @@ impl StartUp {
             self.renderer.as_deref().map(std::ffi::OsStr::new),
         );
         add("updates", self.updates.as_deref().map(std::ffi::OsStr::new));
+        add(
+            "log-level",
+            self.log_level.as_deref().map(std::ffi::OsStr::new),
+        );
         args
     }
 }

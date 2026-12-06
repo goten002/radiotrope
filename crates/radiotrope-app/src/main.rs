@@ -107,13 +107,19 @@ pub(crate) use window_settings::show_eq_presets;
 
 /// Our crates' messages from info up; other libraries' only when they fail
 const DEFAULT_LOG: &str = "error,radiotrope=info";
-/// The engine's messages, one line each on stderr. `RUST_LOG` changes how
-/// much (for example `RUST_LOG=radiotrope=debug`).
-fn init_logging() {
+/// The engine's messages, one line each on stderr. `--log-level` (`level`),
+/// `RADIOTROPE_LOG_LEVEL` or `RUST_LOG` change how much (for example
+/// `--log-level=debug`).
+fn init_logging(level: Option<&str>) {
     use std::io::Write;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG))
+    let filter = radiotrope::log_level::filter_from_env(level, DEFAULT_LOG);
+    env_logger::Builder::new()
+        .parse_filters(&filter.filter)
         .format(|out, record| writeln!(out, "{}", record.args()))
         .init();
+    if let Some(warning) = filter.warning {
+        log::warn!("{warning}");
+    }
 }
 
 fn main() {
@@ -121,8 +127,8 @@ fn main() {
     windows_console::set_up();
     log_file::log_panics();
 
-    init_logging();
     let mut args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
+    init_logging(args.start.log_level.as_deref());
     // --data-dir: before anything reads a folder. Kept absolute, for the
     // player the relay starts.
     match radiotrope_app::data::storage::use_data_dir(args.start.data_dir.as_deref()) {
@@ -1086,6 +1092,7 @@ mod start_up_tests {
             "software",
             "--data-dir",
             "/srv/radio test",
+            "--log-level=debug",
         ])
         .unwrap();
         assert_eq!(
@@ -1093,7 +1100,8 @@ mod start_up_tests {
             [
                 "--data-dir=/srv/radio test",
                 "--aac-decoder=FDK",
-                "--renderer=software"
+                "--renderer=software",
+                "--log-level=debug"
             ]
         );
         // Nothing to hand on: the player starts as it always did
