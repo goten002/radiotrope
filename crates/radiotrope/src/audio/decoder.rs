@@ -88,7 +88,11 @@ const AOT_USAC: u32 = 42;
 /// core of an AAC+ stream does, at the rate it declares, and that is plain
 /// AAC. That is the decoder of this stream, not the one the program
 /// chose: a stream the system's decoder turns down goes to another.
-fn is_aac_plus(params: &AudioCodecParameters, decoded_rate: u32, decodes_sbr: bool) -> bool {
+pub(super) fn is_aac_plus(
+    params: &AudioCodecParameters,
+    decoded_rate: u32,
+    decodes_sbr: bool,
+) -> bool {
     let core_rate = match params.extra_data.as_deref().and_then(audio_specific_config) {
         Some((AOT_SBR | AOT_PS, core)) => return decodes_sbr || decoded_rate > core,
         Some((AOT_USAC, _)) => return false,
