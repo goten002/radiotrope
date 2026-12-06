@@ -53,6 +53,13 @@ const NEEDS_TERMINAL: &str =
 fn main() -> ExitCode {
     init_logging();
     let cli = Cli::parse();
+    if let Some(kind) = cli
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         eprintln!("{NEEDS_TERMINAL}");
         return ExitCode::FAILURE;

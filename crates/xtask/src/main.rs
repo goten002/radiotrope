@@ -142,4 +142,82 @@ mod tests {
         }
         fs::remove_dir_all(&out).unwrap();
     }
+
+    /// The options that have an environment variable: `--kebab-name` and
+    /// `RADIOTROPE_KEBAB_NAME`
+    const WITH_VARIABLE: [&str; 5] = [
+        "aac-decoder",
+        "renderer",
+        "updates",
+        "data-dir",
+        "log-level",
+    ];
+
+    #[test]
+    fn each_option_with_a_variable_names_it_in_its_help() {
+        let mut found = 0;
+        for cmd in commands() {
+            for arg in cmd.get_arguments() {
+                let Some(long) = arg.get_long() else {
+                    continue;
+                };
+                if !WITH_VARIABLE.contains(&long) {
+                    continue;
+                }
+                found += 1;
+                let variable = format!("RADIOTROPE_{}", long.to_uppercase().replace('-', "_"));
+                let help = arg.get_help().map(|h| h.to_string()).unwrap_or_default();
+                assert!(
+                    help.contains(&format!("Also: {variable}")),
+                    "{} --{long}: {help}",
+                    cmd.get_name()
+                );
+            }
+        }
+        assert!(found >= 3, "the options were not found");
+    }
+
+    #[test]
+    fn the_three_programs_take_the_same_aac_decoder_names() {
+        let names = |cmd: &clap::Command| -> Vec<String> {
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some("aac-decoder"))
+                .unwrap_or_else(|| panic!("{} has no --aac-decoder", cmd.get_name()));
+            arg.get_possible_values()
+                .iter()
+                .flat_map(|v| {
+                    v.get_name_and_aliases()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let [app, cli, probe] = commands();
+        assert_eq!(names(&app), names(&cli));
+        assert_eq!(names(&app), names(&probe));
+        assert_eq!(
+            names(&app),
+            [
+                "audiotoolbox",
+                "mediafoundation",
+                "mf",
+                "fdk",
+                "built-in",
+                "builtin"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_man_pages_show_the_start_up_options() {
+        let out = std::env::temp_dir().join(format!("radiotrope-xtask-man-{}", std::process::id()));
+        man_and_completions(&out).unwrap();
+        for name in ["radiotrope", "radiotrope-cli", "radiotrope-probe"] {
+            let page = fs::read_to_string(out.join(format!("man/{name}.1"))).unwrap();
+            assert!(page.contains("aac\\-decoder"), "{name}: {page}");
+            assert!(page.contains("RADIOTROPE_AAC_DECODER"), "{name}");
+        }
+        fs::remove_dir_all(&out).unwrap();
+    }
 }

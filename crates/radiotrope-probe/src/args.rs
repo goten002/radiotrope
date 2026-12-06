@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::Parser;
 
 /// The Radiotrope station checker: on air or not, the format, and what is playing
@@ -55,6 +56,24 @@ pub struct Args {
     /// answers listeners (some refuse agents they don't know).
     #[arg(long, value_name = "TEXT")]
     pub user_agent: Option<String>,
+
+    /// The AAC decoder: audiotoolbox (macOS), mediafoundation (Windows),
+    /// fdk (the system's libfdk-aac) or built-in (AAC-LC only). One this
+    /// system lacks gives way to the usual choice.
+    /// Also: RADIOTROPE_AAC_DECODER.
+    #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
+    pub aac_decoder: Option<String>,
+}
+
+/// The names `--aac-decoder` takes, with the short ones the variable takes
+/// too
+pub fn aac_decoders() -> PossibleValuesParser {
+    PossibleValuesParser::new([
+        PossibleValue::new("audiotoolbox"),
+        PossibleValue::new("mediafoundation").alias("mf"),
+        PossibleValue::new("fdk"),
+        PossibleValue::new("built-in").alias("builtin"),
+    ])
 }
 
 /// Shown after the options in `--help`, in the same layout as the terminal

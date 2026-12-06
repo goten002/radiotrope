@@ -121,7 +121,15 @@ fn main() {
     log_file::log_panics();
 
     init_logging();
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
+    if let Some(kind) = args
+        .start
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
 
     #[cfg(feature = "ui-snapshots")]
     if let Some(out_dir) = args.ui_snapshots {
@@ -142,12 +150,12 @@ fn main() {
 
     // `--mcp` relays the agent to the running player and never opens a
     // window of its own
-    if args.mcp && !args.standalone {
+    if args.actions.mcp && !args.actions.standalone {
         std::process::exit(mcp::local::run_relay());
     }
 
     // `--quit` closes the running player, e.g. for an installer
-    if args.quit {
+    if args.actions.quit {
         std::process::exit(match instance::ask_to_quit() {
             Ok(_) => 0,
             Err(e) => {
@@ -160,7 +168,7 @@ fn main() {
     // `--start-at-login on|off` (macOS): what View > System Tray > Start at
     // Login does, for scripts and the package's checks
     #[cfg(all(target_os = "macos", feature = "desktop"))]
-    if let Some(choice) = args.start_at_login.as_deref() {
+    if let Some(choice) = args.actions.start_at_login.as_deref() {
         std::process::exit(start_at_login_from_the_command_line(choice == "on"));
     }
 
@@ -168,12 +176,12 @@ fn main() {
     // messages go to the log file. Not with `--mcp`, whose client reads
     // what we print.
     #[cfg(all(any(free_desktop, target_os = "macos"), feature = "desktop"))]
-    if !args.mcp {
+    if !args.actions.mcp {
         log_file::set_up();
     }
 
     // One player per user; a second launch brings the first one forward
-    let instance = if args.standalone {
+    let instance = if args.actions.standalone {
         None
     } else {
         match instance::acquire() {
@@ -232,7 +240,7 @@ fn main() {
     let favorites_saver = favorites_ui::start_saver(&favorites);
 
     // `--mcp --standalone`: serve this agent on stdio, in this process
-    if args.mcp {
+    if args.actions.mcp {
         let mcp_tx = cmd_tx.clone();
         let mcp_state = shared_state.clone();
         let mcp_favs = favorites.clone();
@@ -841,6 +849,26 @@ fn start_up_failed(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// A bad command line: clap's message, also in a message box where
+/// nobody may read stderr (a Windows shortcut, `open --args` on macOS),
+/// and clap's exit status. `--help` and `--version` print as usual.
+fn usage_failed(error: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        error.exit();
+    }
+    let _ = error.print();
+    #[cfg(feature = "desktop")]
+    if message_box_wanted() {
+        show_message_box(&error.render().to_string());
+    }
+    std::process::exit(error.exit_code());
+}
+
 /// Print `message` on stderr (which is the log file when the player was
 /// started from the desktop), and show it in a message box where nobody
 /// may read either: always on Windows, whose release build has no
@@ -851,13 +879,19 @@ fn tell_user(message: &str) {
     eprintln!("{message}");
     #[cfg(feature = "desktop")]
     if message_box_wanted() {
-        let _ = rfd::MessageDialog::new()
-            .set_title("Radiotrope")
-            .set_description(message)
-            .set_level(rfd::MessageLevel::Error)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
+        show_message_box(message);
     }
+}
+
+/// An error message in a box with an OK button
+#[cfg(feature = "desktop")]
+fn show_message_box(message: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_title("Radiotrope")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 /// Whether [`tell_user`] shows a message box too

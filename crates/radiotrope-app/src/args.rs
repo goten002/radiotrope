@@ -2,31 +2,18 @@
 //! clap and std in it: `cargo xtask` includes it to write the man page and
 //! the shell completions, so the program itself carries no code for them.
 
-use clap::Parser;
+use clap::builder::{PossibleValue, PossibleValuesParser};
+use clap::{Args as Group, Parser};
 
 /// Radiotrope, an internet radio player
 #[derive(Parser)]
 #[command(name = "radiotrope", version, after_help = AFTER_HELP)]
 pub struct Args {
-    /// Connect an AI agent over MCP on stdio. Talks to the running player,
-    /// starting it first if needed, so all agents share one player.
-    #[arg(long)]
-    pub mcp: bool,
+    #[command(flatten)]
+    pub actions: Actions,
 
-    /// With --mcp: run a separate player for this agent alone
-    #[arg(long, requires = "mcp")]
-    pub standalone: bool,
-
-    /// Close the running player and wait for it to exit (installers use
-    /// this before an update). Succeeds when none is running.
-    #[arg(long, conflicts_with = "mcp")]
-    pub quit: bool,
-
-    /// macOS: turn Start at Login on or off (the LaunchAgent file) and
-    /// exit, as View > System Tray > Start at Login does
-    #[cfg(target_os = "macos")]
-    #[arg(long, hide = true, conflicts_with_all = ["mcp", "quit"], value_parser = ["on", "off"])]
-    pub start_at_login: Option<String>,
+    #[command(flatten)]
+    pub start: StartUp,
 
     #[cfg(feature = "ui-snapshots")]
     #[arg(long, hide = true, conflicts_with = "mcp", value_name = "OUT_DIR")]
@@ -61,6 +48,55 @@ pub struct Args {
     pub accent: Option<(u8, u8, u8)>,
 }
 
+/// What to do instead of opening the player
+#[derive(Group)]
+#[command(next_help_heading = "Actions")]
+pub struct Actions {
+    /// Connect an AI agent over MCP on stdio. Talks to the running player,
+    /// starting it first if needed, so all agents share one player.
+    #[arg(long)]
+    pub mcp: bool,
+
+    /// With --mcp: run a separate player for this agent alone
+    #[arg(long, requires = "mcp")]
+    pub standalone: bool,
+
+    /// Close the running player and wait for it to exit (installers use
+    /// this before an update). Succeeds when none is running.
+    #[arg(long, conflicts_with = "mcp")]
+    pub quit: bool,
+
+    /// macOS: turn Start at Login on or off (the LaunchAgent file) and
+    /// exit, as View > System Tray > Start at Login does
+    #[cfg(target_os = "macos")]
+    #[arg(long, hide = true, conflicts_with_all = ["mcp", "quit"], value_parser = ["on", "off"])]
+    pub start_at_login: Option<String>,
+}
+
+/// How the player starts. Each has an environment variable too; the
+/// option wins over it. A player already running keeps its own.
+#[derive(Group, Default)]
+#[command(next_help_heading = "Start-up options")]
+pub struct StartUp {
+    /// The AAC decoder: audiotoolbox (macOS), mediafoundation (Windows),
+    /// fdk (the system's libfdk-aac) or built-in (AAC-LC only). One this
+    /// system lacks gives way to the usual choice.
+    /// Also: RADIOTROPE_AAC_DECODER.
+    #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
+    pub aac_decoder: Option<String>,
+}
+
+/// The names `--aac-decoder` takes, with the short ones the variable takes
+/// too
+pub fn aac_decoders() -> PossibleValuesParser {
+    PossibleValuesParser::new([
+        PossibleValue::new("audiotoolbox"),
+        PossibleValue::new("mediafoundation").alias("mf"),
+        PossibleValue::new("fdk"),
+        PossibleValue::new("built-in").alias("builtin"),
+    ])
+}
+
 /// Shown after the options in `--help`, in the same layout as the terminal
 /// player's and the station checker's
 const AFTER_HELP: &str = "\
@@ -73,4 +109,6 @@ Examples:
   radiotrope --quit           Close the open player
 
 Environment:
-  RUST_LOG=radiotrope=debug   More log output; send it to a file with 2>log.txt";
+  RUST_LOG=radiotrope=debug   More log output; send it to a file with 2>log.txt
+  SLINT_BACKEND=winit-software
+                              Slint's own choice of renderer";

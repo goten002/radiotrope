@@ -2,6 +2,7 @@
 //! but clap and std in it: `cargo xtask` includes it to write the man page
 //! and the shell completions, so the program itself carries no code for them.
 
+use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::Parser;
 
 /// Shown after the options in `--help`. The keys are the main ones from the
@@ -47,6 +48,13 @@ pub struct Cli {
     /// on your favorites.
     #[arg(value_name = "STATION")]
     pub station: Vec<String>,
+
+    /// The AAC decoder: audiotoolbox (macOS), mediafoundation (Windows),
+    /// fdk (the system's libfdk-aac) or built-in (AAC-LC only). One this
+    /// system lacks gives way to the usual choice.
+    /// Also: RADIOTROPE_AAC_DECODER.
+    #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
+    pub aac_decoder: Option<String>,
 }
 
 impl Cli {
@@ -56,4 +64,15 @@ impl Cli {
         let trimmed = joined.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
+}
+
+/// The names `--aac-decoder` takes, with the short ones the variable takes
+/// too
+pub fn aac_decoders() -> PossibleValuesParser {
+    PossibleValuesParser::new([
+        PossibleValue::new("audiotoolbox"),
+        PossibleValue::new("mediafoundation").alias("mf"),
+        PossibleValue::new("fdk"),
+        PossibleValue::new("built-in").alias("builtin"),
+    ])
 }

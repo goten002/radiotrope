@@ -245,9 +245,12 @@ why (`AAC: Media Foundation failed on 8 packets in a row: going on with
 libfdk-aac`), and the first time also which decoder that is:
 `AAC decoder, second choice: FDK (system), libfdk-aac decoder <version>` or
 `AAC decoder, second choice: built-in AAC-LC` and why. To compare the
-decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`, `=mediafoundation` (or
-`=mf`), `=fdk` or `=built-in` (or `=builtin`) picks one that the system has;
-if it doesn't have it, the log says so and the usual choice plays.
+decoders, start a program with `--aac-decoder=audiotoolbox`,
+`=mediafoundation` (or `=mf`), `=fdk` or `=built-in` (or `=builtin`), or set
+`RADIOTROPE_AAC_DECODER` to one of those names; the option wins over the
+variable. It picks one that the system has; if it doesn't have it, the log
+says so and the usual choice plays. A name the option doesn't know is an
+error; one the variable doesn't know is a warning in the log.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,

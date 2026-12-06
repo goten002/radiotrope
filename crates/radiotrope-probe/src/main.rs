@@ -55,6 +55,13 @@ fn main() {
             std::process::exit(code);
         }
     };
+    if let Some(kind) = args
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
     std::process::exit(run(args));
 }
 
@@ -341,4 +348,25 @@ fn show_progress() -> bool {
 /// the codes as text.
 fn terminal_codes() -> bool {
     !cfg!(windows) || std::env::var_os("WT_SESSION").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::builder::TypedValueParser;
+    use radiotrope::audio::AacDecoderKind;
+
+    #[test]
+    fn the_aac_decoder_names_are_the_engines() {
+        let values: Vec<_> = super::args::aac_decoders()
+            .possible_values()
+            .unwrap()
+            .collect();
+        let names: Vec<&str> = values.iter().map(|v| v.get_name()).collect();
+        assert_eq!(names, AacDecoderKind::NAMES);
+        for value in &values {
+            for name in value.get_name_and_aliases() {
+                assert!(AacDecoderKind::from_name(name).is_some(), "{name}");
+            }
+        }
+    }
 }
