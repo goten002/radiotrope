@@ -749,21 +749,24 @@ fn scroll_to_below(search: &mut Search, below: f32) {
 fn the_next_page_is_asked_for_screens_before_the_end() {
     let mut search = Search::open_default();
     let screens = search.ui.get_browse_prefetch_screens();
+    let rows = search.ui.get_browse_prefetch_rows();
     assert!(screens >= 2.0, "at least two screens ahead: {screens}");
+    assert!(rows >= 30, "at least 30 rows ahead: {rows}");
     let (view, _) = list_heights(&search);
+    let ahead = (screens * view).max(rows as f32 * 56.0);
     // A screen further than that: nothing yet
-    scroll_to_below(&mut search, (screens + 1.0) * view);
+    scroll_to_below(&mut search, ahead + view);
     for _ in 0..3 {
         search.frame();
     }
     assert!(!search.ui.get_search_loading_more());
     assert_eq!(search.directory.asked("cursor=100"), 0);
     // Within it, well before the end
-    scroll_to_below(&mut search, (screens - 1.0) * view);
+    scroll_to_below(&mut search, ahead - view);
     assert!(
         search.ui.get_search_loading_more(),
-        "asked for {} screens from the end",
-        screens - 1.0
+        "asked for {} px from the end",
+        ahead - view
     );
     search.frames_until("the next page", |ui| !ui.get_search_loading_more());
     assert_eq!(search.rows(), 200);

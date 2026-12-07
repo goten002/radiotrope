@@ -709,10 +709,12 @@ export component StationBrowserDialog inherits Rectangle {
     // its streams): the row plays that one from now on. It is played next.
     callback stream-picked(int, int);
 
-    // How many screens from the end of the list its next page is asked
-    // for: one at a fast fling's speed is about 200 ms, more than a page
-    // takes on a usual link
+    // How far from the end of the list its next page is asked for: 3
+    // screens, and at least half a page of rows (on the kiosk's short
+    // view 3 screens are not much). Half a page is about half a second
+    // of a fast fling, more than a page takes on a slow link.
     out property <float> prefetch-screens: 3;
+    out property <int> prefetch-rows: 50;
     // The next page has taken a moment: a thin line runs along the bottom
     // of the list. A quick page shows nothing but its rows.
     out property <bool> more-hint;
@@ -1600,7 +1602,8 @@ export component StationBrowserDialog inherits Rectangle {
                             let down = self.content-y < self.last-y;
                             self.last-y = self.content-y;
                             if down && self.content-height + self.content-y - self.height
-                                    < root.prefetch-screens * self.height {
+                                    < max(root.prefetch-screens * self.height,
+                                        root.prefetch-rows * rows.row-height) {
                                 root.fetch-more();
                             }
                         }
@@ -1713,7 +1716,8 @@ export component StationBrowserDialog inherits Rectangle {
                                     // for the next page, also when the list
                                     // is too short to scroll
                                     if (root.search-results.length - index) * rows.row-height
-                                            < (root.prefetch-screens + 1) * results-flick.height {
+                                            < results-flick.height + max(root.prefetch-screens * results-flick.height,
+                                                root.prefetch-rows * rows.row-height) {
                                         root.fetch-more();
                                     }
                                 }
