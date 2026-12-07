@@ -744,3 +744,239 @@ fn measure_soak() {
         }
     }
 }
+
+/// Where the next pages of a scrolled list come from
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    /// The disk cache, fresh: no request
+    Fresh,
+    /// The disk cache, past its time: each page is asked about with its
+    /// ETag and is a 304
+    Stale,
+    /// Nothing cached: each page comes from the directory
+    Cold,
+}
+
+struct ScrollSetup {
+    name: &'static str,
+    size: (f32, f32),
+    touch: bool,
+    keep_buffer: bool,
+    source: Source,
+    /// How fast the wheel turns, in pixels a second
+    speed: f32,
+}
+
+/// The directory's time to answer a station list, as the live API takes
+/// (30 to 75 ms measured, SNAP-1); also for a 304
+const LATENCY: Duration = Duration::from_millis(60);
+
+/// The next pages a measured list is scrolled through
+const SCROLLED_PAGES: usize = 3;
+
+/// A list's row, in logical pixels (Theme.row-media)
+const ROW: f32 = 56.0;
+
+/// Scroll Search Stations' list down at a steady speed in real time, as a
+/// hand on the wheel does, through [`SCROLLED_PAGES`] next pages: when
+/// each page was asked for, how far from the end, each step until it was
+/// on screen, and how long the list stood still at its end.
+///
+/// ```sh
+/// UX2R_OUT=<folder> UX2R_LABEL=before cargo test --release -p radiotrope-app \
+///     --bin radiotrope measure_scroll -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_scroll() {
+    let mut runs = Vec::new();
+    for (name, size, touch, keep_buffer) in [
+        ("desktop 800x600", (800.0, 600.0), false, false),
+        ("kiosk 800x480 touch", (800.0, 480.0), true, true),
+    ] {
+        for source in [Source::Fresh, Source::Stale, Source::Cold] {
+            for speed in [2000.0, 5000.0] {
+                let setup = ScrollSetup {
+                    name,
+                    size,
+                    touch,
+                    keep_buffer,
+                    source,
+                    speed,
+                };
+                // Each on a thread of its own: Slint's platform is the thread's
+                let run = std::thread::spawn(move || scroll_timeline(&setup))
+                    .join()
+                    .expect("the run finished");
+                println!("{}", serde_json::to_string(&run).expect("JSON"));
+                runs.push(run);
+            }
+        }
+    }
+    let file = out_file("scroll");
+    std::fs::write(&file, serde_json::to_string_pretty(&runs).expect("JSON")).expect("the file");
+    println!("wrote {}", file.display());
+}
+
+/// Set every file of the response cache past its time
+fn make_old(cache: &radiotrope_app::network::ApiCache) {
+    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+    for entry in std::fs::read_dir(cache.dir()).expect("the cache").flatten() {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(entry.path())
+            .and_then(|file| file.set_modified(old));
+    }
+}
+
+fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
+    use crate::browse_ui::TIMELINE;
+    let options = Options {
+        size: Size::Exact(setup.size.0, setup.size.1),
+        touch: setup.touch,
+        ..Options::default()
+    };
+    let mut search = Search::open("search-popular", options, setup.keep_buffer);
+    search.directory.delay("/v1/stations", LATENCY);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider = || {
+        RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory")
+    };
+    // The pages seen before, in the disk cache
+    if !matches!(setup.source, Source::Cold) {
+        crate::browse_ui::use_directory(provider());
+        search.search("");
+        for _ in 0..SCROLLED_PAGES + 1 {
+            search.next_page();
+        }
+    }
+    if matches!(setup.source, Source::Stale) {
+        make_old(&cache);
+    }
+    // A new session: the directory client knows no cursors yet
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    search.logos_shown();
+    // A moment to look at the first page
+    search.frames_for(Duration::from_millis(400));
+    let view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * ROW;
+
+    crate::context::lock(&TIMELINE).clear();
+    let mut frames: Vec<(Instant, f32, usize, bool, Frame)> = Vec::new();
+    let clock = search.time.get();
+    let start = Instant::now();
+    let target = 100 * (SCROLLED_PAGES + 1);
+    let deadline = start + Duration::from_secs(60);
+    let mut last = start;
+    let mut triggers = Vec::new();
+    let mut was_loading = false;
+    loop {
+        let now = Instant::now();
+        assert!(now < deadline, "the list never scrolled through");
+        // The wheel turns by what this frame's time covers
+        search.wheel(-setup.speed * (now - last).as_secs_f32());
+        last = now;
+        // The window's clock follows the wall clock (frame() adds 16 ms)
+        search
+            .time
+            .set(clock + start.elapsed().saturating_sub(Duration::from_millis(16)));
+        let frame = search.frame();
+        let y = -search.ui.get_browse_scroll();
+        let loading = search.ui.get_search_loading_more();
+        if loading && !was_loading {
+            let below = search.rows() as f32 - (y + view) / ROW;
+            triggers.push(serde_json::json!({
+                "at_row": search.rows(),
+                "rows_below_view": (below * 10.0).round() / 10.0,
+                "ms_to_the_end_at_this_speed": ms(Duration::from_secs_f32(
+                    (below * ROW / setup.speed).max(0.0)
+                )),
+            }));
+        }
+        was_loading = loading;
+        frames.push((Instant::now(), y, search.rows(), loading, frame));
+        if search.rows() >= target && !loading && y + view > (target as f32 - 10.0) * ROW {
+            break;
+        }
+        // Until the next frame: what the other threads hand over comes in
+        let next = now + Duration::from_micros(16_667);
+        while let Some(wait) = next.checked_duration_since(Instant::now()) {
+            if search.jobs.run_next(wait).is_none() {
+                break;
+            }
+        }
+    }
+
+    // Each page's steps, from the moment the list asked for it
+    let timeline = crate::context::lock(&TIMELINE).clone();
+    let at = |what: &str, offset: usize| {
+        timeline
+            .iter()
+            .find(|(_, step, of)| *step == what && *of == offset)
+            .map(|(at, ..)| *at)
+    };
+    let mut pages = Vec::new();
+    let mut stalls = Vec::new();
+    for page in 1..=SCROLLED_PAGES {
+        let offset = page * 100;
+        let Some(asked) = at("asked", offset) else {
+            continue;
+        };
+        let step = |from: Option<Instant>, to: Option<Instant>| match (from, to) {
+            (Some(from), Some(to)) => ms(to.saturating_duration_since(from)).into(),
+            _ => serde_json::Value::Null,
+        };
+        let (taken, paced, fetched, shown) = (
+            at("taken", offset),
+            at("paced", offset),
+            at("fetched", offset),
+            at("shown", offset),
+        );
+        // The first frame drawn after the rows came
+        let drawn = shown.and_then(|shown| {
+            frames
+                .iter()
+                .find(|(t, ..)| *t >= shown)
+                .map(|(t, ..)| *t)
+        });
+        // The list stood still at its end (the wheel turned, the rows did
+        // not move) while this page was on its way
+        let mut still = Duration::ZERO;
+        for pair in frames.windows(2) {
+            let ((t0, y0, ..), (t1, y1, rows, ..)) = (&pair[0], &pair[1]);
+            if *t1 > asked && *rows <= offset && (y1 - y0).abs() < 0.5 {
+                still += *t1 - *t0;
+            }
+        }
+        stalls.push(still);
+        pages.push(serde_json::json!({
+            "offset": offset,
+            "queue_ms": step(Some(asked), taken),
+            "pace_wait_ms": step(taken, paced),
+            "fetch_ms": step(paced, fetched),
+            "to_window_and_shown_ms": step(fetched, shown),
+            "drawn_ms": step(shown, drawn),
+            "asked_to_on_screen_ms": step(Some(asked), drawn),
+            "list_stood_still_ms": ms(still),
+        }));
+    }
+    let landing: Vec<Duration> = frames
+        .windows(2)
+        .filter(|pair| pair[1].2 > pair[0].2)
+        .map(|pair| pair[1].4.total())
+        .collect();
+    serde_json::json!({
+        "setup": setup.name,
+        "drawing": if setup.keep_buffer { "what changed" } else { "whole frame" },
+        "source": format!("{:?}", setup.source),
+        "speed_px_s": setup.speed,
+        "view_px": view,
+        "triggers": triggers,
+        "pages": pages,
+        "stood_still_ms_total": ms(stalls.iter().sum()),
+        "frames": spread(&totals(&frames.iter().map(|f| f.4).collect::<Vec<_>>())),
+        "landing_frame": spread(&landing),
+    })
+}

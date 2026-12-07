@@ -503,9 +503,8 @@ impl RadiotropeProvider {
     }
 
     /// A provider for the API at `base_url` that caches in `cache` (for
-    /// testing what the cache does)
-    #[cfg(test)]
-    fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
+    /// testing and measuring what the cache does)
+    pub fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
         Ok(Self {
             client: HttpClient::new()?.with_cache(Some(cache)),
             base_url: base_url.into(),

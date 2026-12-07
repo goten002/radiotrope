@@ -23,6 +23,19 @@ use crate::favorites_list::refresh_favorites;
 use crate::player_ui::play_station_with_metadata;
 use crate::{row_logos, App, BrowseStation, FilterEntry};
 
+/// When each step of a next page happened, with its offset: asked for,
+/// taken by the search thread, let go by its pace, fetched, shown. The
+/// measurements read it (`search_review_measure`).
+#[cfg(test)]
+pub(crate) static TIMELINE: Mutex<Vec<(std::time::Instant, &'static str, usize)>> =
+    Mutex::new(Vec::new());
+
+/// Note a step of a page in [`TIMELINE`] (nothing outside the tests)
+fn mark(_what: &'static str, _offset: usize) {
+    #[cfg(test)]
+    lock(&TIMELINE).push((std::time::Instant::now(), _what, _offset));
+}
+
 /// Wire the Search Stations window: searching and paging, the rows'
 /// logos, the star and Play on a row, and the country and genre filters
 pub(crate) fn setup(
@@ -181,6 +194,7 @@ pub(crate) fn setup(
                 ui.set_search_loading_more(false);
                 return;
             }
+            mark("asked", offset);
             worker.ask(PageRequest {
                 query,
                 offset,
@@ -628,6 +642,7 @@ impl SearchWorker {
                             }
                             waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
                         };
+                        mark("taken", request.offset);
                         // Not sooner than the directory allows: a request
                         // made meanwhile takes this one's place
                         while let Some(wait) = pace.wait() {
@@ -641,10 +656,12 @@ impl SearchWorker {
                         }
                         request
                     };
+                    mark("paced", request.offset);
                     pace.sent();
                     let (results, rest) = match browse_directory() {
                         Ok(directory) => {
                             let results = fetch_browse_page(&directory, &request);
+                            mark("fetched", request.offset);
                             (results, directory.take_busy())
                         }
                         Err(e) => (Err(e), None),
@@ -805,6 +822,7 @@ fn show_answer(
             Ok(results) => {
                 lock(&browse.state).next = request.offset + request.limit;
                 show_browse_results(&ui, results, true, browse);
+                mark("shown", request.offset);
                 // A page that came after the dialog closed: the closed
                 // list is no longer for it
                 if !ui.get_browse_open() {

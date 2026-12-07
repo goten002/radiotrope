@@ -105,7 +105,14 @@ impl Directory {
                         return;
                     }
                     let mut header = String::new();
+                    // The ETag a cached list was stored with, if sent
+                    let mut if_none_match = None;
                     while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("if-none-match") {
+                                if_none_match = Some(value.trim().to_string());
+                            }
+                        }
                         header.clear();
                     }
                     let target = line.split(' ').nth(1).unwrap_or("").to_string();
@@ -165,9 +172,29 @@ impl Directory {
                         let (status, body) = answer(&origin, &target, total);
                         (status, "application/json", body.into_bytes())
                     };
+                    // A station list carries an ETag, as the directory's
+                    // do: asked with it, an unchanged list is a 304
+                    let etag = (list && status == 200).then(|| {
+                        {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        body.hash(&mut hash);
+                        format!("W/\"{:016x}\"", hash.finish())
+                    }
+                    });
+                    if etag.is_some() && etag == if_none_match {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n",
+                            etag.unwrap_or_default()
+                        );
+                        return;
+                    }
+                    let tag = etag.map(|tag| format!("ETag: {tag}\r\n")).unwrap_or_default();
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n\
+                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{tag}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
