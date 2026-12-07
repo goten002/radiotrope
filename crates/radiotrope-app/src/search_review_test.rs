@@ -175,12 +175,10 @@ impl Directory {
                     // A station list carries an ETag, as the directory's
                     // do: asked with it, an unchanged list is a 304
                     let etag = (list && status == 200).then(|| {
-                        {
                         use std::hash::{Hash, Hasher};
                         let mut hash = std::collections::hash_map::DefaultHasher::new();
                         body.hash(&mut hash);
                         format!("W/\"{:016x}\"", hash.finish())
-                    }
                     });
                     if etag.is_some() && etag == if_none_match {
                         let _ = write!(
@@ -191,7 +189,9 @@ impl Directory {
                         );
                         return;
                     }
-                    let tag = etag.map(|tag| format!("ETag: {tag}\r\n")).unwrap_or_default();
+                    let tag = etag
+                        .map(|tag| format!("ETag: {tag}\r\n"))
+                        .unwrap_or_default();
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{tag}\
@@ -724,6 +724,185 @@ fn a_new_search_drops_the_next_page_of_the_old_list() {
     assert_eq!(search.rows(), 200);
     let last = search.ui.get_search_results().row_data(199);
     assert_eq!(last.map(|station| station.name), Some("fast 200".into()));
+}
+
+/// The list's view and content, in logical pixels: the view rounded up to
+/// whole rows (the rows the list keeps, less two either side), so within a
+/// row of the real one
+fn list_heights(search: &Search) -> (f32, f32) {
+    let view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * 56.0;
+    (view, search.rows() as f32 * 56.0 + 8.0)
+}
+
+/// Scroll the list so that `below` pixels of it are under the view
+fn scroll_to_below(search: &mut Search, below: f32) {
+    let (view, content) = list_heights(search);
+    search
+        .ui
+        .set_browse_scroll(-(content - view - below).max(0.0));
+    search.frame();
+}
+
+/// The next page is asked for while the view is still a few screens from
+/// the end of the list, not as it reaches it (SNAP-1)
+#[test]
+fn the_next_page_is_asked_for_screens_before_the_end() {
+    let mut search = Search::open_default();
+    let screens = search.ui.get_browse_prefetch_screens();
+    assert!(screens >= 2.0, "at least two screens ahead: {screens}");
+    let (view, _) = list_heights(&search);
+    // A screen further than that: nothing yet
+    scroll_to_below(&mut search, (screens + 1.0) * view);
+    for _ in 0..3 {
+        search.frame();
+    }
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.directory.asked("cursor=100"), 0);
+    // Within it, well before the end
+    scroll_to_below(&mut search, (screens - 1.0) * view);
+    assert!(
+        search.ui.get_search_loading_more(),
+        "asked for {} screens from the end",
+        screens - 1.0
+    );
+    search.frames_until("the next page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.directory.asked("cursor=100"), 1);
+
+    // A new list put at its top asks for nothing, short as it is
+    search
+        .ui
+        .invoke_search_typed("few".into(), "".into(), "".into(), "popular".into());
+    search.frames_until("the new list", |ui| !ui.get_search_loading());
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(search.directory.asked("cursor="), 1);
+    assert!(!search.ui.get_search_loading_more());
+}
+
+/// A page the disk cache has is shown at once: no request, and no wait for
+/// the search thread's pace, also right after the page before (SNAP-1)
+#[test]
+fn a_page_in_the_disk_cache_is_shown_with_no_request_and_no_wait() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    search.next_page();
+    search.next_page();
+    // A new session; every request would now hang
+    crate::browse_ui::use_directory(provider());
+    let asked = search.directory.asked("/v1/stations");
+    search.directory.hold("/v1/stations");
+    crate::context::lock(&crate::browse_ui::TIMELINE).clear();
+    search.search("");
+    search.next_page();
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    assert_eq!(
+        search.directory.asked("/v1/stations"),
+        asked,
+        "nothing sent"
+    );
+    let steps: Vec<(&str, usize)> = crate::context::lock(&crate::browse_ui::TIMELINE)
+        .iter()
+        .map(|(_, step, offset)| (*step, *offset))
+        .collect();
+    for offset in [0, 100, 200] {
+        assert!(steps.contains(&("cached", offset)), "{offset}: {steps:?}");
+        assert!(
+            !steps.contains(&("paced", offset)),
+            "{offset} paced: {steps:?}"
+        );
+    }
+    search.directory.let_go("/v1/stations");
+}
+
+/// While the next page loads nothing changes on screen, unless it takes a
+/// moment: then a thin line runs along the bottom of the list. The list
+/// doesn't move when the page comes, and that frame is the only one drawn
+/// (SNAP-1).
+#[test]
+fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    // Until nothing is drawn any more (the dialog's own animations end)
+    let mut quiet = 0;
+    for _ in 0..200 {
+        search.frame();
+        quiet = if search.drawn.is_none() { quiet + 1 } else { 0 };
+        if quiet == 5 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 5, "the window settles");
+    search.directory.hold("cursor=100");
+    // The logos of the rows scrolled to would draw them: held, so what is
+    // drawn is the page's alone
+    search.directory.hold("/logo/");
+    // At the very end of the list, the page still on its way
+    scroll_to_below(&mut search, 0.0);
+    assert!(search.ui.get_search_loading_more());
+    let (scroll, first) = (
+        search.ui.get_browse_scroll(),
+        search.ui.get_browse_visible_first(),
+    );
+    // A moment: nothing drawn, no footer and no line
+    search.frame();
+    // (The search field's caret blinks above the list: that may draw)
+    let field_bottom = 140;
+    for frame in 0..12 {
+        search.frame();
+        assert!(
+            search
+                .drawn
+                .is_none_or(|drawn| drawn.y + drawn.height as i32 <= field_bottom),
+            "drawn while the page loads ({frame}): {:?}",
+            search.drawn
+        );
+    }
+    assert!(!search.ui.get_browse_more_hint());
+    // It takes a while: the line
+    for _ in 0..10 {
+        search.frame();
+    }
+    assert!(search.ui.get_browse_more_hint());
+    let line = search.drawn.expect("the line is drawn");
+    assert!(line.height <= 2, "only the line: {line:?}");
+
+    search.directory.let_go("cursor=100");
+    search.frames_until("the next page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert!(!search.ui.get_browse_more_hint());
+    assert_eq!(
+        search.ui.get_browse_scroll(),
+        scroll,
+        "the list didn't move"
+    );
+    assert_eq!(search.ui.get_browse_visible_first(), first);
+
+    // A quick page in the middle of the list: the frame that adds it is
+    // the only one drawn for it, and the rows in view stay as they are
+    let view = list_heights(&search).0;
+    scroll_to_below(&mut search, 2.0 * view);
+    search.frames_until("the page after", |ui| !ui.get_search_loading_more());
+    for _ in 0..2 {
+        search.frame();
+        assert!(
+            search
+                .drawn
+                .is_none_or(|drawn| drawn.y + drawn.height as i32 <= field_bottom),
+            "nothing more is drawn for the page: {:?}",
+            search.drawn
+        );
+    }
+    assert_eq!(search.rows(), 300);
+    assert!(!search.ui.get_browse_more_hint());
+    search.directory.let_go("/logo/");
 }
 
 #[test]

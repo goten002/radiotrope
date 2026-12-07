@@ -755,7 +755,13 @@ enum Source {
     Stale,
     /// Nothing cached: each page comes from the directory
     Cold,
+    /// Nothing cached, and a slow link: each page takes [`SLOW`]
+    Slow,
 }
+
+/// A slow link's time to answer (Wi-Fi far from the router, a phone's
+/// hotspot)
+const SLOW: Duration = Duration::from_millis(300);
 
 struct ScrollSetup {
     name: &'static str,
@@ -763,8 +769,10 @@ struct ScrollSetup {
     touch: bool,
     keep_buffer: bool,
     source: Source,
-    /// How fast the wheel turns, in pixels a second
+    /// How fast the wheel turns, in pixels a second (0: swipes)
     speed: f32,
+    /// The list is a name typed (a short first page), scrolled at once
+    typed: bool,
 }
 
 /// The directory's time to answer a station list, as the live API takes
@@ -794,8 +802,20 @@ fn measure_scroll() {
         ("desktop 800x600", (800.0, 600.0), false, false),
         ("kiosk 800x480 touch", (800.0, 480.0), true, true),
     ] {
-        for source in [Source::Fresh, Source::Stale, Source::Cold] {
-            for speed in [2000.0, 5000.0] {
+        let mut runs_of = Vec::new();
+        for source in [Source::Fresh, Source::Stale, Source::Cold, Source::Slow] {
+            // 0: a swipe every half second, the list flung (a touchpad
+            // or a finger)
+            for speed in [2000.0, 5000.0, 0.0] {
+                runs_of.push((source, speed, false));
+            }
+        }
+        // A name typed, its 20 rows scrolled as soon as they show
+        for source in [Source::Fresh, Source::Cold] {
+            runs_of.push((source, 2000.0, true));
+        }
+        for (source, speed, typed) in runs_of {
+            {
                 let setup = ScrollSetup {
                     name,
                     size,
@@ -803,6 +823,7 @@ fn measure_scroll() {
                     keep_buffer,
                     source,
                     speed,
+                    typed,
                 };
                 // Each on a thread of its own: Slint's platform is the thread's
                 let run = std::thread::spawn(move || scroll_timeline(&setup))
@@ -837,17 +858,29 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
         ..Options::default()
     };
     let mut search = Search::open("search-popular", options, setup.keep_buffer);
-    search.directory.delay("/v1/stations", LATENCY);
+    let latency = if matches!(setup.source, Source::Slow) {
+        SLOW
+    } else {
+        LATENCY
+    };
+    search.directory.delay("/v1/stations", latency);
     let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
         .expect("a cache folder");
     let base = search.directory.base.clone();
-    let provider = || {
-        RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory")
-    };
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
     // The pages seen before, in the disk cache
-    if !matches!(setup.source, Source::Cold) {
+    let name = if setup.typed { "Station" } else { "" };
+    if matches!(setup.source, Source::Fresh | Source::Stale) {
         crate::browse_ui::use_directory(provider());
-        search.search("");
+        if setup.typed {
+            search
+                .ui
+                .invoke_search_typed(name.into(), "".into(), "".into(), "popular".into());
+            search.frames_until("the first page", |ui| !ui.get_search_loading());
+        } else {
+            search.search(name);
+        }
         for _ in 0..SCROLLED_PAGES + 1 {
             search.next_page();
         }
@@ -857,17 +890,34 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
     }
     // A new session: the directory client knows no cursors yet
     crate::browse_ui::use_directory(provider());
-    search.search("");
-    search.logos_shown();
-    // A moment to look at the first page
-    search.frames_for(Duration::from_millis(400));
-    let view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * ROW;
+    let view;
+    if setup.typed {
+        // Something else on screen first, so the typed name is a new list
+        search.search("");
+        search.frames_for(Duration::from_millis(400));
+        view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * ROW;
+        search
+            .ui
+            .invoke_search_typed(name.into(), "".into(), "".into(), "popular".into());
+        search.frames_until("the first page", |ui| !ui.get_search_loading());
+    } else {
+        search.search(name);
+        search.logos_shown();
+        // A moment to look at the first page
+        search.frames_for(Duration::from_millis(400));
+        view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * ROW;
+    }
+    let first_rows = search.rows();
 
     crate::context::lock(&TIMELINE).clear();
-    let mut frames: Vec<(Instant, f32, usize, bool, Frame)> = Vec::new();
+    let mut frames: Vec<(Instant, f32, usize, bool, Frame, f32)> = Vec::new();
+    let mut fling = Fling::default();
+    // How far the wheel has asked the list to go
+    let mut wheeled = 0.0_f32;
+    let first_y = -search.ui.get_browse_scroll();
     let clock = search.time.get();
     let start = Instant::now();
-    let target = 100 * (SCROLLED_PAGES + 1);
+    let target = first_rows + 100 * SCROLLED_PAGES;
     let deadline = start + Duration::from_secs(60);
     let mut last = start;
     let mut triggers = Vec::new();
@@ -876,7 +926,13 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
         let now = Instant::now();
         assert!(now < deadline, "the list never scrolled through");
         // The wheel turns by what this frame's time covers
-        search.wheel(-setup.speed * (now - last).as_secs_f32());
+        if setup.speed > 0.0 {
+            let turn = setup.speed * (now - last).as_secs_f32();
+            search.wheel(-turn);
+            wheeled += turn;
+        } else {
+            fling.step(&search.ui, now - start);
+        }
         last = now;
         // The window's clock follows the wall clock (frame() adds 16 ms)
         search
@@ -890,13 +946,16 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
             triggers.push(serde_json::json!({
                 "at_row": search.rows(),
                 "rows_below_view": (below * 10.0).round() / 10.0,
-                "ms_to_the_end_at_this_speed": ms(Duration::from_secs_f32(
-                    (below * ROW / setup.speed).max(0.0)
+                "ms_to_the_end_at_this_speed": (setup.speed > 0.0).then(|| ms(
+                    Duration::from_secs_f32((below * ROW / setup.speed).max(0.0))
                 )),
             }));
         }
         was_loading = loading;
-        frames.push((Instant::now(), y, search.rows(), loading, frame));
+        // What the wheel asked for and the list didn't go (it is behind
+        // by a wheel animation's worth, and by what its end swallowed)
+        let behind = first_y + wheeled - y;
+        frames.push((Instant::now(), y, search.rows(), loading, frame, behind));
         if search.rows() >= target && !loading && y + view > (target as f32 - 10.0) * ROW {
             break;
         }
@@ -919,8 +978,8 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
     };
     let mut pages = Vec::new();
     let mut stalls = Vec::new();
-    for page in 1..=SCROLLED_PAGES {
-        let offset = page * 100;
+    for page in 0..SCROLLED_PAGES {
+        let offset = first_rows + page * 100;
         let Some(asked) = at("asked", offset) else {
             continue;
         };
@@ -928,19 +987,20 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
             (Some(from), Some(to)) => ms(to.saturating_duration_since(from)).into(),
             _ => serde_json::Value::Null,
         };
-        let (taken, paced, fetched, shown) = (
+        let (taken, mut paced, mut fetched, shown) = (
             at("taken", offset),
             at("paced", offset),
             at("fetched", offset),
             at("shown", offset),
         );
+        // Served from the disk cache with no request: not paced
+        let cached = at("cached", offset);
+        if cached.is_some() {
+            (paced, fetched) = (taken, cached);
+        }
         // The first frame drawn after the rows came
-        let drawn = shown.and_then(|shown| {
-            frames
-                .iter()
-                .find(|(t, ..)| *t >= shown)
-                .map(|(t, ..)| *t)
-        });
+        let drawn =
+            shown.and_then(|shown| frames.iter().find(|(t, ..)| *t >= shown).map(|(t, ..)| *t));
         // The list stood still at its end (the wheel turned, the rows did
         // not move) while this page was on its way
         let mut still = Duration::ZERO;
@@ -951,8 +1011,24 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
             }
         }
         stalls.push(still);
+        // Scroll the end swallowed: how much further behind the list is
+        // after the page than before it was asked for, in time at this speed
+        let behind_at = |t: Instant| {
+            frames
+                .iter()
+                .rev()
+                .find(|f| f.0 <= t)
+                .or(frames.first())
+                .map(|f| f.5)
+                .unwrap_or(0.0)
+        };
+        let lost = drawn.filter(|_| setup.speed > 0.0).map(|drawn| {
+            let after = behind_at(drawn + Duration::from_millis(150));
+            (after - behind_at(asked)).max(0.0)
+        });
         pages.push(serde_json::json!({
             "offset": offset,
+            "cache_only": cached.is_some(),
             "queue_ms": step(Some(asked), taken),
             "pace_wait_ms": step(taken, paced),
             "fetch_ms": step(paced, fetched),
@@ -960,6 +1036,8 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
             "drawn_ms": step(shown, drawn),
             "asked_to_on_screen_ms": step(Some(asked), drawn),
             "list_stood_still_ms": ms(still),
+            "scroll_lost_px": lost.map(|px| (px * 10.0).round() / 10.0),
+            "scroll_lost_ms": lost.map(|px| ms(Duration::from_secs_f32(px / setup.speed))),
         }));
     }
     let landing: Vec<Duration> = frames
@@ -971,12 +1049,98 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
         "setup": setup.name,
         "drawing": if setup.keep_buffer { "what changed" } else { "whole frame" },
         "source": format!("{:?}", setup.source),
+        "typed": setup.typed,
+        "latency_ms": ms(latency),
         "speed_px_s": setup.speed,
         "view_px": view,
         "triggers": triggers,
         "pages": pages,
         "stood_still_ms_total": ms(stalls.iter().sum()),
+        "flings": fling_travels(&frames, &fling.starts),
         "frames": spread(&totals(&frames.iter().map(|f| f.4).collect::<Vec<_>>())),
         "landing_frame": spread(&landing),
     })
+}
+
+/// A swipe up the list every half second: pressed, dragged 3 frames at
+/// about 4000 px a second, let go, and the list goes on by itself
+#[derive(Default)]
+struct Fling {
+    /// When each swipe was let go
+    starts: Vec<Duration>,
+    /// The frame of the swipe going on, if one is
+    at: Option<usize>,
+}
+
+impl Fling {
+    fn step(&mut self, ui: &App, since: Duration) {
+        let size = ui.window().size().to_logical(ui.window().scale_factor());
+        let x = size.width * 0.6;
+        let top = size.height * 0.85;
+        let swipe = Duration::from_millis(500) * (self.starts.len() as u32 + 1);
+        let position = |frame: usize| slint::LogicalPosition::new(x, top - 66.0 * frame as f32);
+        match self.at {
+            None if since >= swipe => {
+                ui.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: position(0),
+                });
+                ui.window().dispatch_event(WindowEvent::PointerPressed {
+                    position: position(0),
+                    button: slint::platform::PointerEventButton::Left,
+                });
+                self.at = Some(1);
+            }
+            Some(frame) if frame <= 3 => {
+                ui.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: position(frame),
+                });
+                self.at = Some(frame + 1);
+            }
+            Some(frame) => {
+                ui.window().dispatch_event(WindowEvent::PointerReleased {
+                    position: position(frame - 1),
+                    button: slint::platform::PointerEventButton::Left,
+                });
+                self.starts.push(since);
+                self.at = None;
+            }
+            None => {}
+        }
+    }
+}
+
+/// How far each swipe took the list (from one let-go to the next), and
+/// whether a page was on its way then: a swipe that met the end of the
+/// list stops there
+fn fling_travels(
+    frames: &[(Instant, f32, usize, bool, Frame, f32)],
+    starts: &[Duration],
+) -> serde_json::Value {
+    let Some(first) = frames.first().map(|f| f.0) else {
+        return serde_json::Value::Null;
+    };
+    let y_at = |since: Duration| {
+        frames
+            .iter()
+            .rev()
+            .find(|f| f.0 - first <= since)
+            .map(|f| (f.1, f.3, f.2))
+            .unwrap_or((0.0, false, 0))
+    };
+    let mut travels = Vec::new();
+    for pair in starts.windows(2) {
+        let (from, _, rows_from) = y_at(pair[0]);
+        let (to, _, rows_to) = y_at(pair[1]);
+        // A page was asked for and not yet there at some point of it
+        let waited = frames.iter().any(|f| {
+            let at = f.0 - first;
+            at >= pair[0] && at < pair[1] && f.3
+        });
+        travels.push(serde_json::json!({
+            "px": (to - from).round(),
+            "page_on_its_way": waited,
+            "rows": [rows_from, rows_to],
+        }));
+    }
+    travels.into()
 }
