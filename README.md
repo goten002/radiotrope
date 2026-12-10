@@ -764,7 +764,7 @@ Other variables:
 | Variable | What it does |
 |----------|--------------|
 | `RUST_LOG` | A detailed log filter (env_logger's), for example `RUST_LOG=radiotrope=debug,reqwest=info`. `--log-level` and `RADIOTROPE_LOG_LEVEL` win over it |
-| `SLINT_BACKEND` | Slint's own choice of backend and renderer, for example `winit-software`. Used when `--renderer` is `auto` |
+| `SLINT_BACKEND` | Slint's own choice of backend and renderer, for example `winit-software`. Its renderer is used when `--renderer` is `auto` |
 | `NO_COLOR` | No colors in `radiotrope-cli` and `radiotrope-probe` |
 | `RADIOTROPE_UPDATES` at build time | The most the build will ever do about updates (see [Updates](#updates)) |
 
@@ -774,6 +774,13 @@ Actions, which do something and exit, have no variable: `--mcp`
 A second start while the player runs only brings its window forward: its
 start-up options are left out, and the player keeps its own. `radiotrope --mcp`
 with options starts the player with them when none runs.
+
+When the window can't open, or an option is wrong, the player says so on
+stderr and in its log file, and in a message box where nobody reads those:
+always on Windows, and on macOS and Linux when it wasn't started from a
+terminal. On Linux and the BSDs the box needs `zenity`; without it the
+message is on stderr and in the log only. `radiotrope --mcp` never shows a
+box: the agent's program reads its stderr.
 
 More about `--data-dir`:
 

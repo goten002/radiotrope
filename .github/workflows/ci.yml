@@ -154,7 +154,7 @@ jobs:
           weston --backend=headless --socket=wayland-ci --idle-time=0 >weston.log 2>&1 &
           for _ in $(seq 100); do test -S "$XDG_RUNTIME_DIR/wayland-ci" && break; sleep 0.1; done
           test -S "$XDG_RUNTIME_DIR/wayland-ci" || { cat weston.log; exit 1; }
-          WAYLAND_DISPLAY=wayland-ci cargo test -p radiotrope-app --test start_up -- --nocapture
+          WAYLAND_DISPLAY=wayland-ci cargo test -p radiotrope-app --test start_up -- --nocapture || { echo "--- weston.log"; cat weston.log; exit 1; }
 
   # AAC+ (HE-AAC) plays through the system's libfdk-aac, loaded at run time.
   # The Test job has no such library, so there the AAC+ tests skip and the
