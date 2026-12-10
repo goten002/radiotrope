@@ -46,6 +46,8 @@ struct Directory {
     /// Station lists answered 429 ("busy", Retry-After: 1 s) before the
     /// directory answers again
     busy: Arc<Mutex<usize>>,
+    /// The Retry-After of those answers, in seconds
+    retry_after: Arc<AtomicUsize>,
     /// When each station list was asked for, with its request
     lists: Arc<Mutex<Vec<(Instant, String)>>>,
 }
@@ -72,6 +74,7 @@ impl Directory {
             failing: Default::default(),
             stations: Arc::new(AtomicUsize::new(2500)),
             busy: Default::default(),
+            retry_after: Arc::new(AtomicUsize::new(1)),
             lists: Default::default(),
         };
         let (requests, delays, held, failing, stations) = (
@@ -82,11 +85,13 @@ impl Directory {
             directory.stations.clone(),
         );
         let (busy, lists) = (directory.busy.clone(), directory.lists.clone());
+        let retry_after = directory.retry_after.clone();
         let logo = Arc::new(logo_png());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let (busy, lists) = (busy.clone(), lists.clone());
+                let retry_after = retry_after.clone();
                 let (requests, delays, held, failing, stations, origin, logo) = (
                     requests.clone(),
                     delays.clone(),
@@ -137,9 +142,10 @@ impl Directory {
                         let body = r#"{"error":"rate_limited"}"#;
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n\
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {}\r\n\
                              Content-Type: application/json\r\nContent-Length: {}\r\n\
                              Connection: close\r\n\r\n{body}",
+                            retry_after.load(Ordering::Relaxed),
                             body.len()
                         );
                         return;
@@ -576,6 +582,16 @@ impl Search {
         }
     }
 
+    /// Frames until the directory has been asked for `part` (a piece of a
+    /// request's path and query)
+    fn until_asked(&mut self, part: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.directory.asked(part) == 0 {
+            assert!(Instant::now() < deadline, "{part} was never asked for");
+            self.frames_for(Duration::from_millis(5));
+        }
+    }
+
     /// Search for `name` as the dialog does, and wait for the first page
     fn search(&mut self, name: &str) -> Vec<Frame> {
         self.ui
@@ -824,6 +840,45 @@ fn a_page_in_the_disk_cache_is_shown_with_no_request_and_no_wait() {
     search.directory.let_go("/v1/stations");
 }
 
+/// A busy directory's wait holds no page the disk cache has: the list is
+/// shown at once, with the directory still left alone (SNAP-1)
+#[test]
+fn a_list_in_the_disk_cache_does_not_wait_for_a_busy_directory() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    crate::browse_ui::use_directory(
+        RadiotropeProvider::with_base_url_and_cache(&search.directory.base, cache)
+            .expect("a directory"),
+    );
+    // A list in the cache, then another on screen
+    search.search("");
+    search.search("jazz");
+    // The directory is busy, for longer than a test waits
+    search.directory.retry_after.store(30, Ordering::Relaxed);
+    search.directory.set_busy(100);
+    search
+        .ui
+        .invoke_search_stations("rock".into(), "".into(), "".into(), "popular".into());
+    search.until_asked("q=rock");
+    let asked = search.directory.asked("/v1/stations");
+    crate::context::lock(&crate::browse_ui::TIMELINE).clear();
+    // Back to the first list: `search` gives up long before those 30 s
+    search.search("");
+    assert_eq!(search.first_name(), "Station 1");
+    assert_eq!(
+        search.directory.asked("/v1/stations"),
+        asked,
+        "nothing sent"
+    );
+    let steps: Vec<&str> = crate::context::lock(&crate::browse_ui::TIMELINE)
+        .iter()
+        .map(|(_, step, _)| *step)
+        .collect();
+    assert!(steps.contains(&"cached"), "{steps:?}");
+    assert!(!steps.contains(&"paced"), "{steps:?}");
+}
+
 /// While the next page loads nothing changes on screen, unless it takes a
 /// moment: then a thin line runs along the bottom of the list. The list
 /// doesn't move when the page comes, and that frame is the only one drawn
@@ -869,6 +924,7 @@ fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
         );
     }
     assert!(!search.ui.get_browse_more_hint());
+    search.shot("snap-end-of-list-page-on-its-way");
     // It takes a while: the line
     for _ in 0..10 {
         search.frame();
@@ -876,6 +932,7 @@ fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
     assert!(search.ui.get_browse_more_hint());
     let line = search.drawn.expect("the line is drawn");
     assert!(line.height <= 2, "only the line: {line:?}");
+    search.shot("snap-end-of-list-page-is-slow");
 
     search.directory.let_go("cursor=100");
     search.frames_until("the next page", |ui| !ui.get_search_loading_more());
@@ -887,6 +944,8 @@ fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
         "the list didn't move"
     );
     assert_eq!(search.ui.get_browse_visible_first(), first);
+    search.frame();
+    search.shot("snap-end-of-list-page-came");
 
     // A quick page in the middle of the list: the frame that adds it is
     // the only one drawn for it, and the rows in view stay as they are
@@ -1223,6 +1282,12 @@ fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
             .ui
             .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
         search.frames_for(Duration::from_millis(80));
+        // The first is with the directory before the next is asked for.
+        // (It is sent a moment after the list the dialog opened on: how
+        // soon the others follow must not decide which one hangs.)
+        if name == "hang-a" {
+            search.until_asked("q=hang-a");
+        }
     }
     assert_eq!(
         search.directory.asked("q=hang"),
@@ -1316,9 +1381,16 @@ fn answer_draws(search: &mut Search, shot: &str) -> Vec<Option<Drawn>> {
         waiting.len(),
         waiting.iter().flatten().collect::<Vec<_>>()
     );
-    // Waiting: the field's row at most (its caret), or the busy line
+    // Waiting: the field's row at most (its caret), or the busy line. The
+    // line may come in the frame the caret blinks in (when the answer
+    // takes longer than the line waits, which is up to the machine): the
+    // box around both is taller, but what is drawn is still less than a
+    // row of the list (56 px of the list's 672, over 37000 pixels).
     assert!(
-        waiting.iter().flatten().all(|drawn| drawn.height <= 64),
+        waiting
+            .iter()
+            .flatten()
+            .all(|drawn| drawn.height <= 64 || drawn.pixels <= 30_000),
         "{shot}: drawn while waiting: {waiting:?}"
     );
     // The answer: the list, once, in one frame

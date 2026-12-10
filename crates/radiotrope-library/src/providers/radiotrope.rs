@@ -225,6 +225,8 @@ thread_local! {
     /// This thread's requests are answered from the response cache only
     /// (see [`RadiotropeProvider::from_cache_only`])
     static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Something asked for meanwhile was not in the response cache
+    static CACHE_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl RadiotropeProvider {
@@ -269,10 +271,11 @@ impl RadiotropeProvider {
     /// only a fresh answer is taken, and nothing is sent.
     fn get_cached<T: DeserializeOwned>(&self, url: reqwest::Url, ttl: Duration) -> Result<T> {
         if CACHE_ONLY.get() {
-            return self
-                .client
-                .get_fresh(&format!("GET {url}"), ttl)
-                .ok_or_else(|| AppError::NotFound("Not in the response cache".into()));
+            let fresh = self.client.get_fresh(&format!("GET {url}"), ttl);
+            if fresh.is_none() {
+                CACHE_MISSED.set(true);
+            }
+            return fresh.ok_or_else(|| AppError::NotFound("Not in the response cache".into()));
         }
         self.client
             .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
@@ -288,11 +291,21 @@ impl RadiotropeProvider {
     /// needs fresh there, and nothing sent. `None` when it would have to
     /// ask the directory (or it failed). A caller that spaces out its
     /// requests serves a cached page this way first, with no wait.
+    ///
+    /// One miss is enough for `None`, also where `ask` goes on without the
+    /// answer (a genre's or a programme type's code looked up by name):
+    /// what it then says is not what the directory would.
     pub fn from_cache_only<T>(&self, ask: impl FnOnce(&Self) -> Result<T>) -> Option<T> {
         let was = CACHE_ONLY.replace(true);
+        let missed_before = CACHE_MISSED.replace(false);
         let answer = ask(self);
         CACHE_ONLY.set(was);
-        answer.ok()
+        let missed = CACHE_MISSED.replace(missed_before);
+        // Within another `from_cache_only`, that one missed too
+        if missed && was {
+            CACHE_MISSED.set(true);
+        }
+        answer.ok().filter(|_| !missed)
     }
 
     /// Whether the directory said it is busy (HTTP 429) since this was
@@ -1340,6 +1353,17 @@ mod tests {
         // Past its time: not served from the cache alone
         make_old(&cache);
         assert!(again.from_cache_only(|p| page(p, 2)).is_none());
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+
+        // A programme type given by name is looked up in a list the cache
+        // doesn't have: no answer, not "no such type, so no stations"
+        let jazz = StationFilter {
+            category: Some("Jazz music".into()),
+            ..Default::default()
+        };
+        assert!(again
+            .from_cache_only(|p| p.search_filtered(&jazz, 2, 0))
+            .is_none());
         assert_eq!(seen.lock().unwrap().len(), asked + 1);
         let _ = std::fs::remove_dir_all(cache.dir());
     }

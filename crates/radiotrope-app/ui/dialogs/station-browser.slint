@@ -160,16 +160,18 @@ component StationRow inherits Rectangle {
                 // to the row's station or place in the list would run again
                 // over the rows whenever the list changes (a page added),
                 // drawing them for its length (SNAP-1).
+                // (The open menu's fill is under the fade, so a press
+                // still shows on it.)
+                if root.has-streams && root.streams-open: Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.hover-bg;
+                }
                 Rectangle {
                     visible: root.has-streams;
                     border-radius: Theme.radius-sm;
                     background: streams-touch.pressed ? Theme.pressed-bg : Theme.hover-bg;
                     opacity: streams-touch.pressed || streams-touch.has-hover ? 1 : 0;
                     animate opacity { duration: Theme.fast; }
-                }
-                if root.has-streams && root.streams-open: Rectangle {
-                    border-radius: Theme.radius-sm;
-                    background: Theme.hover-bg;
                 }
 
                 // The button, for screen readers (a role can't depend on

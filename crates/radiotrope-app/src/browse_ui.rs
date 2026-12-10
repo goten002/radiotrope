@@ -643,12 +643,17 @@ impl SearchWorker {
                         waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                // A request made within `wait`, if one is
+                // A request made within `wait`, if one is. One made since
+                // the last was taken is there already: its wake-up came
+                // when nobody waited, so it is looked for first.
                 let newer_within = |wait| {
-                    let waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (mut waiting, _) = ready
-                        .wait_timeout(waiting, wait)
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if waiting.is_none() {
+                        waiting = ready
+                            .wait_timeout(waiting, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
                     waiting.take()
                 };
                 'requests: loop {

@@ -62,7 +62,7 @@ fn spread(times: &[Duration]) -> serde_json::Value {
 
 impl Search {
     /// Save the window as it was drawn last, when `UX2R_SHOTS` names a folder
-    fn shot(&self, name: &str) {
+    pub(super) fn shot(&self, name: &str) {
         let Ok(folder) = std::env::var("UX2R_SHOTS") else {
             return;
         };
