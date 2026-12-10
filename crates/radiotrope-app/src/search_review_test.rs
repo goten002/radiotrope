@@ -408,6 +408,24 @@ impl Frame {
     }
 }
 
+impl Search {
+    /// Save the window as it was drawn last, when `UX2R_SHOTS` names a folder
+    fn shot(&self, name: &str) {
+        let Ok(folder) = std::env::var("UX2R_SHOTS") else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&folder);
+        let name = name.replace([' ', '(', ')'], "-");
+        let _ = image::save_buffer(
+            std::path::Path::new(&folder).join(format!("{name}.png")),
+            self.pixels.as_bytes(),
+            self.pixels.width(),
+            self.pixels.height(),
+            image::ColorType::Rgb8,
+        );
+    }
+}
+
 static FOLDERS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
