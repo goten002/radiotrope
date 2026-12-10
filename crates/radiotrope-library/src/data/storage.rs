@@ -31,8 +31,10 @@ pub struct DataDirs {
     /// agent token, paired phones. The local (not roaming) app data folder
     /// on Windows; the config folder elsewhere.
     pub local: Option<PathBuf>,
-    /// In portable mode, the `data` folder beside the program
-    pub portable: Option<PathBuf>,
+    /// The one folder that holds all of them: the folder `--data-dir` or
+    /// `RADIOTROPE_DATA_DIR` names, or in portable mode the `data` folder
+    /// beside the program
+    pub root: Option<PathBuf>,
 }
 
 /// The system's folders, before portable mode is considered
@@ -65,24 +67,79 @@ impl SystemDirs {
 }
 
 impl DataDirs {
-    /// The folders to use: all inside `portable` when given, the system's
-    /// otherwise
-    pub fn choose(portable: Option<&Path>, system: SystemDirs) -> Self {
-        match portable {
+    /// The folders to use: all inside `root` when given (`config`,
+    /// `cache` and `local`), the system's otherwise
+    pub fn choose(root: Option<&Path>, system: SystemDirs) -> Self {
+        match root {
             Some(root) => Self {
                 config: Some(root.join("config")),
                 cache: Some(root.join("cache")),
                 local: Some(root.join("local")),
-                portable: Some(root.to_path_buf()),
+                root: Some(root.to_path_buf()),
             },
             None => Self {
                 config: system.config,
                 cache: system.cache,
                 local: system.local,
-                portable: None,
+                root: None,
             },
         }
     }
+}
+
+/// The variable that names a folder for everything, as `--data-dir` does
+pub const DATA_DIR_VARIABLE: &str = "RADIOTROPE_DATA_DIR";
+
+/// The folder `--data-dir` or [`DATA_DIR_VARIABLE`] named, made absolute
+static CHOSEN_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The folder for everything: the argument's, or else the variable's (an
+/// empty one counts as unset). The path is made absolute, so it still
+/// holds once the program has moved to another working folder.
+pub fn pick_data_dir(
+    argument: Option<&Path>,
+    variable: Option<&std::ffi::OsStr>,
+) -> std::io::Result<Option<PathBuf>> {
+    let dir = argument
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| variable.filter(|v| !v.is_empty()).map(Path::new));
+    dir.map(std::path::absolute).transpose()
+}
+
+/// Keep everything in one folder of the user's choice (`--data-dir`, or
+/// else [`DATA_DIR_VARIABLE`]), as Windows portable mode does: settings,
+/// favorites, the cache, the log and the player's lock and socket. Call it
+/// before anything reads a folder. Returns the folder, made absolute and
+/// made if missing, or `None` when neither names one.
+///
+/// A folder that can't be made is an error, not a quiet fall back to the
+/// usual folders: a sandbox (Flatpak, Snap) may not reach it.
+pub fn use_data_dir(argument: Option<&Path>) -> Result<Option<PathBuf>> {
+    let variable = std::env::var_os(DATA_DIR_VARIABLE);
+    let Some(dir) = pick_data_dir(argument, variable.as_deref())
+        .map_err(|e| AppError::Config(format!("Radiotrope can't use the data folder: {e}")))?
+    else {
+        return Ok(None);
+    };
+    fs::create_dir_all(&dir).map_err(|e| {
+        AppError::Config(format!(
+            "Radiotrope can't use the data folder {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if DIRS.get().is_some() || CHOSEN_ROOT.set(dir.clone()).is_err() {
+        return Err(AppError::Config(format!(
+            "The data folder {} was chosen too late",
+            dir.display()
+        )));
+    }
+    Ok(Some(dir))
+}
+
+/// The folder `--data-dir` or [`DATA_DIR_VARIABLE`] named, if one did
+/// (not Windows portable mode's)
+pub fn data_dir_option() -> Option<&'static Path> {
+    CHOSEN_ROOT.get().map(PathBuf::as_path)
 }
 
 /// The portable data folder for a program in `program_dir`: its `data`
@@ -107,10 +164,16 @@ fn portable_root() -> Option<PathBuf> {
     None
 }
 
-/// This process's folders, worked out once
+/// This process's folders, once worked out
+static DIRS: OnceLock<DataDirs> = OnceLock::new();
+
+/// This process's folders, worked out once: the folder of [`use_data_dir`],
+/// or else portable mode's, or else the system's
 pub fn data_dirs() -> &'static DataDirs {
-    static DIRS: OnceLock<DataDirs> = OnceLock::new();
-    DIRS.get_or_init(|| DataDirs::choose(portable_root().as_deref(), SystemDirs::current()))
+    DIRS.get_or_init(|| {
+        let root = CHOSEN_ROOT.get().cloned().or_else(portable_root);
+        DataDirs::choose(root.as_deref(), SystemDirs::current())
+    })
 }
 
 /// Get the application cache directory path (see [`data_dirs`])
@@ -642,14 +705,14 @@ mod tests {
         assert_eq!(dirs.config, system().config);
         assert_eq!(dirs.cache, system().cache);
         assert_eq!(dirs.local, system().local);
-        assert_eq!(dirs.portable, None);
+        assert_eq!(dirs.root, None);
     }
 
     #[test]
     fn portable_mode_keeps_everything_beside_the_program() {
         let root = PathBuf::from("/media/stick/Radiotrope/data");
         let dirs = DataDirs::choose(Some(&root), system());
-        assert_eq!(dirs.portable.as_deref(), Some(root.as_path()));
+        assert_eq!(dirs.root.as_deref(), Some(root.as_path()));
         // No folder of the user's profile is left
         for dir in [&dirs.config, &dirs.cache, &dirs.local] {
             let dir = dir.as_ref().unwrap();
@@ -703,8 +766,40 @@ mod tests {
         assert_eq!(config_dir().ok(), dirs.config);
         assert_eq!(cache_dir().ok(), dirs.cache);
         assert_eq!(local_dir().ok(), dirs.local);
-        // The test program has no marker beside it
-        assert_eq!(dirs.portable, None);
+        // The test program has no marker beside it, and no --data-dir
+        assert_eq!(dirs.root, None);
+        assert_eq!(data_dir_option(), None);
+    }
+
+    #[test]
+    fn the_argument_beats_the_variable() {
+        use std::ffi::OsStr;
+        let pick = |arg: Option<&str>, var: Option<&str>| {
+            pick_data_dir(arg.map(Path::new), var.map(OsStr::new)).unwrap()
+        };
+        // Made absolute: on Windows "/radio/a" gets the drive
+        let abs = |path: &str| Some(std::path::absolute(path).unwrap());
+        assert_eq!(pick(Some("/radio/a"), Some("/radio/b")), abs("/radio/a"));
+        assert_eq!(pick(None, Some("/radio/b")), abs("/radio/b"));
+        assert_eq!(pick(None, None), None);
+        // Empty means unset
+        assert_eq!(pick(None, Some("")), None);
+        assert_eq!(pick(Some(""), Some("/radio/b")), abs("/radio/b"));
+        // A relative folder is made absolute, in the working folder
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(pick(Some("radio"), None), Some(here.join("radio")));
+    }
+
+    #[test]
+    fn the_chosen_folder_keeps_everything_and_comes_before_portable_mode() {
+        // What data_dirs gives with --data-dir: the folder, whatever else
+        // there is
+        let root = PathBuf::from("/srv/radio-test");
+        let dirs = DataDirs::choose(Some(&root), system());
+        assert_eq!(dirs.config, Some(root.join("config")));
+        assert_eq!(dirs.cache, Some(root.join("cache")));
+        assert_eq!(dirs.local, Some(root.join("local")));
+        assert_eq!(dirs.root, Some(root));
     }
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]

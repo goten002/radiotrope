@@ -37,13 +37,19 @@ use ui::{ColorMode, Palette, View};
 
 /// Our crates' messages from info up; other libraries' only when they fail
 const DEFAULT_LOG: &str = "error,radiotrope=info";
-/// The engine's messages, one line each on stderr. `RUST_LOG` changes how
-/// much (for example `RUST_LOG=radiotrope=debug`).
-fn init_logging() {
+/// The engine's messages, one line each on stderr. `--log-level` (`level`),
+/// `RADIOTROPE_LOG_LEVEL` or `RUST_LOG` change how much (for example
+/// `--log-level=debug`).
+fn init_logging(level: Option<&str>) {
     use std::io::Write;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG))
+    let filter = radiotrope::log_level::filter_from_env(level, DEFAULT_LOG);
+    env_logger::Builder::new()
+        .parse_filters(&filter.filter)
         .format(|out, record| writeln!(out, "{}", record.args()))
         .init();
+    if let Some(warning) = filter.warning {
+        log::warn!("{warning}");
+    }
 }
 
 /// Shown when stdin or stdout is not a terminal (a pipe, cron, a script)
@@ -51,8 +57,20 @@ const NEEDS_TERMINAL: &str =
     "radiotrope-cli needs a terminal. To check stations from a script, use radiotrope-probe.";
 
 fn main() -> ExitCode {
-    init_logging();
     let cli = Cli::parse();
+    init_logging(cli.log_level.as_deref());
+    // Before anything reads a folder
+    if let Err(error) = radiotrope_library::data::storage::use_data_dir(cli.data_dir.as_deref()) {
+        eprintln!("radiotrope-cli: {error}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(kind) = cli
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         eprintln!("{NEEDS_TERMINAL}");
         return ExitCode::FAILURE;

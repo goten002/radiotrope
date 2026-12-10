@@ -27,11 +27,17 @@ extern "system" {
     fn SetConsoleCtrlHandler(handler: *const c_void, add: i32) -> i32;
 }
 
-/// Pick where this process writes: run before anything prints
+/// Write to the terminal we were started from, if any: run before
+/// anything prints (`--help` included)
 pub fn set_up() {
     if std::env::var_os(NO_CONSOLE_ENV).is_none() {
         attach_parent_console();
     }
+}
+
+/// With nobody reading stderr, send it to the log file. Run once the data
+/// folder is known (`--data-dir`), which holds the log.
+pub fn log_if_unread() {
     if !stderr_is_usable() {
         log_to_file();
     }

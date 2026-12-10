@@ -2,6 +2,7 @@
 //! but clap and std in it: `cargo xtask` includes it to write the man page
 //! and the shell completions, so the program itself carries no code for them.
 
+use clap::builder::{PossibleValue, PossibleValuesParser};
 use clap::Parser;
 
 /// Shown after the options in `--help`. The keys are the main ones from the
@@ -47,6 +48,24 @@ pub struct Cli {
     /// on your favorites.
     #[arg(value_name = "STATION")]
     pub station: Vec<String>,
+
+    /// The AAC decoder: audiotoolbox (macOS), mediafoundation (Windows),
+    /// fdk (the system's libfdk-aac) or built-in (AAC-LC only). One this
+    /// system lacks gives way to the usual choice.
+    /// Also: RADIOTROPE_AAC_DECODER.
+    #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
+    pub aac_decoder: Option<String>,
+
+    /// How much to log on stderr: error, warn, info, debug or
+    /// trace. Other libraries log their errors only.
+    /// Also: RADIOTROPE_LOG_LEVEL.
+    #[arg(long, value_name = "LEVEL", ignore_case = true, value_parser = ["error", "warn", "info", "debug", "trace"])]
+    pub log_level: Option<String>,
+
+    /// The data folder of a Radiotrope app started with --data-dir: its
+    /// favorites and settings. Also: RADIOTROPE_DATA_DIR.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl Cli {
@@ -56,4 +75,15 @@ impl Cli {
         let trimmed = joined.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
+}
+
+/// The names `--aac-decoder` takes, with the short ones the variable takes
+/// too
+pub fn aac_decoders() -> PossibleValuesParser {
+    PossibleValuesParser::new([
+        PossibleValue::new("audiotoolbox"),
+        PossibleValue::new("mediafoundation").alias("mf"),
+        PossibleValue::new("fdk"),
+        PossibleValue::new("built-in").alias("builtin"),
+    ])
 }

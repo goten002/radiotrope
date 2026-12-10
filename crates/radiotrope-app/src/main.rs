@@ -36,6 +36,7 @@ mod quit_ui;
 mod recording_ui;
 mod remote;
 mod remote_ui;
+mod renderer;
 mod row_logos;
 mod schedule_ui;
 mod shortcuts;
@@ -106,13 +107,25 @@ pub(crate) use window_settings::show_eq_presets;
 
 /// Our crates' messages from info up; other libraries' only when they fail
 const DEFAULT_LOG: &str = "error,radiotrope=info";
-/// The engine's messages, one line each on stderr. `RUST_LOG` changes how
-/// much (for example `RUST_LOG=radiotrope=debug`).
-fn init_logging() {
+/// The engine's messages, one line each on stderr. `--log-level` (`level`),
+/// `RADIOTROPE_LOG_LEVEL` or `RUST_LOG` change how much (for example
+/// `--log-level=debug`). Returns the warning about a bad variable, for
+/// [`say_once`]: stderr may yet become the log file.
+fn init_logging(level: Option<&str>) -> Option<String> {
     use std::io::Write;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG))
+    let filter = radiotrope::log_level::filter_from_env(level, DEFAULT_LOG);
+    env_logger::Builder::new()
+        .parse_filters(&filter.filter)
         .format(|out, record| writeln!(out, "{}", record.args()))
         .init();
+    filter.warning
+}
+
+/// Log a warning kept from before stderr was settled, once
+fn say_once(warning: &mut Option<String>) {
+    if let Some(warning) = warning.take() {
+        log::warn!("{warning}");
+    }
 }
 
 fn main() {
@@ -120,11 +133,41 @@ fn main() {
     windows_console::set_up();
     log_file::log_panics();
 
-    init_logging();
-    let args = Args::parse();
+    let mut args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
+    let mut log_warning = init_logging(args.start.log_level.as_deref());
+    // --data-dir: before anything reads a folder. Kept absolute, for the
+    // player the relay starts.
+    match radiotrope_app::data::storage::use_data_dir(args.start.data_dir.as_deref()) {
+        Ok(dir) => args.start.data_dir = dir,
+        Err(e) => start_up_failed(&e.to_string()),
+    }
+    #[cfg(windows)]
+    windows_console::log_if_unread();
+    // An action keeps the stderr it was started with; a player started
+    // from the desktop says it in its log file, below
+    if cfg!(windows) || args.actions.mcp || args.actions.quit {
+        say_once(&mut log_warning);
+    }
+    if let Some(kind) = args
+        .start
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
+    if let Some(mode) = args
+        .start
+        .updates
+        .as_deref()
+        .and_then(radiotrope_app::update::Mode::parse)
+    {
+        radiotrope_app::update::limit_this_run(mode);
+    }
 
     #[cfg(feature = "ui-snapshots")]
     if let Some(out_dir) = args.ui_snapshots {
+        say_once(&mut log_warning);
         let options = ui_snapshots::Options {
             theme: args.theme.unwrap_or_default(),
             scale: args.scale,
@@ -142,12 +185,12 @@ fn main() {
 
     // `--mcp` relays the agent to the running player and never opens a
     // window of its own
-    if args.mcp && !args.standalone {
-        std::process::exit(mcp::local::run_relay());
+    if args.actions.mcp && !args.actions.standalone {
+        std::process::exit(mcp::local::run_relay(&args.start.to_args()));
     }
 
     // `--quit` closes the running player, e.g. for an installer
-    if args.quit {
+    if args.actions.quit {
         std::process::exit(match instance::ask_to_quit() {
             Ok(_) => 0,
             Err(e) => {
@@ -160,7 +203,8 @@ fn main() {
     // `--start-at-login on|off` (macOS): what View > System Tray > Start at
     // Login does, for scripts and the package's checks
     #[cfg(all(target_os = "macos", feature = "desktop"))]
-    if let Some(choice) = args.start_at_login.as_deref() {
+    if let Some(choice) = args.actions.start_at_login.as_deref() {
+        say_once(&mut log_warning);
         std::process::exit(start_at_login_from_the_command_line(choice == "on"));
     }
 
@@ -168,17 +212,24 @@ fn main() {
     // messages go to the log file. Not with `--mcp`, whose client reads
     // what we print.
     #[cfg(all(any(free_desktop, target_os = "macos"), feature = "desktop"))]
-    if !args.mcp {
+    if !args.actions.mcp {
         log_file::set_up();
     }
+    say_once(&mut log_warning);
 
-    // One player per user; a second launch brings the first one forward
-    let instance = if args.standalone {
+    // One player per user; a second launch brings the first one forward.
+    // Its start-up options are left out: the player keeps its own.
+    // (A link handler is to be registered as `radiotrope -- %u`, so that a
+    // link is never read as an option.)
+    let instance = if args.actions.standalone {
         None
     } else {
         match instance::acquire() {
             instance::Acquire::Primary(guard) => Some(Arc::new(guard)),
             instance::Acquire::Running => {
+                if !args.start.to_args().is_empty() {
+                    log::debug!("Radiotrope is already running: this start's options are left out");
+                }
                 if !instance::ask_to_show() {
                     eprintln!("Radiotrope is already running");
                 }
@@ -193,6 +244,17 @@ fn main() {
 
     // View > Zoom: before any thread starts, and before the window is made
     view_options::apply_zoom();
+
+    // The renderer: before anything of Slint's is made. After the zoom,
+    // whose variable is set while only this thread runs: picking a
+    // renderer makes Slint's event loop at once.
+    let renderer = renderer::resolve(
+        args.start.renderer.as_deref(),
+        std::env::var(renderer::VARIABLE).ok().as_deref(),
+    );
+    if let Err(e) = renderer::apply(&renderer) {
+        start_up_failed(&window_error(&e, &renderer));
+    }
 
     // Shared command channel + state
     let (cmd_tx, cmd_rx) = bounded(64);
@@ -232,7 +294,7 @@ fn main() {
     let favorites_saver = favorites_ui::start_saver(&favorites);
 
     // `--mcp --standalone`: serve this agent on stdio, in this process
-    if args.mcp {
+    if args.actions.mcp {
         let mcp_tx = cmd_tx.clone();
         let mcp_state = shared_state.clone();
         let mcp_favs = favorites.clone();
@@ -273,7 +335,7 @@ fn main() {
     }
 
     // Create Slint UI
-    let ui = App::new().unwrap_or_else(|e| start_up_failed(&window_error(&e)));
+    let ui = App::new().unwrap_or_else(|e| start_up_failed(&window_error(&e, &renderer)));
     // What the window's handlers share
     let ctx = AppContext {
         ui: ui.as_weak(),
@@ -617,11 +679,30 @@ fn main() {
     // the window does.
     if !start_hidden {
         if let Err(e) = ui.show() {
-            start_up_failed(&window_error(&e));
+            start_up_failed(&window_error(&e, &renderer));
         }
     }
-    if let Err(e) = slint::run_event_loop_until_quit() {
-        eprintln!("Event loop ended: {e}");
+    let window_made = watch_window_made(&ui);
+    let result = slint::run_event_loop_until_quit();
+    // A player started in the tray has asked for no window yet where the
+    // desktop makes one only to show it (Wayland): an error there is the
+    // display going away, not a window that can't open. Windows and macOS
+    // make the hidden window at once.
+    let window_asked = !start_hidden || ui.window().is_visible() || !cfg!(free_desktop);
+    match loop_end(result, window_made.get(), window_asked) {
+        LoopEnd::Quit => {}
+        // No OpenGL: `show()` only asks for the window, which the event
+        // loop then fails to make
+        LoopEnd::StartUpFailed(e) => {
+            // Opened from the tray after playing there for a while: what
+            // every exit saves and finishes (a recording) comes first
+            if start_hidden {
+                let _ = ui.hide();
+                run_exit_work(&finish);
+            }
+            start_up_failed(&window_error(&e, &renderer))
+        }
+        LoopEnd::EndedLater(e) => eprintln!("Event loop ended: {e}"),
     }
     let _ = ui.hide();
     run_exit_work(&finish);
@@ -764,30 +845,165 @@ fn setup_start_at_login(ui: &App) {
     });
 }
 
-/// What to tell a user whose window didn't open (no display, no usable
-/// graphics driver: a remote session, a VM)
-fn window_error(error: &dyn std::fmt::Display) -> String {
-    format!(
-        "Radiotrope can't open its window: {error}. \
-         Try `SLINT_BACKEND=winit-software radiotrope`."
-    )
+/// How the event loop ended
+#[derive(Debug, PartialEq)]
+enum LoopEnd {
+    /// Quit, or the last window closed
+    Quit,
+    /// An error before the window that was asked for was ever made: the
+    /// player can't open it
+    StartUpFailed(String),
+    /// An error later (the display went away, e.g. at logout), or in a
+    /// player in the tray that never asked for its window: it ends the
+    /// player like closing the window does
+    EndedLater(String),
 }
 
-/// Say why the player can't start, in words rather than a panic, and end
-/// it. On Windows, whose release build has no terminal, in a message box
-/// too.
-fn start_up_failed(message: &str) -> ! {
-    eprintln!("{message}");
-    #[cfg(all(windows, feature = "desktop"))]
-    {
-        let _ = rfd::MessageDialog::new()
-            .set_title("Radiotrope")
-            .set_description(message)
-            .set_level(rfd::MessageLevel::Error)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
+/// What the end of the event loop means, from its result, whether the
+/// window was ever made, and whether it was ever asked for (a player
+/// started in the tray may not have)
+fn loop_end(
+    result: Result<(), impl std::fmt::Display>,
+    window_made: bool,
+    window_asked: bool,
+) -> LoopEnd {
+    match result {
+        Ok(()) => LoopEnd::Quit,
+        Err(e) if window_asked && !window_made => LoopEnd::StartUpFailed(e.to_string()),
+        Err(e) => LoopEnd::EndedLater(e.to_string()),
     }
+}
+
+/// Becomes true once the window and its renderer are made, which happens
+/// inside the event loop. Slint says so only when both worked.
+#[cfg(feature = "desktop")]
+fn watch_window_made(ui: &App) -> std::rc::Rc<std::cell::Cell<bool>> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    let made = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = made.clone();
+    let ui_weak = ui.as_weak();
+    let _ = slint::spawn_local(async move {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        if ui.window().winit_window().await.is_ok() {
+            flag.set(true);
+        }
+    });
+    made
+}
+
+/// The kiosk build's screen is made by `show()` itself
+#[cfg(not(feature = "desktop"))]
+fn watch_window_made(_ui: &App) -> std::rc::Rc<std::cell::Cell<bool>> {
+    std::rc::Rc::new(std::cell::Cell::new(true))
+}
+
+/// What to tell a user whose window didn't open (no display, no usable
+/// graphics driver: a remote session, a VM), and how to start it with the
+/// software renderer when that wasn't the one tried
+fn window_error(error: &dyn std::fmt::Display, renderer: &renderer::Choice) -> String {
+    let message = format!("Radiotrope can't open its window: {error}.");
+    if renderer.renderer == renderer::Renderer::Software {
+        return message;
+    }
+    format!("{message}\n\n{SOFTWARE_HINT}")
+}
+
+/// How to start the player with the software renderer, on this system
+const SOFTWARE_HINT: &str = if cfg!(windows) {
+    "Start it with the software renderer: `radiotrope.exe --renderer=software` \
+     (in a shortcut, add --renderer=software to its Target), or set \
+     RADIOTROPE_RENDERER=software."
+} else if cfg!(target_os = "macos") {
+    "Start it with the software renderer: \
+     `open -a Radiotrope --args --renderer=software`, or set \
+     RADIOTROPE_RENDERER=software."
+} else {
+    "Start it with the software renderer: `radiotrope --renderer=software`, \
+     or set RADIOTROPE_RENDERER=software."
+};
+
+/// Say why the player can't start, in words rather than a panic, and end
+/// it with status 1
+fn start_up_failed(message: &str) -> ! {
+    tell_user(message);
     std::process::exit(1);
+}
+
+/// A bad command line: clap's message, also in a message box where
+/// nobody may read stderr (a Windows shortcut, `open --args` on macOS),
+/// and clap's exit status. `--help` and `--version` print as usual.
+fn usage_failed(error: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+    ) {
+        error.exit();
+    }
+    let _ = error.print();
+    #[cfg(feature = "desktop")]
+    if message_box_wanted() {
+        show_message_box(&error.render().to_string());
+    }
+    std::process::exit(error.exit_code());
+}
+
+/// Print `message` on stderr (which is the log file when the player was
+/// started from the desktop), and show it in a message box where nobody
+/// may read either: always on Windows, whose release build has no
+/// terminal; on macOS, Linux and the BSDs when stderr is not a terminal;
+/// never for the `--mcp` relay ([`message_box_wanted`]).
+/// None of these boxes needs OpenGL, or an event loop of ours: Windows'
+/// and macOS' own (a system alert), and on Linux zenity, a GTK program
+/// that draws without it (when zenity is installed; without it, stderr
+/// and the log are all there is).
+fn tell_user(message: &str) {
+    eprintln!("{message}");
+    #[cfg(feature = "desktop")]
+    if message_box_wanted() {
+        show_message_box(message);
+    }
+}
+
+/// An error message in a box with an OK button
+#[cfg(feature = "desktop")]
+fn show_message_box(message: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_title("Radiotrope")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+/// Whether [`tell_user`] shows a message box too. Never for the `--mcp`
+/// relay: the agent's program reads its stderr, and would wait on a box
+/// for someone to press OK.
+#[cfg(feature = "desktop")]
+fn message_box_wanted() -> bool {
+    if is_relay(std::env::args_os().skip(1)) {
+        return false;
+    }
+    #[cfg(windows)]
+    return true;
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        !std::io::stderr().is_terminal()
+    }
+}
+
+/// Whether these arguments start the `--mcp` relay (not `--standalone`,
+/// which is a player). Read from the words themselves: a command line
+/// that clap refused has to be judged too.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+fn is_relay(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    let options: Vec<_> = args.take_while(|arg| arg != "--").collect();
+    options.iter().any(|arg| arg == "--mcp") && !options.iter().any(|arg| arg == "--standalone")
 }
 
 /// Quit the event loop on SIGTERM, SIGINT or SIGHUP. The signals are
@@ -913,5 +1129,117 @@ fn remote_window_hooks(
                 }
             });
         })),
+    }
+}
+
+#[cfg(test)]
+mod start_up_tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_valid_in_this_build() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        #[cfg(feature = "ui-snapshots")]
+        assert!(
+            Args::try_parse_from(["radiotrope", "--ui-snapshots=out", "--renderer=software"])
+                .is_err()
+        );
+        // The kiosk build has no FemtoVG
+        let femtovg = Args::try_parse_from(["radiotrope", "--renderer=femtovg"]);
+        assert_eq!(femtovg.is_ok(), cfg!(not(feature = "embedded")));
+    }
+
+    #[test]
+    fn the_relay_hands_the_start_up_options_to_the_player() {
+        let args = Args::try_parse_from([
+            "radiotrope",
+            "--mcp",
+            "--aac-decoder=FDK",
+            "--renderer",
+            "software",
+            "--data-dir",
+            "/srv/radio test",
+            "--log-level=debug",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.start.to_args(),
+            [
+                "--data-dir=/srv/radio test",
+                "--aac-decoder=FDK",
+                "--renderer=software",
+                "--log-level=debug"
+            ]
+        );
+        // Nothing to hand on: the player starts as it always did
+        let plain = Args::try_parse_from(["radiotrope", "--mcp"]).unwrap();
+        assert!(plain.start.to_args().is_empty());
+        // What is handed on is read back as it was given
+        let mut again = vec!["radiotrope".into()];
+        again.extend(args.start.to_args());
+        let again = Args::try_parse_from(again).unwrap();
+        assert_eq!(again.start.to_args(), args.start.to_args());
+    }
+
+    #[test]
+    fn a_loop_that_fails_before_the_window_is_made_is_a_start_up_failure() {
+        let error: Result<(), &str> = Err("Error creating OpenGL display");
+        assert_eq!(
+            loop_end(error, false, true),
+            LoopEnd::StartUpFailed("Error creating OpenGL display".into())
+        );
+        // Later (the display went away at logout) it ends quietly, as before
+        assert_eq!(
+            loop_end(error, true, true),
+            LoopEnd::EndedLater("Error creating OpenGL display".into())
+        );
+        for (made, asked) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(loop_end(Ok::<(), &str>(()), made, asked), LoopEnd::Quit);
+        }
+    }
+
+    #[test]
+    fn a_player_in_the_tray_that_never_asked_for_its_window_ends_quietly() {
+        // Started in the tray on Wayland, the display went away: no window
+        // failed to open, and the exit saves as it always did
+        let error: Result<(), &str> = Err("Error running winit event loop: Io error");
+        assert_eq!(
+            loop_end(error, false, false),
+            LoopEnd::EndedLater("Error running winit event loop: Io error".into())
+        );
+    }
+
+    #[test]
+    fn the_relay_is_told_from_a_player_by_its_words() {
+        let relay = |args: &[&str]| is_relay(args.iter().map(std::ffi::OsString::from));
+        assert!(relay(&["--mcp"]));
+        // Also on a command line clap refuses
+        assert!(relay(&["--mcp", "--renderer=skia"]));
+        assert!(relay(&["--data-dir", "/x", "--mcp"]));
+        // Players: the usual one, and an agent's own
+        assert!(!relay(&[]));
+        assert!(!relay(&["--renderer=software"]));
+        assert!(!relay(&["--mcp", "--standalone"]));
+        // After `--` come no options (a link, for the handler to be)
+        assert!(!relay(&["--", "--mcp"]));
+    }
+
+    #[test]
+    fn the_window_error_says_how_to_start_with_the_software_renderer() {
+        let auto = renderer::resolve(None, None);
+        let message = window_error(&"no OpenGL", &auto);
+        assert!(message.starts_with("Radiotrope can't open its window: no OpenGL."));
+        assert!(message.contains("--renderer=software"), "{message}");
+        assert!(
+            message.contains("RADIOTROPE_RENDERER=software"),
+            "{message}"
+        );
+        // Software failed too: no hint to try it
+        let software = renderer::resolve(Some("software"), None);
+        assert_eq!(
+            window_error(&"no display", &software),
+            "Radiotrope can't open its window: no display."
+        );
     }
 }

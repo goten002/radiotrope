@@ -47,6 +47,51 @@ fn usage_errors_exit_3_not_2() {
 }
 
 #[test]
+fn a_bad_aac_decoder_is_refused_with_the_list() {
+    let output = probe(&["--aac-decoder=ffmpeg", "http://x/"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("audiotoolbox, mediafoundation, fdk, built-in"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_bad_log_level_is_refused_with_the_list() {
+    let output = probe(&["--log-level=loud", "http://x/"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("error, warn, info, debug, trace"), "{err}");
+}
+
+#[test]
+fn a_bad_log_level_variable_only_warns() {
+    let output = Command::new(env!("CARGO_BIN_EXE_radiotrope-probe"))
+        .args(["--input", "/no/such/list.txt"])
+        .env("NO_COLOR", "1")
+        .env("RADIOTROPE_LOG_LEVEL", "loud")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("RADIOTROPE_LOG_LEVEL=loud: not error, warn, info, debug or trace"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_aac_decoder_takes_any_case_and_the_short_names() {
+    // A good value gets past the command line: the list is then unreadable
+    for name in ["built-in", "BUILTIN", "Fdk", "mf"] {
+        let arg = format!("--aac-decoder={name}");
+        let output = probe(&[&arg, "--input", "/no/such/list.txt"]);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!err.contains("invalid value"), "{name}: {err}");
+    }
+}
+
+#[test]
 fn a_listen_longer_than_the_timeout_is_refused() {
     for (listen, timeout) in [("10", "3"), ("5", "5")] {
         let output = probe(&["--listen", listen, "--timeout", timeout, "http://x/"]);
