@@ -307,3 +307,48 @@ fn a_data_folder_that_cant_be_made_is_an_error() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
+
+#[test]
+fn the_message_box_is_for_a_player_not_for_the_relay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // No display needed: both stop at the data folder. A zenity of the
+    // test's own, which only notes that it was asked for a box.
+    let wayland = wayland_socket().unwrap_or_else(|| PathBuf::from("/nonexistent"));
+    let sandbox = Sandbox::new("box", wayland);
+    let asked = sandbox.path().join("zenity was asked");
+    let zenity = sandbox.path().join("path/zenity");
+    std::fs::write(
+        &zenity,
+        format!("#!/bin/sh\necho \"$@\" > '{}'\n", asked.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let file = sandbox.path().join("a file");
+    std::fs::write(&file, "").unwrap();
+    let dir_arg = format!("--data-dir={}", file.join("radio").display());
+
+    // The relay: an agent's program reads its stderr, and nobody is there
+    // to press OK
+    let relay = sandbox
+        .command(&["--mcp", &dir_arg], true)
+        .output()
+        .unwrap();
+    assert_eq!(relay.status.code(), Some(1), "{relay:?}");
+    let err = String::from_utf8_lossy(&relay.stderr);
+    assert!(err.contains("can't use the data folder"), "{err}");
+    assert!(!asked.exists(), "the relay asked for a message box");
+    // A bad option too
+    let relay = sandbox
+        .command(&["--mcp", "--renderer=skia"], true)
+        .output()
+        .unwrap();
+    assert_eq!(relay.status.code(), Some(2), "{relay:?}");
+    assert!(!asked.exists(), "the relay asked for a message box");
+
+    // The player, with stderr not a terminal: the box says why
+    let player = sandbox.command(&[&dir_arg], true).output().unwrap();
+    assert_eq!(player.status.code(), Some(1), "{player:?}");
+    let said = std::fs::read_to_string(&asked).unwrap_or_default();
+    assert!(said.contains("can't use the data folder"), "{said:?}");
+}

@@ -109,15 +109,21 @@ pub(crate) use window_settings::show_eq_presets;
 const DEFAULT_LOG: &str = "error,radiotrope=info";
 /// The engine's messages, one line each on stderr. `--log-level` (`level`),
 /// `RADIOTROPE_LOG_LEVEL` or `RUST_LOG` change how much (for example
-/// `--log-level=debug`).
-fn init_logging(level: Option<&str>) {
+/// `--log-level=debug`). Returns the warning about a bad variable, for
+/// [`say_once`]: stderr may yet become the log file.
+fn init_logging(level: Option<&str>) -> Option<String> {
     use std::io::Write;
     let filter = radiotrope::log_level::filter_from_env(level, DEFAULT_LOG);
     env_logger::Builder::new()
         .parse_filters(&filter.filter)
         .format(|out, record| writeln!(out, "{}", record.args()))
         .init();
-    if let Some(warning) = filter.warning {
+    filter.warning
+}
+
+/// Log a warning kept from before stderr was settled, once
+fn say_once(warning: &mut Option<String>) {
+    if let Some(warning) = warning.take() {
         log::warn!("{warning}");
     }
 }
@@ -128,7 +134,7 @@ fn main() {
     log_file::log_panics();
 
     let mut args = Args::try_parse().unwrap_or_else(|e| usage_failed(e));
-    init_logging(args.start.log_level.as_deref());
+    let mut log_warning = init_logging(args.start.log_level.as_deref());
     // --data-dir: before anything reads a folder. Kept absolute, for the
     // player the relay starts.
     match radiotrope_app::data::storage::use_data_dir(args.start.data_dir.as_deref()) {
@@ -137,6 +143,11 @@ fn main() {
     }
     #[cfg(windows)]
     windows_console::log_if_unread();
+    // An action keeps the stderr it was started with; a player started
+    // from the desktop says it in its log file, below
+    if cfg!(windows) || args.actions.mcp || args.actions.quit {
+        say_once(&mut log_warning);
+    }
     if let Some(kind) = args
         .start
         .aac_decoder
@@ -156,6 +167,7 @@ fn main() {
 
     #[cfg(feature = "ui-snapshots")]
     if let Some(out_dir) = args.ui_snapshots {
+        say_once(&mut log_warning);
         let options = ui_snapshots::Options {
             theme: args.theme.unwrap_or_default(),
             scale: args.scale,
@@ -192,6 +204,7 @@ fn main() {
     // Login does, for scripts and the package's checks
     #[cfg(all(target_os = "macos", feature = "desktop"))]
     if let Some(choice) = args.actions.start_at_login.as_deref() {
+        say_once(&mut log_warning);
         std::process::exit(start_at_login_from_the_command_line(choice == "on"));
     }
 
@@ -202,6 +215,7 @@ fn main() {
     if !args.actions.mcp {
         log_file::set_up();
     }
+    say_once(&mut log_warning);
 
     // One player per user; a second launch brings the first one forward.
     // Its start-up options are left out: the player keeps its own.
@@ -669,11 +683,25 @@ fn main() {
         }
     }
     let window_made = watch_window_made(&ui);
-    match loop_end(slint::run_event_loop_until_quit(), window_made.get()) {
+    let result = slint::run_event_loop_until_quit();
+    // A player started in the tray has asked for no window yet where the
+    // desktop makes one only to show it (Wayland): an error there is the
+    // display going away, not a window that can't open. Windows and macOS
+    // make the hidden window at once.
+    let window_asked = !start_hidden || ui.window().is_visible() || !cfg!(free_desktop);
+    match loop_end(result, window_made.get(), window_asked) {
         LoopEnd::Quit => {}
         // No OpenGL: `show()` only asks for the window, which the event
         // loop then fails to make
-        LoopEnd::StartUpFailed(e) => start_up_failed(&window_error(&e, &renderer)),
+        LoopEnd::StartUpFailed(e) => {
+            // Opened from the tray after playing there for a while: what
+            // every exit saves and finishes (a recording) comes first
+            if start_hidden {
+                let _ = ui.hide();
+                run_exit_work(&finish);
+            }
+            start_up_failed(&window_error(&e, &renderer))
+        }
         LoopEnd::EndedLater(e) => eprintln!("Event loop ended: {e}"),
     }
     let _ = ui.hide();
@@ -822,20 +850,27 @@ fn setup_start_at_login(ui: &App) {
 enum LoopEnd {
     /// Quit, or the last window closed
     Quit,
-    /// An error before the window was ever made: the player can't start
+    /// An error before the window that was asked for was ever made: the
+    /// player can't open it
     StartUpFailed(String),
-    /// An error later (the display went away, e.g. at logout): it ends
-    /// the player like closing the window does
+    /// An error later (the display went away, e.g. at logout), or in a
+    /// player in the tray that never asked for its window: it ends the
+    /// player like closing the window does
     EndedLater(String),
 }
 
-/// What the end of the event loop means, from its result and whether the
-/// window was ever made
-fn loop_end(result: Result<(), impl std::fmt::Display>, window_made: bool) -> LoopEnd {
+/// What the end of the event loop means, from its result, whether the
+/// window was ever made, and whether it was ever asked for (a player
+/// started in the tray may not have)
+fn loop_end(
+    result: Result<(), impl std::fmt::Display>,
+    window_made: bool,
+    window_asked: bool,
+) -> LoopEnd {
     match result {
         Ok(()) => LoopEnd::Quit,
-        Err(e) if window_made => LoopEnd::EndedLater(e.to_string()),
-        Err(e) => LoopEnd::StartUpFailed(e.to_string()),
+        Err(e) if window_asked && !window_made => LoopEnd::StartUpFailed(e.to_string()),
+        Err(e) => LoopEnd::EndedLater(e.to_string()),
     }
 }
 
@@ -920,9 +955,12 @@ fn usage_failed(error: clap::Error) -> ! {
 /// Print `message` on stderr (which is the log file when the player was
 /// started from the desktop), and show it in a message box where nobody
 /// may read either: always on Windows, whose release build has no
-/// terminal; on macOS, Linux and the BSDs when stderr is not a terminal.
-/// None of these boxes needs OpenGL: Windows' and macOS' own, and on Linux
-/// zenity, a GTK program that draws without it (when zenity is installed).
+/// terminal; on macOS, Linux and the BSDs when stderr is not a terminal;
+/// never for the `--mcp` relay ([`message_box_wanted`]).
+/// None of these boxes needs OpenGL, or an event loop of ours: Windows'
+/// and macOS' own (a system alert), and on Linux zenity, a GTK program
+/// that draws without it (when zenity is installed; without it, stderr
+/// and the log are all there is).
 fn tell_user(message: &str) {
     eprintln!("{message}");
     #[cfg(feature = "desktop")]
@@ -942,9 +980,14 @@ fn show_message_box(message: &str) {
         .show();
 }
 
-/// Whether [`tell_user`] shows a message box too
+/// Whether [`tell_user`] shows a message box too. Never for the `--mcp`
+/// relay: the agent's program reads its stderr, and would wait on a box
+/// for someone to press OK.
 #[cfg(feature = "desktop")]
 fn message_box_wanted() -> bool {
+    if is_relay(std::env::args_os().skip(1)) {
+        return false;
+    }
     #[cfg(windows)]
     return true;
     #[cfg(not(windows))]
@@ -952,6 +995,15 @@ fn message_box_wanted() -> bool {
         use std::io::IsTerminal;
         !std::io::stderr().is_terminal()
     }
+}
+
+/// Whether these arguments start the `--mcp` relay (not `--standalone`,
+/// which is a player). Read from the words themselves: a command line
+/// that clap refused has to be judged too.
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+fn is_relay(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    let options: Vec<_> = args.take_while(|arg| arg != "--").collect();
+    options.iter().any(|arg| arg == "--mcp") && !options.iter().any(|arg| arg == "--standalone")
 }
 
 /// Quit the event loop on SIGTERM, SIGINT or SIGHUP. The signals are
@@ -1134,16 +1186,43 @@ mod start_up_tests {
     fn a_loop_that_fails_before_the_window_is_made_is_a_start_up_failure() {
         let error: Result<(), &str> = Err("Error creating OpenGL display");
         assert_eq!(
-            loop_end(error, false),
+            loop_end(error, false, true),
             LoopEnd::StartUpFailed("Error creating OpenGL display".into())
         );
         // Later (the display went away at logout) it ends quietly, as before
         assert_eq!(
-            loop_end(error, true),
+            loop_end(error, true, true),
             LoopEnd::EndedLater("Error creating OpenGL display".into())
         );
-        assert_eq!(loop_end(Ok::<(), &str>(()), false), LoopEnd::Quit);
-        assert_eq!(loop_end(Ok::<(), &str>(()), true), LoopEnd::Quit);
+        for (made, asked) in [(false, false), (false, true), (true, true)] {
+            assert_eq!(loop_end(Ok::<(), &str>(()), made, asked), LoopEnd::Quit);
+        }
+    }
+
+    #[test]
+    fn a_player_in_the_tray_that_never_asked_for_its_window_ends_quietly() {
+        // Started in the tray on Wayland, the display went away: no window
+        // failed to open, and the exit saves as it always did
+        let error: Result<(), &str> = Err("Error running winit event loop: Io error");
+        assert_eq!(
+            loop_end(error, false, false),
+            LoopEnd::EndedLater("Error running winit event loop: Io error".into())
+        );
+    }
+
+    #[test]
+    fn the_relay_is_told_from_a_player_by_its_words() {
+        let relay = |args: &[&str]| is_relay(args.iter().map(std::ffi::OsString::from));
+        assert!(relay(&["--mcp"]));
+        // Also on a command line clap refuses
+        assert!(relay(&["--mcp", "--renderer=skia"]));
+        assert!(relay(&["--data-dir", "/x", "--mcp"]));
+        // Players: the usual one, and an agent's own
+        assert!(!relay(&[]));
+        assert!(!relay(&["--renderer=software"]));
+        assert!(!relay(&["--mcp", "--standalone"]));
+        // After `--` come no options (a link, for the handler to be)
+        assert!(!relay(&["--", "--mcp"]));
     }
 
     #[test]
