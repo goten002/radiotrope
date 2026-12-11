@@ -466,12 +466,24 @@ export component App inherits PlatformWindow {
     out property <int> browse-active-row: browser-dialog.active-row;
     out property <bool> browse-list-focused: browser-dialog.list-focused;
     out property <bool> browse-reload-hint: browser-dialog.reload-hint;
+    // The next page has taken a moment (the thin line along the list's bottom)
+    out property <bool> browse-more-hint: browser-dialog.more-hint;
+    // How far from its end the list asks for its next page: screens, and
+    // at least rows
+    out property <float> browse-prefetch-screens: browser-dialog.prefetch-screens;
+    out property <int> browse-prefetch-rows: browser-dialog.prefetch-rows;
     out property <bool> browse-open: browser-dialog.show-dialog;
     // How far the station browser's list is scrolled
     in-out property <length> browse-scroll <=> browser-dialog.list-scroll;
     // Rows of the station browser on screen, and when they change
     out property <int> browse-visible-first: browser-dialog.visible-first;
     out property <int> browse-visible-count: browser-dialog.visible-count;
+    out property <length> browse-thumb-y: browser-dialog.thumb-y;
+    out property <length> browse-thumb-height: browser-dialog.thumb-height;
+    out property <length> browse-bar-x: browser-dialog.bar-x;
+    out property <length> browse-bar-y: browser-dialog.bar-y;
+    out property <int> browse-reserve-rows: browser-dialog.reserve-rows;
+    out property <int> browse-rows-sized: browser-dialog.rows-sized;
     callback browse-rows-changed();
     callback browse-closed();
     callback browse-opened();

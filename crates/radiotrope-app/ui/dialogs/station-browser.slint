@@ -154,11 +154,25 @@ component StationRow inherits Rectangle {
             Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: root.action-size;
-                border-radius: Theme.radius-sm;
-                background: !root.has-streams ? transparent
-                    : streams-touch.pressed ? Theme.pressed-bg
-                    : streams-touch.has-hover || root.streams-open ? Theme.hover-bg : transparent;
-                animate background { duration: Theme.fast; }
+
+                // The button's fill: on hover (a fade that follows the
+                // pointer only), and while its menu is open. A fade bound
+                // to the row's station or place in the list would run again
+                // over the rows whenever the list changes (a page added),
+                // drawing them for its length (SNAP-1).
+                // (The open menu's fill is under the fade, so a press
+                // still shows on it.)
+                if root.has-streams && root.streams-open: Rectangle {
+                    border-radius: Theme.radius-sm;
+                    background: Theme.hover-bg;
+                }
+                Rectangle {
+                    visible: root.has-streams;
+                    border-radius: Theme.radius-sm;
+                    background: streams-touch.pressed ? Theme.pressed-bg : Theme.hover-bg;
+                    opacity: streams-touch.pressed || streams-touch.has-hover ? 1 : 0;
+                    animate opacity { duration: Theme.fast; }
+                }
 
                 // The button, for screen readers (a role can't depend on
                 // a property)
@@ -661,6 +675,12 @@ export component StationBrowserDialog inherits Rectangle {
     // The rows on screen: first row and how many, for loading their logos
     out property <int> visible-first;
     out property <int> visible-count;
+    // Where the list's scroll bar has its thumb, and how tall
+    out property <length> thumb-y;
+    out property <length> thumb-height;
+    // The scroll bar's middle and its top, in the window
+    out property <length> bar-x;
+    out property <length> bar-y;
     callback visible-rows-changed();
     // The dialog closed: its logos can be let go
     callback closed();
@@ -697,11 +717,49 @@ export component StationBrowserDialog inherits Rectangle {
     // its streams): the row plays that one from now on. It is played next.
     callback stream-picked(int, int);
 
+    // How far from the end of the list its next page is asked for: 3
+    // screens, and at least half a page of rows (on the kiosk's short
+    // view 3 screens are not much). Half a page is about half a second
+    // of a fast fling, more than a page takes on a slow link.
+    out property <float> prefetch-screens: 3;
+    out property <int> prefetch-rows: 50;
+    // While the list has a next page it is as tall as with that page in
+    // it (no taller than the whole list, when the directory says how many
+    // stations it has): the rows to come are empty places until they do.
+    // So the list doesn't end where its rows do: a wheel or a swipe that
+    // gets there before the page goes on, and the page fills in (SNAP-2).
+    // Not after a page failed: the list then ends at its rows, where the
+    // failure is said.
+    out property <int> reserve-rows: 100;
+    out property <int> rows-sized: !root.has-more || root.search-error != "" ? root.search-results.length
+        : root.total > root.search-results.length
+            ? min(root.total, root.search-results.length + root.reserve-rows)
+        : root.search-results.length + root.reserve-rows;
+    // The next page has taken a moment: a thin line runs along the bottom
+    // of the list. A quick page shows nothing but its rows.
+    out property <bool> more-hint;
+    changed search-loading-more => {
+        if !self.search-loading-more {
+            self.more-hint = false;
+        }
+    }
+    more-timer := Timer {
+        interval: Defaults.search-busy-after;
+        running: root.search-loading-more && !root.more-hint;
+        triggered => { root.more-hint = true; }
+    }
+
+    // How far from the end of its rows a list this tall asks for more
+    pure function prefetch-distance(view: length) -> length {
+        return max(root.prefetch-screens * view, root.prefetch-rows * Theme.row-media);
+    }
+
     // Ask for the next page, unless it is on its way or has failed (then
     // the countdown or Try Again fetches it), or the list is about to be
     // replaced
     function fetch-more() {
         if root.has-more && !root.search-loading && !root.search-loading-more && root.search-error == "" {
+            root.more-hint = false;
             root.search-loading-more = true;
             root.load-more();
         }
@@ -1559,11 +1617,39 @@ export component StationBrowserDialog inherits Rectangle {
                         content-height: rows.height;
                         content-y <=> root.list-scroll;
 
-                        // Infinite scroll: fetch the next page when the view
-                        // comes within about five rows of the end
+                        // Infinite scroll: the next page is asked for while
+                        // the view is still a few screens from the end of
+                        // the rows there are, so it is there before the
+                        // list is (SNAP-1). Only as the list goes down: a
+                        // new list put at its top asks for nothing.
+                        property <length> last-y;
+                        // The rows there are below the view
+                        property <length> rows-below: rows.loaded-height + self.content-y - self.height;
                         changed content-y => {
-                            if self.height - self.content-y > self.content-height - 300px {
+                            let down = self.content-y < self.last-y;
+                            self.last-y = self.content-y;
+                            if down && self.rows-below < root.prefetch-distance(self.height) {
                                 root.fetch-more();
+                            }
+                        }
+                        // A page came and the view is at its end already
+                        // (or past it, in the places of the rows to come):
+                        // the next one is asked for at once, scrolling or
+                        // not. Less than a page from the end, so each page
+                        // that comes ends it.
+                        property <bool> more-loading: root.search-loading-more;
+                        changed more-loading => {
+                            if !self.more-loading && self.rows-below < min(root.prefetch-distance(self.height),
+                                    root.reserve-rows * rows.row-height / 2) {
+                                root.fetch-more();
+                            }
+                        }
+                        // The list got shorter under the view (its next
+                        // page failed, or it ended before the directory's
+                        // count): back to its end
+                        changed content-height => {
+                            if -self.content-y > max(0px, self.content-height - self.height) {
+                                self.content-y = -max(0px, self.content-height - self.height);
                             }
                         }
 
@@ -1598,8 +1684,17 @@ export component StationBrowserDialog inherits Rectangle {
                             property <int> most;
                             property <int> pool: max(self.in-view, self.most);
                             property <int> count: max(0, min(root.search-results.length - self.first, self.in-view));
-                            height: root.search-results.length * self.row-height + 2 * Theme.space-4
-                                + (root.has-more ? 40px : 0px);
+                            // The rows there are
+                            property <length> loaded-height: root.search-results.length * self.row-height
+                                + 2 * Theme.space-4;
+                            // No footer below the rows while the next page
+                            // loads: the places of its rows, which stay
+                            // where they are when the page comes
+                            height: root.rows-sized * self.row-height + 2 * Theme.space-4;
+                            // The places in view of the rows to come
+                            property <int> ghost-first: max(self.first, root.search-results.length);
+                            property <int> ghosts: max(0, min(self.first + self.in-view, root.rows-sized)
+                                - self.ghost-first);
                             init => {
                                 self.most = self.in-view;
                                 root.show-rows(self.first, self.count);
@@ -1648,30 +1743,41 @@ export component StationBrowserDialog inherits Rectangle {
                                 }
                             }
 
-                            // Footer while the next page loads
-                            if root.has-more && root.search-loading-more: HorizontalLayout {
-                                x: 0;
-                                y: Theme.space-4 + root.search-results.length * rows.row-height;
-                                width: rows.width;
-                                height: 40px;
-                                alignment: center;
-                                spacing: Theme.space-8;
+                            // A row to come: a logo's tile and two lines
+                            for g in rows.ghosts: Rectangle {
+                                x: Theme.space-4;
+                                y: Theme.space-4 + (rows.ghost-first + g) * rows.row-height;
+                                width: rows.width - 2 * Theme.space-4;
+                                height: rows.row-height;
+                                accessible-role: none;
 
-                                VerticalLayout {
-                                    alignment: center;
-                                    Icon {
-                                        source: @image-url("../icons/spinner.svg");
-                                        width: Theme.icon-sm;
-                                        height: Theme.icon-sm;
-                                        colorize: Theme.accent-graphic;
-                                        rotation: mod(Motion.tick / Theme.spin-period, 1) * 360deg;
-                                    }
+                                Rectangle {
+                                    x: Theme.space-12;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 40px;
+                                    height: 40px;
+                                    background: Theme.logo-tile;
+                                    border-radius: Theme.radius-md;
+                                    border-width: 1px;
+                                    border-color: Theme.hairline;
                                 }
-                                Text {
-                                    text: "Loading more stations…";
-                                    color: Theme.text-secondary;
-                                    font-size: Theme.font-md;
-                                    vertical-alignment: center;
+
+                                Rectangle {
+                                    x: Theme.space-12 + 40px + Theme.space-8;
+                                    y: parent.height / 2 - self.height - Theme.space-4;
+                                    width: min(180px, parent.width / 3);
+                                    height: Theme.space-8;
+                                    border-radius: self.height / 2;
+                                    background: Theme.viz-track;
+                                }
+
+                                Rectangle {
+                                    x: Theme.space-12 + 40px + Theme.space-8;
+                                    y: parent.height / 2 + Theme.space-4;
+                                    width: min(120px, parent.width / 4);
+                                    height: Theme.space-8;
+                                    border-radius: self.height / 2;
+                                    background: Theme.viz-track;
                                 }
                             }
 
@@ -1695,9 +1801,11 @@ export component StationBrowserDialog inherits Rectangle {
                                 move-to(index) => {
                                     root.active-row = index;
                                     results-flick.reveal(index);
-                                    // The last rows fetch the next page, also
-                                    // when the list is too short to scroll
-                                    if index >= root.search-results.length - 5 {
+                                    // The rows a few screens from the end ask
+                                    // for the next page, also when the list
+                                    // is too short to scroll
+                                    if (root.search-results.length - index) * rows.row-height
+                                            < results-flick.height + root.prefetch-distance(results-flick.height) {
                                         root.fetch-more();
                                     }
                                 }
@@ -1726,14 +1834,40 @@ export component StationBrowserDialog inherits Rectangle {
                         }
                     }
 
-                    ScrollBar {
-                        x: parent.width - self.width - Theme.space-2;
-                        y: Theme.space-4;
-                        height: parent.height - 2 * Theme.space-4;
-                        viewport-height: results-flick.height;
-                        content-height: results-flick.content-height;
-                        content-y <=> results-flick.content-y;
+                }
+
+                // The list's scroll bar (shown while the list is taller than
+                // the view)
+                results-bar := ScrollBar {
+                    x: parent.width - self.width - Theme.space-2;
+                    y: Theme.space-4;
+                    height: parent.height - 2 * Theme.space-4;
+                    viewport-height: parent.height;
+                    content-height: root.search-results.length > 0
+                        ? root.rows-sized * Theme.row-media + 2 * Theme.space-4 : 0px;
+                    content-y <=> root.list-scroll;
+                    // The thumb stays where it is when a page comes: the
+                    // list is taken to go on for the page, the distance
+                    // it is asked for at and a screen more
+                    growing: root.has-more && root.search-error == ""
+                        ? root.prefetch-distance(self.viewport-height) + root.reserve-rows * Theme.row-media
+                            + self.viewport-height
+                        : 0px;
+                    loaded-height: root.search-results.length * Theme.row-media + 2 * Theme.space-4;
+                    full-height: root.total > root.search-results.length
+                        ? root.total * Theme.row-media + 2 * Theme.space-4 : 0px;
+                    // For the tests: where the thumb is
+                    function tell() {
+                        root.thumb-y = self.thumb-y;
+                        root.thumb-height = self.thumb-height;
+                        root.bar-x = self.absolute-position.x + self.width / 2;
+                        root.bar-y = self.absolute-position.y;
                     }
+                    init => { self.tell(); }
+                    changed thumb-y => { self.tell(); }
+                    changed thumb-height => { self.tell(); }
+                    property <Point> at: self.absolute-position;
+                    changed at => { self.tell(); }
                 }
 
                 // While the on-screen keyboard is up, a tap on the results only
@@ -1754,6 +1888,31 @@ export component StationBrowserDialog inherits Rectangle {
                     clip: true;
 
                     // A quarter of the line, crossing it again and again
+                    property <duration> ran;
+                    Timer {
+                        interval: 32ms;
+                        running: true;
+                        triggered => { parent.ran += self.interval; }
+                    }
+
+                    Rectangle {
+                        x: mod(parent.ran / 1200ms, 1) * parent.width;
+                        width: parent.width / 4;
+                        background: Theme.accent-graphic;
+                    }
+                }
+
+                // The next page has taken a moment: the same thin line,
+                // along the bottom of the list
+                if root.more-hint && root.search-results.length > 0: Rectangle {
+                    y: parent.height - self.height;
+                    height: 2px;
+                    background: Theme.accent-graphic.with-alpha(0.25);
+                    accessible-role: AccessibleRole.progress-indicator;
+                    accessible-label: "Loading more stations…";
+
+                    clip: true;
+
                     property <duration> ran;
                     Timer {
                         interval: 32ms;

@@ -2801,6 +2801,10 @@ mod osk_tests;
 #[path = "labels_femtovg_test.rs"]
 mod labels_femtovg_tests;
 
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "search_scroll_femtovg_measure.rs"]
+mod search_scroll_femtovg_measure;
+
 #[cfg(test)]
 #[path = "row_reuse_test.rs"]
 mod row_reuse_tests;

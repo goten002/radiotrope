@@ -176,6 +176,13 @@ impl HttpClient {
         }
     }
 
+    /// What the response cache has for `key`, if it was stored less than
+    /// `ttl` ago and reads as `T`. Nothing is sent.
+    pub fn get_fresh<T: DeserializeOwned>(&self, key: &str, ttl: Duration) -> Option<T> {
+        let body = self.cache.as_ref()?.get_fresh(key, ttl)?;
+        parse(&body).ok()
+    }
+
     /// The response cache, if this client has one
     pub fn cache(&self) -> Option<&ApiCache> {
         self.cache.as_ref()

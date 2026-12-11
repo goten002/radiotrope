@@ -46,6 +46,8 @@ struct Directory {
     /// Station lists answered 429 ("busy", Retry-After: 1 s) before the
     /// directory answers again
     busy: Arc<Mutex<usize>>,
+    /// The Retry-After of those answers, in seconds
+    retry_after: Arc<AtomicUsize>,
     /// When each station list was asked for, with its request
     lists: Arc<Mutex<Vec<(Instant, String)>>>,
 }
@@ -72,6 +74,7 @@ impl Directory {
             failing: Default::default(),
             stations: Arc::new(AtomicUsize::new(2500)),
             busy: Default::default(),
+            retry_after: Arc::new(AtomicUsize::new(1)),
             lists: Default::default(),
         };
         let (requests, delays, held, failing, stations) = (
@@ -82,11 +85,13 @@ impl Directory {
             directory.stations.clone(),
         );
         let (busy, lists) = (directory.busy.clone(), directory.lists.clone());
+        let retry_after = directory.retry_after.clone();
         let logo = Arc::new(logo_png());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let (busy, lists) = (busy.clone(), lists.clone());
+                let retry_after = retry_after.clone();
                 let (requests, delays, held, failing, stations, origin, logo) = (
                     requests.clone(),
                     delays.clone(),
@@ -105,7 +110,14 @@ impl Directory {
                         return;
                     }
                     let mut header = String::new();
+                    // The ETag a cached list was stored with, if sent
+                    let mut if_none_match = None;
                     while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("if-none-match") {
+                                if_none_match = Some(value.trim().to_string());
+                            }
+                        }
                         header.clear();
                     }
                     let target = line.split(' ').nth(1).unwrap_or("").to_string();
@@ -130,9 +142,10 @@ impl Directory {
                         let body = r#"{"error":"rate_limited"}"#;
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n\
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {}\r\n\
                              Content-Type: application/json\r\nContent-Length: {}\r\n\
                              Connection: close\r\n\r\n{body}",
+                            retry_after.load(Ordering::Relaxed),
                             body.len()
                         );
                         return;
@@ -165,9 +178,29 @@ impl Directory {
                         let (status, body) = answer(&origin, &target, total);
                         (status, "application/json", body.into_bytes())
                     };
+                    // A station list carries an ETag, as the directory's
+                    // do: asked with it, an unchanged list is a 304
+                    let etag = (list && status == 200).then(|| {
+                        use std::hash::{Hash, Hasher};
+                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        body.hash(&mut hash);
+                        format!("W/\"{:016x}\"", hash.finish())
+                    });
+                    if etag.is_some() && etag == if_none_match {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n",
+                            etag.unwrap_or_default()
+                        );
+                        return;
+                    }
+                    let tag = etag
+                        .map(|tag| format!("ETag: {tag}\r\n"))
+                        .unwrap_or_default();
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n\
+                        "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{tag}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
@@ -375,6 +408,24 @@ impl Frame {
     }
 }
 
+impl Search {
+    /// Save the window as it was drawn last, when `UX2R_SHOTS` names a folder
+    fn shot(&self, name: &str) {
+        let Ok(folder) = std::env::var("UX2R_SHOTS") else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&folder);
+        let name = name.replace([' ', '(', ')'], "-");
+        let _ = image::save_buffer(
+            std::path::Path::new(&folder).join(format!("{name}.png")),
+            self.pixels.as_bytes(),
+            self.pixels.width(),
+            self.pixels.height(),
+            image::ColorType::Rgb8,
+        );
+    }
+}
+
 static FOLDERS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -549,6 +600,16 @@ impl Search {
         }
     }
 
+    /// Frames until the directory has been asked for `part` (a piece of a
+    /// request's path and query)
+    fn until_asked(&mut self, part: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.directory.asked(part) == 0 {
+            assert!(Instant::now() < deadline, "{part} was never asked for");
+            self.frames_for(Duration::from_millis(5));
+        }
+    }
+
     /// Search for `name` as the dialog does, and wait for the first page
     fn search(&mut self, name: &str) -> Vec<Frame> {
         self.ui
@@ -697,6 +758,477 @@ fn a_new_search_drops_the_next_page_of_the_old_list() {
     assert_eq!(search.rows(), 200);
     let last = search.ui.get_search_results().row_data(199);
     assert_eq!(last.map(|station| station.name), Some("fast 200".into()));
+}
+
+/// The list's view and content, in logical pixels: the view rounded up to
+/// whole rows (the rows the list keeps, less two either side), so within a
+/// row of the real one
+fn list_heights(search: &Search) -> (f32, f32) {
+    let view = (search.ui.get_browse_visible_count() - 4).max(1) as f32 * 56.0;
+    (view, search.rows() as f32 * 56.0 + 8.0)
+}
+
+/// Scroll the list so that `below` pixels of it are under the view
+fn scroll_to_below(search: &mut Search, below: f32) {
+    let (view, content) = list_heights(search);
+    search
+        .ui
+        .set_browse_scroll(-(content - view - below).max(0.0));
+    search.frame();
+}
+
+/// The next page is asked for while the view is still a few screens from
+/// the end of the list, not as it reaches it (SNAP-1)
+#[test]
+fn the_next_page_is_asked_for_screens_before_the_end() {
+    let mut search = Search::open_default();
+    let screens = search.ui.get_browse_prefetch_screens();
+    let rows = search.ui.get_browse_prefetch_rows();
+    assert!(screens >= 2.0, "at least two screens ahead: {screens}");
+    assert!(rows >= 30, "at least 30 rows ahead: {rows}");
+    let (view, _) = list_heights(&search);
+    let ahead = (screens * view).max(rows as f32 * 56.0);
+    // A screen further than that: nothing yet
+    scroll_to_below(&mut search, ahead + view);
+    for _ in 0..3 {
+        search.frame();
+    }
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.directory.asked("cursor=100"), 0);
+    // Within it, well before the end
+    scroll_to_below(&mut search, ahead - view);
+    assert!(
+        search.ui.get_search_loading_more(),
+        "asked for {} px from the end",
+        ahead - view
+    );
+    search.frames_until("the next page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert_eq!(search.directory.asked("cursor=100"), 1);
+
+    // A new list put at its top asks for nothing, short as it is
+    search
+        .ui
+        .invoke_search_typed("few".into(), "".into(), "".into(), "popular".into());
+    search.frames_until("the new list", |ui| !ui.get_search_loading());
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(search.directory.asked("cursor="), 1);
+    assert!(!search.ui.get_search_loading_more());
+}
+
+/// A page the disk cache has is shown at once: no request, and no wait for
+/// the search thread's pace, also right after the page before (SNAP-1)
+#[test]
+fn a_page_in_the_disk_cache_is_shown_with_no_request_and_no_wait() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    search.next_page();
+    search.next_page();
+    // A new session; every request would now hang
+    crate::browse_ui::use_directory(provider());
+    let asked = search.directory.asked("/v1/stations");
+    search.directory.hold("/v1/stations");
+    crate::context::lock(&crate::browse_ui::TIMELINE).clear();
+    search.search("");
+    search.next_page();
+    search.next_page();
+    assert_eq!(search.rows(), 300);
+    assert_eq!(
+        search.directory.asked("/v1/stations"),
+        asked,
+        "nothing sent"
+    );
+    let steps: Vec<(&str, usize)> = crate::context::lock(&crate::browse_ui::TIMELINE)
+        .iter()
+        .map(|(_, step, offset)| (*step, *offset))
+        .collect();
+    for offset in [0, 100, 200] {
+        assert!(steps.contains(&("cached", offset)), "{offset}: {steps:?}");
+        assert!(
+            !steps.contains(&("paced", offset)),
+            "{offset} paced: {steps:?}"
+        );
+    }
+    search.directory.let_go("/v1/stations");
+}
+
+/// A busy directory's wait holds no page the disk cache has: the list is
+/// shown at once, with the directory still left alone (SNAP-1)
+#[test]
+fn a_list_in_the_disk_cache_does_not_wait_for_a_busy_directory() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    crate::browse_ui::use_directory(
+        RadiotropeProvider::with_base_url_and_cache(&search.directory.base, cache)
+            .expect("a directory"),
+    );
+    // A list in the cache, then another on screen
+    search.search("");
+    search.search("jazz");
+    // The directory is busy, for longer than a test waits
+    search.directory.retry_after.store(30, Ordering::Relaxed);
+    search.directory.set_busy(100);
+    search
+        .ui
+        .invoke_search_stations("rock".into(), "".into(), "".into(), "popular".into());
+    search.until_asked("q=rock");
+    let asked = search.directory.asked("/v1/stations");
+    crate::context::lock(&crate::browse_ui::TIMELINE).clear();
+    // Back to the first list: `search` gives up long before those 30 s
+    search.search("");
+    assert_eq!(search.first_name(), "Station 1");
+    assert_eq!(
+        search.directory.asked("/v1/stations"),
+        asked,
+        "nothing sent"
+    );
+    let steps: Vec<&str> = crate::context::lock(&crate::browse_ui::TIMELINE)
+        .iter()
+        .map(|(_, step, _)| *step)
+        .collect();
+    assert!(steps.contains(&"cached"), "{steps:?}");
+    assert!(!steps.contains(&"paced"), "{steps:?}");
+}
+
+/// While the next page loads nothing changes on screen, unless it takes a
+/// moment: then a thin line runs along the bottom of the list. The list
+/// doesn't move when the page comes, and that frame is the only one drawn
+/// (SNAP-1).
+#[test]
+fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
+    let mut search = Search::open("search-popular", Options::default(), true);
+    search.search("");
+    search.logos_shown();
+    // Until nothing is drawn any more (the dialog's own animations end)
+    let mut quiet = 0;
+    for _ in 0..200 {
+        search.frame();
+        quiet = if search.drawn.is_none() { quiet + 1 } else { 0 };
+        if quiet == 5 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 5, "the window settles");
+    search.directory.hold("cursor=100");
+    // The logos of the rows scrolled to would draw them: held, so what is
+    // drawn is the page's alone
+    search.directory.hold("/logo/");
+    // At the very end of the list, the page still on its way
+    scroll_to_below(&mut search, 0.0);
+    assert!(search.ui.get_search_loading_more());
+    let (scroll, first) = (
+        search.ui.get_browse_scroll(),
+        search.ui.get_browse_visible_first(),
+    );
+    // A moment: nothing drawn, no footer and no line
+    search.frame();
+    // (The search field's caret blinks above the list: that may draw)
+    let field_bottom = 140;
+    for frame in 0..12 {
+        search.frame();
+        assert!(
+            search
+                .drawn
+                .is_none_or(|drawn| drawn.y + drawn.height as i32 <= field_bottom),
+            "drawn while the page loads ({frame}): {:?}",
+            search.drawn
+        );
+    }
+    assert!(!search.ui.get_browse_more_hint());
+    search.shot("snap-end-of-list-page-on-its-way");
+    // It takes a while: the line
+    for _ in 0..10 {
+        search.frame();
+    }
+    assert!(search.ui.get_browse_more_hint());
+    let line = search.drawn.expect("the line is drawn");
+    assert!(line.height <= 2, "only the line: {line:?}");
+    search.shot("snap-end-of-list-page-is-slow");
+
+    search.directory.let_go("cursor=100");
+    search.frames_until("the next page", |ui| !ui.get_search_loading_more());
+    assert_eq!(search.rows(), 200);
+    assert!(!search.ui.get_browse_more_hint());
+    assert_eq!(
+        search.ui.get_browse_scroll(),
+        scroll,
+        "the list didn't move"
+    );
+    assert_eq!(search.ui.get_browse_visible_first(), first);
+    search.frame();
+    search.shot("snap-end-of-list-page-came");
+
+    // A quick page in the middle of the list: the frame that adds it is
+    // the only one drawn for it, and the rows in view stay as they are
+    let view = list_heights(&search).0;
+    scroll_to_below(&mut search, 2.0 * view);
+    search.frames_until("the page after", |ui| !ui.get_search_loading_more());
+    for _ in 0..2 {
+        search.frame();
+        assert!(
+            search
+                .drawn
+                .is_none_or(|drawn| drawn.y + drawn.height as i32 <= field_bottom),
+            "nothing more is drawn for the page: {:?}",
+            search.drawn
+        );
+    }
+    assert_eq!(search.rows(), 300);
+    assert!(!search.ui.get_browse_more_hint());
+    search.directory.let_go("/logo/");
+}
+
+/// The scroll bar's thumb: its top and its height, in logical pixels
+fn thumb(search: &Search) -> (f32, f32) {
+    (
+        search.ui.get_browse_thumb_y(),
+        search.ui.get_browse_thumb_height(),
+    )
+}
+
+/// A page that comes leaves the scroll bar's thumb where it is, at the
+/// size it has, and the list where it is: the thumb doesn't jump back up
+/// the track (SNAP-2)
+#[test]
+fn the_thumb_stays_where_it_is_when_a_page_comes() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    for page in 1..=3 {
+        let cursor = format!("cursor={}", page * 100);
+        search.directory.hold(&cursor);
+        // Half a screen into the distance the page is asked for at
+        let ahead = (search.ui.get_browse_prefetch_screens() * view)
+            .max(search.ui.get_browse_prefetch_rows() as f32 * 56.0);
+        scroll_to_below(&mut search, ahead - view / 2.0);
+        assert!(search.ui.get_search_loading_more(), "page {page} asked for");
+        search.frame();
+        let (scroll, before) = (search.ui.get_browse_scroll(), thumb(&search));
+        search.directory.let_go(&cursor);
+        search.frames_until("the page", |ui| !ui.get_search_loading_more());
+        search.frame();
+        assert_eq!(search.rows(), 100 + page * 100);
+        assert_eq!(search.ui.get_browse_scroll(), scroll, "the list moved");
+        let after = thumb(&search);
+        assert!(
+            (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+            "page {page}: the thumb was at {before:?} and is at {after:?}"
+        );
+        // It is not at the bottom of the track: the list goes on
+        assert!(before.0 > 0.0 && before.0 + before.1 < view - 8.0);
+    }
+}
+
+/// Scrolled down through its pages, the thumb only goes down, a little at
+/// a time, and keeps its size (SNAP-2)
+#[test]
+fn the_thumb_only_goes_down_as_the_list_is_scrolled_through_its_pages() {
+    let mut search = Search::open_default();
+    let mut last = thumb(&search);
+    let mut frames = 0;
+    while search.rows() < 500 {
+        frames += 1;
+        assert!(frames < 2000, "the list never got to 500 rows");
+        search.wheel(-120.0);
+        if search.ui.get_search_loading_more() {
+            search.jobs.run_next(Duration::from_millis(2));
+        }
+        search.frame();
+        let now = thumb(&search);
+        assert!(
+            now.0 >= last.0 - 0.01,
+            "the thumb went up, from {last:?} to {now:?} at {} rows",
+            search.rows()
+        );
+        assert!(
+            now.0 - last.0 < 12.0,
+            "the thumb jumped, from {last:?} to {now:?} at {} rows",
+            search.rows()
+        );
+        assert!(
+            (now.1 - last.1).abs() < 2.0,
+            "the thumb's size jumped, from {last:?} to {now:?}"
+        );
+        last = now;
+    }
+}
+
+/// The list doesn't end where its rows do while a page is to come: the
+/// wheel goes on into the places of that page's rows, which fill in where
+/// they are. A view left at the end of the new rows asks for the page
+/// after by itself (SNAP-2).
+#[test]
+fn the_list_goes_on_past_its_rows_while_the_next_page_loads() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    assert_eq!(search.ui.get_browse_reserve_rows(), 100);
+    search.directory.hold("cursor=100");
+    search.directory.hold("cursor=200");
+    // The wheel turns well past the 100 rows there are
+    let end = 100.0 * 56.0 + 8.0 - view;
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    for _ in 0..20 {
+        search.frame();
+    }
+    let scrolled = -search.ui.get_browse_scroll();
+    assert_eq!(search.rows(), 100);
+    assert!(
+        scrolled > end + 50.0 * 56.0,
+        "the list went on past its rows: {scrolled} px, its rows end at {end}"
+    );
+    search.shot("snap2-rows-to-come");
+    // No further than the page to come
+    assert!(scrolled <= 200.0 * 56.0 + 8.0, "{scrolled}");
+    let before = thumb(&search);
+    search.directory.let_go("cursor=100");
+    search.frames_until("the page", |ui| search_rows(ui) == 200);
+    assert_eq!(-search.ui.get_browse_scroll(), scrolled, "the list moved");
+    let after = thumb(&search);
+    assert!(
+        (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+        "the thumb was at {before:?} and is at {after:?}"
+    );
+    // The view is at the end of the rows that came: the page after is
+    // asked for with nothing scrolled
+    search.until_asked("cursor=200");
+    assert!(search.ui.get_search_loading_more());
+    search.directory.let_go("cursor=200");
+    search.frames_until("the page after", |ui| search_rows(ui) == 300);
+    // That page ends well below the view: nothing more is asked for
+    search.frames_for(Duration::from_millis(50));
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.directory.asked("cursor=300"), 0);
+}
+
+fn search_rows(ui: &App) -> usize {
+    ui.get_search_results().row_count()
+}
+
+/// The room for the rows to come is no more than the directory says it
+/// has, and goes when the list ends or its next page fails: the view goes
+/// back to the end of the rows (SNAP-2)
+#[test]
+fn the_room_for_the_next_page_ends_with_the_list() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    // 130 stations: the list is 130 rows tall with 100 of them there
+    search.directory.stations.store(130, Ordering::Relaxed);
+    search.search("jazz");
+    assert_eq!(search.rows(), 100);
+    assert_eq!(search.ui.get_browse_rows_sized(), 130);
+    search.directory.hold("cursor=100");
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    for _ in 0..20 {
+        search.frame();
+    }
+    let scrolled = -search.ui.get_browse_scroll();
+    let end = 130.0 * 56.0 + 8.0;
+    assert!(
+        (scrolled + view - end).abs() <= 112.0,
+        "at the end of 130 rows: {scrolled} + {view}"
+    );
+    // The last page: the thumb is at the bottom before and after it
+    let before = thumb(&search);
+    search.directory.let_go("cursor=100");
+    search.frames_until("the last page", |ui| !ui.get_search_loading_more());
+    search.frame();
+    assert_eq!(search.rows(), 130);
+    assert!(!search.ui.get_has_more());
+    assert_eq!(-search.ui.get_browse_scroll(), scrolled);
+    let after = thumb(&search);
+    assert!(
+        (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+        "the thumb was at {before:?} and is at {after:?}"
+    );
+
+    // A page that fails: the list ends at its rows again
+    search.directory.stations.store(2500, Ordering::Relaxed);
+    search.search("rock");
+    assert_eq!(search.ui.get_browse_rows_sized(), 200);
+    search.directory.failing.store(true, Ordering::Relaxed);
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    search.frames_until("the failure", |ui| ui.get_search_error() != "");
+    for _ in 0..20 {
+        search.frame();
+    }
+    assert_eq!(search.rows(), 100);
+    assert_eq!(search.ui.get_browse_rows_sized(), 100);
+    let scrolled = -search.ui.get_browse_scroll();
+    let end = 100.0 * 56.0 + 8.0;
+    assert!(
+        (scrolled + view - end).abs() <= 112.0,
+        "back at the end of the 100 rows: {scrolled} + {view}"
+    );
+    search.directory.failing.store(false, Ordering::Relaxed);
+}
+
+/// The thumb follows the pointer that drags it, in a list with pages to
+/// come and in one that is whole (SNAP-2)
+#[test]
+fn the_thumb_follows_the_pointer_that_drags_it() {
+    let mut search = Search::open_default();
+    for whole in [false, true] {
+        if whole {
+            search.directory.stations.store(60, Ordering::Relaxed);
+            search.search("jazz");
+            assert!(!search.ui.get_has_more());
+        }
+        // Until the dialog has slid in: the bar is where it stays
+        let mut top = -1.0;
+        for _ in 0..200 {
+            search.frame();
+            if search.ui.get_browse_bar_y() == top {
+                break;
+            }
+            top = search.ui.get_browse_bar_y();
+        }
+        let x = search.ui.get_browse_bar_x();
+        let (y, height) = thumb(&search);
+        assert_eq!(y, 0.0);
+        let at = |down: f32| slint::LogicalPosition::new(x, top + height / 2.0 + down);
+        let window = search.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(0.0) });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: at(0.0),
+            button: slint::platform::PointerEventButton::Left,
+        });
+        for down in [10.0, 40.0, 90.0, 60.0] {
+            search
+                .ui
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position: at(down) });
+            search.frame();
+            search.frame();
+            let (y, _) = thumb(&search);
+            assert!(
+                (y - down).abs() < 1.0,
+                "dragged {down} px, the thumb is at {y} (whole list: {whole})"
+            );
+        }
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: at(60.0),
+                button: slint::platform::PointerEventButton::Left,
+            });
+        search.frame();
+    }
 }
 
 #[test]
@@ -1014,6 +1546,12 @@ fn a_directory_that_hangs_holds_one_request_and_the_newest_is_next() {
             .ui
             .invoke_search_stations(name.into(), "".into(), "".into(), "popular".into());
         search.frames_for(Duration::from_millis(80));
+        // The first is with the directory before the next is asked for.
+        // (It is sent a moment after the list the dialog opened on: how
+        // soon the others follow must not decide which one hangs.)
+        if name == "hang-a" {
+            search.until_asked("q=hang-a");
+        }
     }
     assert_eq!(
         search.directory.asked("q=hang"),
@@ -1107,9 +1645,16 @@ fn answer_draws(search: &mut Search, shot: &str) -> Vec<Option<Drawn>> {
         waiting.len(),
         waiting.iter().flatten().collect::<Vec<_>>()
     );
-    // Waiting: the field's row at most (its caret), or the busy line
+    // Waiting: the field's row at most (its caret), or the busy line. The
+    // line may come in the frame the caret blinks in (when the answer
+    // takes longer than the line waits, which is up to the machine): the
+    // box around both is taller, but what is drawn is still less than a
+    // row of the list (56 px of the list's 672, over 37000 pixels).
     assert!(
-        waiting.iter().flatten().all(|drawn| drawn.height <= 64),
+        waiting
+            .iter()
+            .flatten()
+            .all(|drawn| drawn.height <= 64 || drawn.pixels <= 30_000),
         "{shot}: drawn while waiting: {waiting:?}"
     );
     // The answer: the list, once, in one frame

@@ -71,7 +71,7 @@ fn results(range: std::ops::Range<usize>) -> Vec<BrowseStation> {
 #[test]
 fn search_results_reach_row_40_the_next_page_and_the_star_by_keyboard() {
     let (ui, time) = open("search-results");
-    let stations = Rc::new(VecModel::from(results(0..60)));
+    let stations = Rc::new(VecModel::from(results(0..200)));
     ui.set_search_results(ModelRc::from(stations.clone()));
     ui.set_browse_logos(ModelRc::default());
     ui.set_has_more(true);
@@ -94,7 +94,7 @@ fn search_results_reach_row_40_the_next_page_and_the_star_by_keyboard() {
         let ui = ui.as_weak();
         move || {
             pages.set(pages.get() + 1);
-            for station in results(60..80) {
+            for station in results(200..220) {
                 stations.push(station);
             }
             let ui = ui.unwrap();
@@ -108,7 +108,7 @@ fn search_results_reach_row_40_the_next_page_and_the_star_by_keyboard() {
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(*played.borrow(), ["Station 40"]);
-    assert_eq!(pages.get(), 0, "row 40 of 60 is not near the end yet");
+    assert_eq!(pages.get(), 0, "row 40 of 200 is not near the end yet");
 
     type_text(&ui, &time, "f");
     assert_eq!(*starred.borrow(), ["Station 40"]);
@@ -120,7 +120,7 @@ fn search_results_reach_row_40_the_next_page_and_the_star_by_keyboard() {
     settle(&time);
     let after_page = played.borrow()[1].clone();
     assert!(
-        after_page != "Station 40" && after_page != "Station 60",
+        after_page != "Station 40" && after_page != "Station 200",
         "Page Down went to {after_page}"
     );
 
@@ -131,7 +131,7 @@ fn search_results_reach_row_40_the_next_page_and_the_star_by_keyboard() {
     settle(&time);
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(played.borrow()[2], "Station 80");
+    assert_eq!(played.borrow()[2], "Station 220");
 
     // Home, then Up, goes back to the search field: Esc still closes
     press(&ui, Key::Home);

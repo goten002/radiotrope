@@ -9,32 +9,101 @@ import { Theme } from "defaults.slint";
 // Drag the thumb to scroll, or click the track to page up/down.
 // Set a `width` larger than `bar-width` for a wider grab zone: the bar is
 // drawn at its right edge and the rest takes the pointer unseen.
+//
+// A list that gets its next rows as it is scrolled sets `growing`. Its
+// thumb is then placed by how far the list is scrolled alone, not by how
+// many rows have come so far: rows added below the view leave it where it
+// is, at the size it has (SNAP-2). It nears the bottom of the track as the
+// list goes down and reaches it only at the list's real end.
 export component ScrollBar inherits Rectangle {
     in property <length> bar-width: Theme.space-8;
     in property <length> viewport-height;
     in property <length> content-height;
     in-out property <length> content-y;
+    // The list goes on below what it has: taken to reach at least this far
+    // below the view (0: the content is all there is). More than the rows
+    // that come at once and the distance they are asked for at, so the
+    // rows that come are within it.
+    in property <length> growing: 0px;
+    // With `growing`: the height of the rows there are (the content may
+    // hold room for more)
+    in property <length> loaded-height: self.content-height;
+    // With `growing`: the height of the whole list, when it is known (0:
+    // it is not)
+    in property <length> full-height: 0px;
 
     property <length> max-scroll: max(0px, root.content-height - root.viewport-height);
-    property <length> thumb-height: min(root.height, max(Theme.space-24,
-        root.height * min(1, root.viewport-height / max(1px, root.content-height))));
+    property <length> scrolled: clamp(-root.content-y, 0px, root.max-scroll);
+    property <length> min-thumb: Theme.space-24;
+    // The height the thumb is sized and placed for
+    property <length> extent: root.extent-at(root.scrolled);
+    out property <length> thumb-height: root.thumb-for(root.extent);
     property <length> track-range: max(0px, root.height - root.thumb-height);
-    property <length> thumb-y: root.max-scroll > 0
-        ? root.track-range * (-root.content-y / root.max-scroll) : 0px;
+    out property <length> thumb-y: root.extent > root.viewport-height
+        ? root.track-range * min(1, root.scrolled / (root.extent - root.viewport-height)) : 0px;
     property <bool> dragging: false;
-    property <length> drag-start-content-y;
+    // Where in the thumb it was taken hold of
+    property <length> drag-start-thumb-y;
     property <bool> over-thumb: touch.has-hover
         && touch.mouse-y >= root.thumb-y && touch.mouse-y <= root.thumb-y + root.thumb-height;
 
     width: root.bar-width;
     visible: root.max-scroll > 0;
 
+    // No taller than the whole list, when that is known
+    pure function capped(height: length) -> length {
+        return root.full-height > 0 ? min(max(root.full-height, root.content-height), height) : height;
+    }
+
+    // The height the list is taken to have when scrolled this far
+    pure function extent-at(scrolled: length) -> length {
+        return root.growing > 0
+            ? root.capped(max(root.loaded-height, scrolled + root.viewport-height + root.growing))
+            : root.content-height;
+    }
+
+    pure function thumb-for(extent: length) -> length {
+        return min(root.height, max(root.min-thumb,
+            root.height * min(1, root.viewport-height / max(1px, extent))));
+    }
+
+    // How far the list is scrolled with the thumb's top at `y`, when its
+    // extent there is `extent`
+    pure function scroll-in(y: length, extent: length) -> length {
+        return y * ((extent - root.viewport-height) / max(1px, root.height - root.thumb-for(extent)));
+    }
+
+    // The same where the extent grows with the scroll: the thumb's height
+    // follows it, or is at its least
+    pure function scroll-growing(y: length) -> length {
+        let by-size = y * ((root.viewport-height + root.growing) / max(1px, root.height - y));
+        return y < root.height && root.height * (root.viewport-height
+                / (by-size + root.viewport-height + root.growing)) >= root.min-thumb
+            ? by-size
+            : y * (root.growing / max(1px, root.height - root.min-thumb - y));
+    }
+
+    // How far the list is scrolled with the thumb's top at `y`: the
+    // reverse of `thumb-y`
+    pure function scroll-at(y: length) -> length {
+        // Within the rows there are, then where the list is taken to go
+        // on, then at the whole list's height
+        let within = root.scroll-in(y, root.loaded-height);
+        let beyond = root.scroll-growing(y);
+        let grown = beyond + root.viewport-height + root.growing;
+        return clamp(root.growing <= 0 ? root.scroll-in(y, root.content-height)
+                : within + root.viewport-height + root.growing <= root.loaded-height ? within
+                : root.capped(grown) >= grown ? beyond
+                : root.scroll-in(y, root.capped(grown)),
+            0px, root.max-scroll);
+    }
+
     touch := TouchArea {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                 if self.mouse-y >= root.thumb-y && self.mouse-y <= root.thumb-y + root.thumb-height {
                     root.dragging = true;
-                    root.drag-start-content-y = root.content-y;
+                    root.drag-start-thumb-y = root.thumb-y;
                 } else if self.mouse-y < root.thumb-y {
                     root.content-y = min(0px, root.content-y + root.viewport-height);
                 } else {
@@ -46,10 +115,8 @@ export component ScrollBar inherits Rectangle {
         }
         moved => {
             if root.dragging && root.track-range > 0 {
-                root.content-y = clamp(
-                    root.drag-start-content-y
-                        - (self.mouse-y - self.pressed-y) * (root.max-scroll / root.track-range),
-                    -root.max-scroll, 0px);
+                root.content-y = -root.scroll-at(clamp(
+                    root.drag-start-thumb-y + self.mouse-y - self.pressed-y, 0px, root.track-range));
             }
         }
     }

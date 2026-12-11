@@ -23,6 +23,19 @@ use crate::favorites_list::refresh_favorites;
 use crate::player_ui::play_station_with_metadata;
 use crate::{row_logos, App, BrowseStation, FilterEntry};
 
+/// When each step of a next page happened, with its offset: asked for,
+/// taken by the search thread, let go by its pace, fetched, shown. The
+/// measurements read it (`search_review_measure`).
+#[cfg(test)]
+pub(crate) static TIMELINE: Mutex<Vec<(std::time::Instant, &'static str, usize)>> =
+    Mutex::new(Vec::new());
+
+/// Note a step of a page in [`TIMELINE`] (nothing outside the tests)
+fn mark(_what: &'static str, _offset: usize) {
+    #[cfg(test)]
+    lock(&TIMELINE).push((std::time::Instant::now(), _what, _offset));
+}
+
 /// Wire the Search Stations window: searching and paging, the rows'
 /// logos, the star and Play on a row, and the country and genre filters
 pub(crate) fn setup(
@@ -181,6 +194,7 @@ pub(crate) fn setup(
                 ui.set_search_loading_more(false);
                 return;
             }
+            mark("asked", offset);
             worker.ask(PageRequest {
                 query,
                 offset,
@@ -619,32 +633,59 @@ impl SearchWorker {
             .spawn(move || {
                 let (lock, ready) = &*newest;
                 let mut pace = Pace::default();
-                loop {
-                    let request = {
-                        let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut request = loop {
-                            if let Some(request) = waiting.take() {
-                                break request;
-                            }
-                            waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
-                        };
+                // The newest request, once there is one
+                let take = || {
+                    let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(request) = waiting.take() {
+                            return request;
+                        }
+                        waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                // A request made within `wait`, if one is. One made since
+                // the last was taken is there already: its wake-up came
+                // when nobody waited, so it is looked for first.
+                let newer_within = |wait| {
+                    let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if waiting.is_none() {
+                        waiting = ready
+                            .wait_timeout(waiting, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                    waiting.take()
+                };
+                'requests: loop {
+                    let mut request = take();
+                    mark("taken", request.offset);
+                    let directory = browse_directory();
+                    loop {
+                        // A page the disk cache has fresh is shown at once:
+                        // it sends nothing, so it waits for no pace
+                        let cached = directory.as_ref().ok().and_then(|directory| {
+                            directory.from_cache_only(|d| fetch_browse_page(d, &request))
+                        });
+                        if let Some(results) = cached {
+                            mark("cached", request.offset);
+                            answer(request, Ok(results));
+                            continue 'requests;
+                        }
                         // Not sooner than the directory allows: a request
                         // made meanwhile takes this one's place
-                        while let Some(wait) = pace.wait() {
-                            waiting = ready
-                                .wait_timeout(waiting, wait)
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0;
-                            if let Some(newer) = waiting.take() {
-                                request = newer;
-                            }
+                        let Some(wait) = pace.wait(&request) else {
+                            break;
+                        };
+                        if let Some(newer) = newer_within(wait) {
+                            request = newer;
                         }
-                        request
-                    };
-                    pace.sent();
-                    let (results, rest) = match browse_directory() {
+                    }
+                    mark("paced", request.offset);
+                    pace.sent(&request);
+                    let (results, rest) = match directory {
                         Ok(directory) => {
                             let results = fetch_browse_page(&directory, &request);
+                            mark("fetched", request.offset);
                             (results, directory.take_busy())
                         }
                         Err(e) => (Err(e), None),
@@ -689,10 +730,14 @@ impl SearchWorker {
 
 /// When the search thread may send its next request: requests are
 /// [`SEARCH_MIN_GAP`] apart, and a directory that said it is busy (429) is
-/// left alone for as long as it asked
+/// left alone for as long as it asked. A list's second page may follow its
+/// first at once (the list asks for it early, as it is scrolled), once.
+/// A page the disk cache has sends nothing and is not paced.
 #[derive(Default)]
 struct Pace {
     last_sent: Option<std::time::Instant>,
+    /// The request sent last: its search and offset
+    last: Option<(u64, usize)>,
     busy_until: Option<std::time::Instant>,
     /// The request the directory was busy for (its search and offset),
     /// and how many times in a row
@@ -701,16 +746,22 @@ struct Pace {
 }
 
 impl Pace {
-    /// How long to wait before the next request may go; `None`: now
-    fn wait(&self) -> Option<std::time::Duration> {
+    /// How long to wait before `request` may go; `None`: now
+    fn wait(&self, request: &PageRequest) -> Option<std::time::Duration> {
         let now = std::time::Instant::now();
-        let gap = self.last_sent.map(|sent| sent + SEARCH_MIN_GAP);
+        // The next page right after its list's first: no gap
+        let follows_first = request.offset > 0 && self.last == Some((request.asked, 0));
+        let gap = self
+            .last_sent
+            .filter(|_| !follows_first)
+            .map(|sent| sent + SEARCH_MIN_GAP);
         let until = gap.max(self.busy_until)?;
         (until > now).then(|| until - now)
     }
 
-    fn sent(&mut self) {
+    fn sent(&mut self, request: &PageRequest) {
         self.last_sent = Some(std::time::Instant::now());
+        self.last = Some((request.asked, request.offset));
     }
 
     /// The directory was busy for `request`. True when it is to be sent
@@ -805,6 +856,7 @@ fn show_answer(
             Ok(results) => {
                 lock(&browse.state).next = request.offset + request.limit;
                 show_browse_results(&ui, results, true, browse);
+                mark("shown", request.offset);
                 // A page that came after the dialog closed: the closed
                 // list is no longer for it
                 if !ui.get_browse_open() {
@@ -1337,6 +1389,41 @@ mod tests {
             .with_logo("http://a.test/logo.png")
             .with_metadata(Some("Greece".into()), None, Default::default());
         station_to_browse(&station)
+    }
+
+    fn page(asked: u64, offset: usize) -> PageRequest {
+        PageRequest {
+            query: BrowseQuery::default(),
+            offset,
+            limit: SEARCH_PAGE_SIZE,
+            keep_place: false,
+            asked,
+        }
+    }
+
+    /// A list's second page follows its first at once; any other request
+    /// keeps the gap after the one before (SNAP-1)
+    #[test]
+    fn the_second_page_follows_the_first_with_no_gap() {
+        let mut pace = Pace::default();
+        assert_eq!(
+            pace.wait(&page(1, 0)),
+            None,
+            "the first request goes at once"
+        );
+        pace.sent(&page(1, 0));
+        assert_eq!(pace.wait(&page(1, 100)), None, "its next page too");
+        // Another search, or another list's page, waits for the gap
+        assert!(pace.wait(&page(2, 0)).is_some());
+        assert!(pace.wait(&page(2, 100)).is_some());
+        // Once only: the page after waits
+        pace.sent(&page(1, 100));
+        assert!(pace.wait(&page(1, 200)).is_some());
+        // A busy directory is still left alone, also for a second page
+        pace.sent(&page(3, 0));
+        pace.rest(Some(std::time::Duration::from_secs(5)));
+        let wait = pace.wait(&page(3, 100)).expect("a wait");
+        assert!(wait > std::time::Duration::from_secs(4));
     }
 
     #[test]

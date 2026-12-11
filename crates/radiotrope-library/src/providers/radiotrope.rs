@@ -221,6 +221,14 @@ pub struct RadiotropeProvider {
     busy: Mutex<Option<Option<Duration>>>,
 }
 
+thread_local! {
+    /// This thread's requests are answered from the response cache only
+    /// (see [`RadiotropeProvider::from_cache_only`])
+    static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Something asked for meanwhile was not in the response cache
+    static CACHE_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl RadiotropeProvider {
     /// Create a provider for api.radiotrope.app
     ///
@@ -259,8 +267,16 @@ impl RadiotropeProvider {
 
     /// GET `url` through the response cache. An answer older than `ttl`
     /// is asked about with its ETag: unchanged, it costs a 304 with no
-    /// body and is fresh again.
+    /// body and is fresh again. Within [`from_cache_only`](Self::from_cache_only)
+    /// only a fresh answer is taken, and nothing is sent.
     fn get_cached<T: DeserializeOwned>(&self, url: reqwest::Url, ttl: Duration) -> Result<T> {
+        if CACHE_ONLY.get() {
+            let fresh = self.client.get_fresh(&format!("GET {url}"), ttl);
+            if fresh.is_none() {
+                CACHE_MISSED.set(true);
+            }
+            return fresh.ok_or_else(|| AppError::NotFound("Not in the response cache".into()));
+        }
         self.client
             .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
                 let fetched = fetch_json_if_changed(self.client.inner().get(url.clone()), etag);
@@ -269,6 +285,27 @@ impl RadiotropeProvider {
                 }
                 fetched
             })
+    }
+
+    /// What `ask` answers from the response cache alone: every answer it
+    /// needs fresh there, and nothing sent. `None` when it would have to
+    /// ask the directory (or it failed). A caller that spaces out its
+    /// requests serves a cached page this way first, with no wait.
+    ///
+    /// One miss is enough for `None`, also where `ask` goes on without the
+    /// answer (a genre's or a programme type's code looked up by name):
+    /// what it then says is not what the directory would.
+    pub fn from_cache_only<T>(&self, ask: impl FnOnce(&Self) -> Result<T>) -> Option<T> {
+        let was = CACHE_ONLY.replace(true);
+        let missed_before = CACHE_MISSED.replace(false);
+        let answer = ask(self);
+        CACHE_ONLY.set(was);
+        let missed = CACHE_MISSED.replace(missed_before);
+        // Within another `from_cache_only`, that one missed too
+        if missed && was {
+            CACHE_MISSED.set(true);
+        }
+        answer.ok().filter(|_| !missed)
     }
 
     /// Whether the directory said it is busy (HTTP 429) since this was
@@ -503,9 +540,8 @@ impl RadiotropeProvider {
     }
 
     /// A provider for the API at `base_url` that caches in `cache` (for
-    /// testing what the cache does)
-    #[cfg(test)]
-    fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
+    /// testing and measuring what the cache does)
+    pub fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
         Ok(Self {
             client: HttpClient::new()?.with_cache(Some(cache)),
             base_url: base_url.into(),
@@ -1280,6 +1316,56 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    /// A page the response cache has fresh is answered from it alone, with
+    /// no request; one it has past its time, or not at all, is not (and
+    /// still nothing is sent)
+    #[test]
+    fn a_page_from_the_cache_only_sends_nothing() {
+        let (base, seen) = serve(five_stations);
+        let cache = temp_cache("cache-only");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let page = |p: &RadiotropeProvider, offset| {
+            p.search_filtered(&StationFilter::default(), 2, offset)
+        };
+        assert!(provider.from_cache_only(|p| page(p, 0)).is_none());
+        assert!(seen.lock().unwrap().is_empty(), "nothing sent");
+
+        // Two pages asked for once, then a new session (no cursors kept)
+        page(&provider, 0).unwrap();
+        page(&provider, 2).unwrap();
+        let asked = seen.lock().unwrap().len();
+        let again = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let cached = again
+            .from_cache_only(|p| page(p, 2))
+            .expect("from the cache");
+        assert_eq!(cached.stations.len(), 2);
+        assert!(
+            again.from_cache_only(|p| page(p, 4)).is_none(),
+            "never asked for"
+        );
+        assert_eq!(seen.lock().unwrap().len(), asked, "nothing sent");
+        // The thread asks the directory again as usual afterwards
+        assert_eq!(page(&again, 4).unwrap().stations.len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+
+        // Past its time: not served from the cache alone
+        make_old(&cache);
+        assert!(again.from_cache_only(|p| page(p, 2)).is_none());
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+
+        // A programme type given by name is looked up in a list the cache
+        // doesn't have: no answer, not "no such type, so no stations"
+        let jazz = StationFilter {
+            category: Some("Jazz music".into()),
+            ..Default::default()
+        };
+        assert!(again
+            .from_cache_only(|p| p.search_filtered(&jazz, 2, 0))
+            .is_none());
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     /// How long a list takes from the disk cache (what Search Stations
