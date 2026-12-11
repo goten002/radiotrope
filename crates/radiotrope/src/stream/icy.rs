@@ -1537,6 +1537,9 @@ mod tests {
             );
             let (mut reader, rx) = IcyReader::new(&server.url("/live"), None).unwrap();
             assert_eq!(read_audio(&mut reader, audio.len()), audio);
+            // Nothing asks for compression, which would change no stream
+            // but isn't wanted on one either
+            assert_eq!(server.request_header("/live", "Accept-Encoding"), None);
             assert_eq!(
                 next_title(&rx),
                 Some(("Track One".to_string(), MetadataSource::Id3v2))

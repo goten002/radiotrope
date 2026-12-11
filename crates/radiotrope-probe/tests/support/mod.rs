@@ -92,6 +92,61 @@ pub fn page(content_type: &'static str, body: String) -> Handler {
     })
 }
 
+/// A live HLS station whose playlists always come gzipped, asked for or
+/// not, as RTP's CDN sends them: `/hls/playlist.m3u8` leads to
+/// `/hls/chunklist.m3u8`, whose segments are three seconds of MP3 each
+pub fn gzipped_hls(server: &Server) -> String {
+    let gzipped = |text: String| -> Handler {
+        Arc::new(move |stream| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            let body = encoder.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n\
+                 Content-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.into_bytes(), body].concat());
+        })
+    };
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.34\"\n\
+                  chunklist.m3u8\n";
+    let url = server.route("/hls/playlist.m3u8", gzipped(master.to_string()));
+    // A live window of three segments, moving on every three seconds
+    let start = Instant::now();
+    server.route(
+        "/hls/chunklist.m3u8",
+        Arc::new(move |stream| {
+            let first = start.elapsed().as_secs() / 3;
+            let mut text = format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n\
+                 #EXT-X-MEDIA-SEQUENCE:{first}\n"
+            );
+            for n in first..first + 3 {
+                text.push_str(&format!("#EXTINF:3.0,\nseg{n}.mp3\n"));
+            }
+            gzipped(text)(stream)
+        }),
+    );
+    let tone = tone_mp3();
+    for n in 0..40 {
+        let tone = tone.clone();
+        server.route(
+            &format!("/hls/seg{n}.mp3"),
+            Arc::new(move |stream| {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    tone.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &tone[..]].concat());
+            }),
+        );
+    }
+    url
+}
+
 /// Headers, then nothing at all
 pub fn mute() -> Handler {
     Arc::new(|stream| {
