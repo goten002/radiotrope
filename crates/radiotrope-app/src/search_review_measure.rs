@@ -788,7 +788,8 @@ fn measure_scroll() {
         for source in [Source::Fresh, Source::Stale, Source::Cold, Source::Slow] {
             // 0: a swipe every half second, the list flung (a touchpad
             // or a finger)
-            for speed in [2000.0, 5000.0, 0.0] {
+            // 20000: a wheel that spins freely
+            for speed in [2000.0, 5000.0, 20000.0, 0.0] {
                 runs_of.push((source, speed, false));
             }
         }
@@ -893,6 +894,8 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
 
     crate::context::lock(&TIMELINE).clear();
     let mut frames: Vec<(Instant, f32, usize, bool, Frame, f32)> = Vec::new();
+    // The scroll bar's thumb after each frame: where it is and how tall
+    let mut thumbs: Vec<(f32, f32)> = Vec::new();
     let mut fling = Fling::default();
     // How far the wheel has asked the list to go
     let mut wheeled = 0.0_f32;
@@ -938,6 +941,10 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
         // by a wheel animation's worth, and by what its end swallowed)
         let behind = first_y + wheeled - y;
         frames.push((Instant::now(), y, search.rows(), loading, frame, behind));
+        thumbs.push((
+            search.ui.get_browse_thumb_y(),
+            search.ui.get_browse_thumb_height(),
+        ));
         if search.rows() >= target && !loading && y + view > (target as f32 - 10.0) * ROW {
             break;
         }
@@ -1022,6 +1029,31 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
             "scroll_lost_ms": lost.map(|px| ms(Duration::from_secs_f32(px / setup.speed))),
         }));
     }
+    // The frame each page came in: the thumb before and after it, and how
+    // far the list went in that frame and in the one before
+    let mut thumb_landings = Vec::new();
+    for at in 1..frames.len() {
+        if frames[at].2 > frames[at - 1].2 {
+            let step = |at: usize| frames[at].1 - frames[at.saturating_sub(1)].1;
+            thumb_landings.push(serde_json::json!({
+                "rows": [frames[at - 1].2, frames[at].2],
+                "thumb_y": [thumbs[at - 1].0, thumbs[at].0],
+                "thumb_height": [thumbs[at - 1].1, thumbs[at].1],
+                "list_moved_px": [step(at - 1), step(at)],
+                "frame_ms": ms(frames[at].4.total()),
+            }));
+        }
+    }
+    // The furthest the thumb went back up in one frame, the list going down
+    let thumb_back = (1..frames.len())
+        .filter(|at| frames[*at].1 >= frames[*at - 1].1)
+        .map(|at| thumbs[at - 1].0 - thumbs[at].0)
+        .fold(0.0_f32, f32::max);
+    // The most the thumb's height changed in one frame
+    let thumb_resized = thumbs
+        .windows(2)
+        .map(|pair| (pair[1].1 - pair[0].1).abs())
+        .fold(0.0_f32, f32::max);
     let landing: Vec<Duration> = frames
         .windows(2)
         .filter(|pair| pair[1].2 > pair[0].2)
@@ -1039,6 +1071,9 @@ fn scroll_timeline(setup: &ScrollSetup) -> serde_json::Value {
         "pages": pages,
         "stood_still_ms_total": ms(stalls.iter().sum()),
         "flings": fling_travels(&frames, &fling.starts),
+        "thumb_landings": thumb_landings,
+        "thumb_back_px_max": (thumb_back * 10.0).round() / 10.0,
+        "thumb_resized_px_max": (thumb_resized * 10.0).round() / 10.0,
         "frames": spread(&totals(&frames.iter().map(|f| f.4).collect::<Vec<_>>())),
         "landing_frame": spread(&landing),
     })

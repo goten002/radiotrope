@@ -985,6 +985,252 @@ fn a_page_loads_out_of_sight_and_the_list_stays_where_it_is() {
     search.directory.let_go("/logo/");
 }
 
+/// The scroll bar's thumb: its top and its height, in logical pixels
+fn thumb(search: &Search) -> (f32, f32) {
+    (
+        search.ui.get_browse_thumb_y(),
+        search.ui.get_browse_thumb_height(),
+    )
+}
+
+/// A page that comes leaves the scroll bar's thumb where it is, at the
+/// size it has, and the list where it is: the thumb doesn't jump back up
+/// the track (SNAP-2)
+#[test]
+fn the_thumb_stays_where_it_is_when_a_page_comes() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    for page in 1..=3 {
+        let cursor = format!("cursor={}", page * 100);
+        search.directory.hold(&cursor);
+        // Half a screen into the distance the page is asked for at
+        let ahead = (search.ui.get_browse_prefetch_screens() * view)
+            .max(search.ui.get_browse_prefetch_rows() as f32 * 56.0);
+        scroll_to_below(&mut search, ahead - view / 2.0);
+        assert!(search.ui.get_search_loading_more(), "page {page} asked for");
+        search.frame();
+        let (scroll, before) = (search.ui.get_browse_scroll(), thumb(&search));
+        search.directory.let_go(&cursor);
+        search.frames_until("the page", |ui| !ui.get_search_loading_more());
+        search.frame();
+        assert_eq!(search.rows(), 100 + page * 100);
+        assert_eq!(search.ui.get_browse_scroll(), scroll, "the list moved");
+        let after = thumb(&search);
+        assert!(
+            (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+            "page {page}: the thumb was at {before:?} and is at {after:?}"
+        );
+        // It is not at the bottom of the track: the list goes on
+        assert!(before.0 > 0.0 && before.0 + before.1 < view - 8.0);
+    }
+}
+
+/// Scrolled down through its pages, the thumb only goes down, a little at
+/// a time, and keeps its size (SNAP-2)
+#[test]
+fn the_thumb_only_goes_down_as_the_list_is_scrolled_through_its_pages() {
+    let mut search = Search::open_default();
+    let mut last = thumb(&search);
+    let mut frames = 0;
+    while search.rows() < 500 {
+        frames += 1;
+        assert!(frames < 2000, "the list never got to 500 rows");
+        search.wheel(-120.0);
+        if search.ui.get_search_loading_more() {
+            search.jobs.run_next(Duration::from_millis(2));
+        }
+        search.frame();
+        let now = thumb(&search);
+        assert!(
+            now.0 >= last.0 - 0.01,
+            "the thumb went up, from {last:?} to {now:?} at {} rows",
+            search.rows()
+        );
+        assert!(
+            now.0 - last.0 < 12.0,
+            "the thumb jumped, from {last:?} to {now:?} at {} rows",
+            search.rows()
+        );
+        assert!(
+            (now.1 - last.1).abs() < 2.0,
+            "the thumb's size jumped, from {last:?} to {now:?}"
+        );
+        last = now;
+    }
+}
+
+/// The list doesn't end where its rows do while a page is to come: the
+/// wheel goes on into the places of that page's rows, which fill in where
+/// they are. A view left at the end of the new rows asks for the page
+/// after by itself (SNAP-2).
+#[test]
+fn the_list_goes_on_past_its_rows_while_the_next_page_loads() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    assert_eq!(search.ui.get_browse_reserve_rows(), 100);
+    search.directory.hold("cursor=100");
+    search.directory.hold("cursor=200");
+    // The wheel turns well past the 100 rows there are
+    let end = 100.0 * 56.0 + 8.0 - view;
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    for _ in 0..20 {
+        search.frame();
+    }
+    let scrolled = -search.ui.get_browse_scroll();
+    assert_eq!(search.rows(), 100);
+    assert!(
+        scrolled > end + 50.0 * 56.0,
+        "the list went on past its rows: {scrolled} px, its rows end at {end}"
+    );
+    search.shot("snap2-rows-to-come");
+    // No further than the page to come
+    assert!(scrolled <= 200.0 * 56.0 + 8.0, "{scrolled}");
+    let before = thumb(&search);
+    search.directory.let_go("cursor=100");
+    search.frames_until("the page", |ui| search_rows(ui) == 200);
+    assert_eq!(-search.ui.get_browse_scroll(), scrolled, "the list moved");
+    let after = thumb(&search);
+    assert!(
+        (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+        "the thumb was at {before:?} and is at {after:?}"
+    );
+    // The view is at the end of the rows that came: the page after is
+    // asked for with nothing scrolled
+    search.until_asked("cursor=200");
+    assert!(search.ui.get_search_loading_more());
+    search.directory.let_go("cursor=200");
+    search.frames_until("the page after", |ui| search_rows(ui) == 300);
+    // That page ends well below the view: nothing more is asked for
+    search.frames_for(Duration::from_millis(50));
+    assert!(!search.ui.get_search_loading_more());
+    assert_eq!(search.directory.asked("cursor=300"), 0);
+}
+
+fn search_rows(ui: &App) -> usize {
+    ui.get_search_results().row_count()
+}
+
+/// The room for the rows to come is no more than the directory says it
+/// has, and goes when the list ends or its next page fails: the view goes
+/// back to the end of the rows (SNAP-2)
+#[test]
+fn the_room_for_the_next_page_ends_with_the_list() {
+    let mut search = Search::open_default();
+    let view = list_heights(&search).0;
+    // 130 stations: the list is 130 rows tall with 100 of them there
+    search.directory.stations.store(130, Ordering::Relaxed);
+    search.search("jazz");
+    assert_eq!(search.rows(), 100);
+    assert_eq!(search.ui.get_browse_rows_sized(), 130);
+    search.directory.hold("cursor=100");
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    for _ in 0..20 {
+        search.frame();
+    }
+    let scrolled = -search.ui.get_browse_scroll();
+    let end = 130.0 * 56.0 + 8.0;
+    assert!(
+        (scrolled + view - end).abs() <= 112.0,
+        "at the end of 130 rows: {scrolled} + {view}"
+    );
+    // The last page: the thumb is at the bottom before and after it
+    let before = thumb(&search);
+    search.directory.let_go("cursor=100");
+    search.frames_until("the last page", |ui| !ui.get_search_loading_more());
+    search.frame();
+    assert_eq!(search.rows(), 130);
+    assert!(!search.ui.get_has_more());
+    assert_eq!(-search.ui.get_browse_scroll(), scrolled);
+    let after = thumb(&search);
+    assert!(
+        (after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5,
+        "the thumb was at {before:?} and is at {after:?}"
+    );
+
+    // A page that fails: the list ends at its rows again
+    search.directory.stations.store(2500, Ordering::Relaxed);
+    search.search("rock");
+    assert_eq!(search.ui.get_browse_rows_sized(), 200);
+    search.directory.failing.store(true, Ordering::Relaxed);
+    for _ in 0..60 {
+        search.wheel(-240.0);
+        search.frame();
+    }
+    search.frames_until("the failure", |ui| ui.get_search_error() != "");
+    for _ in 0..20 {
+        search.frame();
+    }
+    assert_eq!(search.rows(), 100);
+    assert_eq!(search.ui.get_browse_rows_sized(), 100);
+    let scrolled = -search.ui.get_browse_scroll();
+    let end = 100.0 * 56.0 + 8.0;
+    assert!(
+        (scrolled + view - end).abs() <= 112.0,
+        "back at the end of the 100 rows: {scrolled} + {view}"
+    );
+    search.directory.failing.store(false, Ordering::Relaxed);
+}
+
+/// The thumb follows the pointer that drags it, in a list with pages to
+/// come and in one that is whole (SNAP-2)
+#[test]
+fn the_thumb_follows_the_pointer_that_drags_it() {
+    let mut search = Search::open_default();
+    for whole in [false, true] {
+        if whole {
+            search.directory.stations.store(60, Ordering::Relaxed);
+            search.search("jazz");
+            assert!(!search.ui.get_has_more());
+        }
+        // Until the dialog has slid in: the bar is where it stays
+        let mut top = -1.0;
+        for _ in 0..200 {
+            search.frame();
+            if search.ui.get_browse_bar_y() == top {
+                break;
+            }
+            top = search.ui.get_browse_bar_y();
+        }
+        let x = search.ui.get_browse_bar_x();
+        let (y, height) = thumb(&search);
+        assert_eq!(y, 0.0);
+        let at = |down: f32| slint::LogicalPosition::new(x, top + height / 2.0 + down);
+        let window = search.ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(0.0) });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: at(0.0),
+            button: slint::platform::PointerEventButton::Left,
+        });
+        for down in [10.0, 40.0, 90.0, 60.0] {
+            search
+                .ui
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position: at(down) });
+            search.frame();
+            search.frame();
+            let (y, _) = thumb(&search);
+            assert!(
+                (y - down).abs() < 1.0,
+                "dragged {down} px, the thumb is at {y} (whole list: {whole})"
+            );
+        }
+        search
+            .ui
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: at(60.0),
+                button: slint::platform::PointerEventButton::Left,
+            });
+        search.frame();
+    }
+}
+
 #[test]
 fn the_next_page_is_added_to_the_list_on_screen() {
     let mut search = Search::open_default();

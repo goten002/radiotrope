@@ -478,6 +478,12 @@ export component App inherits PlatformWindow {
     // Rows of the station browser on screen, and when they change
     out property <int> browse-visible-first: browser-dialog.visible-first;
     out property <int> browse-visible-count: browser-dialog.visible-count;
+    out property <length> browse-thumb-y: browser-dialog.thumb-y;
+    out property <length> browse-thumb-height: browser-dialog.thumb-height;
+    out property <length> browse-bar-x: browser-dialog.bar-x;
+    out property <length> browse-bar-y: browser-dialog.bar-y;
+    out property <int> browse-reserve-rows: browser-dialog.reserve-rows;
+    out property <int> browse-rows-sized: browser-dialog.rows-sized;
     callback browse-rows-changed();
     callback browse-closed();
     callback browse-opened();
