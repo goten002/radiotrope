@@ -100,6 +100,8 @@ pub struct TestServer {
     pub base_url: String,
     routes: Arc<Mutex<HashMap<String, Route>>>,
     hits: Arc<Mutex<HashMap<String, usize>>>,
+    /// The header lines of the last request for each path
+    headers: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl TestServer {
@@ -114,23 +116,29 @@ impl TestServer {
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::default();
         let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let headers: Arc<Mutex<HashMap<String, Vec<String>>>> = Arc::default();
         let routes_clone = routes.clone();
         let hits_clone = hits.clone();
+        let headers_clone = headers.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let routes = routes_clone.clone();
                 let hits = hits_clone.clone();
+                let headers = headers_clone.clone();
                 thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut request_line = String::new();
                     if reader.read_line(&mut request_line).is_err() {
                         return;
                     }
-                    // The remaining request headers: only `Range` is read
+                    // The remaining request headers: only `Range` is read,
+                    // and all are kept for `headers`
                     let mut range: Option<(usize, usize)> = None;
+                    let mut sent = Vec::new();
                     let mut line = String::new();
                     while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                        sent.push(line.trim_end().to_string());
                         if let Some(bytes) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
                         {
                             range = bytes.trim().split_once('-').and_then(|(first, last)| {
@@ -141,6 +149,7 @@ impl TestServer {
                     }
                     let path = request_line.split_whitespace().nth(1).unwrap_or("/");
                     *hits.lock().unwrap().entry(path.to_string()).or_default() += 1;
+                    headers.lock().unwrap().insert(path.to_string(), sent);
                     let mut route = routes.lock().unwrap().get(path).cloned();
                     if let (Some(route), Some((first, last))) = (route.as_mut(), range) {
                         if route.ranges && first <= last && last < route.body.len() {
@@ -192,6 +201,17 @@ impl TestServer {
             base_url,
             routes,
             hits,
+            headers,
+        })
+    }
+
+    /// The value of the header `name` in the last request for `path`
+    pub fn request_header(&self, path: &str, name: &str) -> Option<String> {
+        let headers = self.headers.lock().unwrap();
+        headers.get(path)?.iter().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
         })
     }
 

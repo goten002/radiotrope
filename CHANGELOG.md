@@ -80,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org).
 - Stations > Undo Favorites Import. The import dialog already shows what an import will do before it changes anything. Phones can still undo an import they sent.
 
 ### Fixed
+- HLS stations whose CDN sends playlists gzipped although nothing asked for it (RTP's Antena 1, Antena 2, África and the other RTP HLS streams) now play, and `radiotrope-probe` reports them as up instead of `stream_failed`. Playlists (HLS, M3U and PLS) are unpacked when they come gzip or deflate encoded, up to the same 4 MB as before once unpacked. Requests are unchanged: none asks for compression, and audio streams and segments are read as they come.
 - Without a usable OpenGL the player exited at once with status 0 and only a log line. It now says it can't open its window and how to start it with `--renderer=software`: on stderr, in the log file, and in a message box (Windows; macOS and Linux when not started from a terminal), and exits with status 1.
 - A bad command-line option started from a shortcut showed nothing: the error is now also shown in a message box where nobody reads the terminal.
 - Editing a favorite no longer throws its logo away before the new one has arrived: with no internet the logo used to be lost, even after a simple rename.

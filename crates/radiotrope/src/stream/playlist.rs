@@ -10,7 +10,7 @@ use crate::config::network::{
 };
 use crate::error::{RadioError, Result};
 use crate::stream::cancel::StreamCancel;
-use crate::stream::hls::{read_body, too_large};
+use crate::stream::hls::{read_playlist_body, too_large};
 use crate::stream::Deadline;
 
 /// Result of checking a URL's playlist type
@@ -404,7 +404,7 @@ fn fetch_playlist(url: &str, cancel: &StreamCancel, deadline: Deadline) -> Resul
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     // A stream where the playlist should be would never end
-    let body = read_body(response, MAX_PLAYLIST_BYTES, cancel, wait)?
+    let body = read_playlist_body(response, MAX_PLAYLIST_BYTES, cancel, wait)?
         .ok_or_else(|| RadioError::Stream(format!("Playlist {}", too_large(MAX_PLAYLIST_BYTES))))?;
     Ok(Playlist {
         final_url,
@@ -1091,6 +1091,39 @@ mod tests {
             assert!(resolved.is_err());
             let took = start.elapsed();
             assert!(took < Duration::from_secs(2), "{took:?}");
+        }
+
+        #[test]
+        fn gzipped_playlists_are_unpacked() {
+            use std::io::Write;
+            let gzip = |text: &str| {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(text.as_bytes()).unwrap();
+                encoder.finish().unwrap()
+            };
+            let server = TestServer::start();
+            let m3u = server.url("/lists/station.m3u");
+            server.route(
+                "/station.pls",
+                Route::new(gzip(&format!("[playlist]\nFile1={m3u}\n")))
+                    .header("Content-Encoding", "gzip"),
+            );
+            server.route(
+                "/lists/station.m3u",
+                Route::new(gzip("#EXTM3U\n../live/aac\n")).header("Content-Encoding", "gzip"),
+            );
+            assert_eq!(
+                resolve_playlist_url(&server.url("/station.pls")).unwrap(),
+                server.url("/live/aac")
+            );
+            for path in ["/station.pls", "/lists/station.m3u"] {
+                assert_eq!(
+                    server.request_header(path, "Accept-Encoding"),
+                    None,
+                    "{path}"
+                );
+            }
         }
 
         #[test]

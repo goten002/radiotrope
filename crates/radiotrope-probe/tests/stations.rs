@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use radiotrope_probe::report::{ErrorCode, ProblemCode};
 use radiotrope_probe::{check, Options, Report, Status};
-use support::{mute, page, status, Live, Server};
+use support::{gzipped_hls, mute, page, status, Live, Server};
 
 fn options(listen: u64, timeout: u64) -> Options {
     Options {
@@ -25,6 +25,22 @@ fn problems(report: &Report) -> Vec<ProblemCode> {
 
 fn error_code(report: &Report) -> ErrorCode {
     report.error.as_ref().expect("an error").code
+}
+
+#[test]
+fn an_hls_station_whose_playlists_come_gzipped_is_up() {
+    let server = Server::start();
+    let url = gzipped_hls(&server);
+    let report = check(&url, &options(3, 15));
+
+    assert_eq!(report.status, Status::Up, "{report:#?}");
+    assert!(report.error.is_none(), "{report:#?}");
+    let stream = report.stream.as_ref().unwrap();
+    assert_eq!(stream.kind, "hls");
+    assert_eq!(stream.resolved_url, server.url("/hls/chunklist.m3u8"));
+    let audio = report.audio.as_ref().unwrap();
+    assert_eq!(audio.codec, "MP3");
+    assert!(audio.listened_s >= 2.9, "{audio:?}");
 }
 
 #[test]
