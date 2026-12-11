@@ -970,36 +970,67 @@ pub(crate) fn too_large(max_bytes: usize) -> String {
 /// and segments and streams come as they are. But some CDNs gzip
 /// playlists anyway (RTP's Fastly nodes, for `chunklist.m3u8`). A body is
 /// unpacked when its `Content-Encoding` says gzip or deflate and it is
-/// packed that way. `max_bytes` bounds the packed body and the unpacked
-/// playlist both, so a small body that unpacks to gigabytes stops at the
-/// limit.
+/// packed that way (see [`unpacker`]). `max_bytes` bounds the packed body
+/// and the unpacked playlist both, so a small body that unpacks to
+/// gigabytes stops at the limit.
 pub(crate) fn read_playlist_body(
     response: reqwest::blocking::Response,
     max_bytes: usize,
     cancel: &StreamCancel,
     budget: Duration,
 ) -> Result<Option<Vec<u8>>> {
-    let coding = response
-        .headers()
+    let coding = content_coding(response.headers());
+    let Some(body) = read_body(response, max_bytes, cancel, budget)? else {
+        return Ok(None);
+    };
+    unpack(&coding, body, max_bytes)
+}
+
+/// A reply's `Content-Encoding`, in lower case; empty without one
+pub(crate) fn content_coding(headers: &reqwest::header::HeaderMap) -> String {
+    headers
         .get(reqwest::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase();
-    let Some(body) = read_body(response, max_bytes, cancel, budget)? else {
-        return Ok(None);
+        .to_ascii_lowercase()
+}
+
+/// What unpacks `body`, if `coding` (see [`content_coding`]) says it is
+/// packed and it is. A body that isn't what its coding says is left alone:
+/// servers also put `Content-Encoding` on what they never packed.
+///
+/// "deflate" is zlib (RFC 1950) by the standard, and bare deflate (RFC
+/// 1951) from the servers that got it wrong, which browsers read too. The
+/// bare kind has no header to know it by, so it is whatever isn't zlib
+/// and isn't text, as a playlist that came unpacked would be.
+fn unpacker<'a>(coding: &str, body: &'a [u8]) -> Option<Box<dyn Read + 'a>> {
+    let is_text = || {
+        body.iter()
+            .all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
     };
-    let unpacked: Box<dyn Read + '_> = match (coding.as_str(), body.as_slice()) {
+    match (coding, body) {
+        // Each member in turn, if several were joined
         ("gzip" | "x-gzip", [0x1f, 0x8b, ..]) => {
-            Box::new(flate2::read::MultiGzDecoder::new(&body[..]))
+            Some(Box::new(flate2::read::MultiGzDecoder::new(body)))
         }
-        // zlib's header (RFC 1950), which a playlist's text never starts with
+        // zlib's two header bytes, which neither text nor bare deflate
+        // starts with
         ("deflate", [first, second, ..])
             if first & 0x0f == 8 && u16::from_be_bytes([*first, *second]) % 31 == 0 =>
         {
-            Box::new(flate2::read::ZlibDecoder::new(&body[..]))
+            Some(Box::new(flate2::read::ZlibDecoder::new(body)))
         }
-        _ => return Ok(Some(body)),
+        ("deflate", _) if !is_text() => Some(Box::new(flate2::read::DeflateDecoder::new(body))),
+        _ => None,
+    }
+}
+
+/// `body` unpacked if it is packed ([`unpacker`]), or `None` if that is
+/// more than `max_bytes`. Unpacking stops there: no more is ever held.
+fn unpack(coding: &str, body: Vec<u8>, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let Some(unpacked) = unpacker(coding, &body) else {
+        return Ok(Some(body));
     };
     let mut playlist = Vec::new();
     unpacked
@@ -1007,6 +1038,21 @@ pub(crate) fn read_playlist_body(
         .read_to_end(&mut playlist)
         .map_err(|e| RadioError::Stream(format!("Playlist sent as {coding}: {e}")))?;
     Ok((playlist.len() <= max_bytes).then_some(playlist))
+}
+
+/// The start of what `head` unpacks to, when `head` is the start of a
+/// packed body: enough to tell a playlist (`playlist::sniff_playlist`)
+/// where a stream was expected. `None` for a body that isn't packed.
+pub(crate) fn unpacked_head(coding: &str, head: &[u8]) -> Option<Vec<u8>> {
+    /// More than any sniff needs
+    const HEAD_BYTES: u64 = 16 * 1024;
+    let mut start = Vec::new();
+    // The body is cut short, so this ends in an error: what came out
+    // before it is the start all the same
+    let _ = unpacker(coding, head)?
+        .take(HEAD_BYTES)
+        .read_to_end(&mut start);
+    Some(start)
 }
 
 /// What an HLS address turned out to serve
@@ -3604,6 +3650,118 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("Playlist sent as gzip"), "{err}");
+        }
+
+        /// The most a playlist may unpack to in these tests
+        const LIMIT: usize = MAX_PLAYLIST_BYTES;
+
+        /// Deflate with no zlib header around it, as some servers send
+        /// for "deflate"
+        fn bare_deflate(data: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        #[test]
+        fn deflate_is_unpacked_with_a_zlib_header_and_without() {
+            let playlist = vod(&["seg1.ts", "seg2.ts"]).into_bytes();
+            for level in 0..=9 {
+                let level = flate2::Compression::new(level);
+                use std::io::Write;
+                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                encoder.write_all(&playlist).unwrap();
+                let packed = encoder.finish().unwrap();
+                assert_eq!(
+                    unpack("deflate", packed, LIMIT).unwrap().as_ref(),
+                    Some(&playlist)
+                );
+                let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
+                encoder.write_all(&playlist).unwrap();
+                let packed = encoder.finish().unwrap();
+                assert_eq!(
+                    unpack("deflate", packed, LIMIT).unwrap().as_ref(),
+                    Some(&playlist)
+                );
+            }
+            // A playlist that was never packed, whatever the header says
+            for plain in [&playlist[..], b"[playlist]\nFile1=http://a/b\n", b"h", b""] {
+                assert_eq!(
+                    unpack("deflate", plain.to_vec(), LIMIT).unwrap().as_deref(),
+                    Some(plain)
+                );
+            }
+            // And over HTTP
+            let server = TestServer::start();
+            server.route(
+                "/index.m3u8",
+                Route::new(bare_deflate(&playlist)).header("Content-Encoding", "Deflate"),
+            );
+            assert!(resolve_hls_url(&server.url("/index.m3u8")).is_ok());
+        }
+
+        #[test]
+        fn gzip_members_joined_together_are_all_unpacked() {
+            let playlist = vod(&["seg1.ts", "seg2.ts"]).into_bytes();
+            let (first, second) = playlist.split_at(playlist.len() / 2);
+            let packed = [gzip(first), gzip(second)].concat();
+            assert_eq!(
+                unpack("gzip", packed.clone(), LIMIT).unwrap(),
+                Some(playlist.clone())
+            );
+            assert_eq!(
+                unpack("x-gzip", packed.clone(), LIMIT).unwrap(),
+                Some(playlist)
+            );
+            // Packed bytes are only unpacked when the reply says they are
+            for coding in ["", "identity", "br", "deflate, gzip"] {
+                assert_eq!(
+                    unpack(coding, packed.clone(), LIMIT).unwrap(),
+                    Some(packed.clone()),
+                    "{coding}"
+                );
+            }
+        }
+
+        #[test]
+        fn unpacking_stops_at_the_limit() {
+            // 256 MB of zeros in about 250 KB: never unpacked beyond the
+            // limit
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let zeros = vec![0u8; 1 << 20];
+            for _ in 0..256 {
+                std::io::Write::write_all(&mut encoder, &zeros).unwrap();
+            }
+            let bomb = encoder.finish().unwrap();
+            assert!(bomb.len() < LIMIT);
+            assert_eq!(unpack("gzip", bomb.clone(), LIMIT).unwrap(), None);
+            // The same without gzip's 10 byte header: bare deflate
+            assert_eq!(unpack("deflate", bomb[10..].to_vec(), LIMIT).unwrap(), None);
+        }
+
+        #[test]
+        fn the_start_of_a_packed_body_is_enough_to_tell_a_playlist() {
+            let names: Vec<String> = (0..2000).map(|n| format!("seg{n}.ts")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let playlist = vod(&names).into_bytes();
+            for (coding, packed) in [
+                ("gzip", gzip(&playlist)),
+                ("deflate", zlib(&playlist)),
+                ("deflate", bare_deflate(&playlist)),
+            ] {
+                // The first piece of the body only
+                let head = unpacked_head(coding, &packed[..packed.len() / 4]).unwrap();
+                assert!(head.len() >= 1024, "{coding}: {}", head.len());
+                assert!(playlist.starts_with(&head), "{coding}");
+                assert_eq!(sniff_playlist(None, &head), PlaylistCheck::Hls);
+            }
+            // Not packed: nothing to unpack
+            assert_eq!(unpacked_head("gzip", &playlist), None);
+            assert_eq!(unpacked_head("", &gzip(&playlist)), None);
+            assert_eq!(unpacked_head("gzip", &[0x1f, 0x8b]), Some(Vec::new()));
         }
 
         #[test]
