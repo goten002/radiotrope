@@ -70,6 +70,17 @@ impl ApiCache {
         fs::read(self.path(key)).ok()
     }
 
+    /// Body stored for `key`, however old, and whether it is younger than
+    /// `ttl` (as [`get_fresh`](Self::get_fresh) counts it)
+    pub fn get_aged(&self, key: &str, ttl: Duration) -> Option<(Vec<u8>, bool)> {
+        let path = self.path(key);
+        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let now = SystemTime::now();
+        let fresh = modified <= now + CLOCK_SLACK
+            && now.duration_since(modified).unwrap_or_default() < ttl;
+        Some((fs::read(path).ok()?, fresh))
+    }
+
     /// Store `body` for `key`, with no ETag. Failures are ignored: the
     /// cache is optional.
     pub fn put(&self, key: &str, body: &[u8]) {
@@ -248,6 +259,20 @@ mod tests {
         stamp(365 * day);
         cache.put("GET a", b"[2]");
         assert_eq!(cache.get_fresh("GET a", day).unwrap(), b"[2]");
+        let _ = fs::remove_dir_all(cache.dir());
+    }
+
+    #[test]
+    fn an_entry_is_read_with_its_age() {
+        let cache = temp_cache("aged");
+        assert!(cache.get_aged("GET a", Duration::from_secs(60)).is_none());
+        cache.put("GET a", b"[1]");
+        let minute = Duration::from_secs(60);
+        assert_eq!(cache.get_aged("GET a", minute), Some((b"[1]".to_vec(), true)));
+        assert_eq!(
+            cache.get_aged("GET a", Duration::ZERO),
+            Some((b"[1]".to_vec(), false))
+        );
         let _ = fs::remove_dir_all(cache.dir());
     }
 

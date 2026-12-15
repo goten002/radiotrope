@@ -273,11 +273,22 @@ pub fn fetch_json_if_changed<T: DeserializeOwned>(
     request: reqwest::blocking::RequestBuilder,
     etag: Option<&str>,
 ) -> Result<Fetched<T>> {
+    fetch_json_if_changed_with(request, etag, |_| {})
+}
+
+/// [`fetch_json_if_changed`], with the answer's headers given to `headers`
+/// first (a 304 has some too: the directory's snapshot)
+pub fn fetch_json_if_changed_with<T: DeserializeOwned>(
+    request: reqwest::blocking::RequestBuilder,
+    etag: Option<&str>,
+    headers: impl FnOnce(&reqwest::header::HeaderMap),
+) -> Result<Fetched<T>> {
     let request = match etag {
         Some(tag) => request.header(reqwest::header::IF_NONE_MATCH, tag),
         None => request,
     };
     let response = request.send()?;
+    headers(response.headers());
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(Fetched::Unchanged);
     }

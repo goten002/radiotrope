@@ -7,6 +7,8 @@
 //! The directory pages with cursors; callers here page with offsets. The
 //! provider remembers the cursor that continues each list at each offset it
 //! has reached, and walks the list from the start for an offset it has not.
+//! A directory that knows `offset` is asked for a page by its place
+//! instead ([`RadiotropeProvider::station_page`]); it says the offset back.
 
 use crate::config::providers::{
     CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL, STATION_GONE_CACHE_TTL,
@@ -16,7 +18,8 @@ use crate::data::languages::{language_code, language_name};
 use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
 use crate::network::client::{
-    body_of, etag_of, fetch_json, fetch_json_if_changed, read_body, Fetched,
+    body_of, etag_of, fetch_json, fetch_json_if_changed, fetch_json_if_changed_with, read_body,
+    Fetched,
 };
 use crate::network::{ApiCache, HttpClient};
 
@@ -33,6 +36,10 @@ use std::time::Duration;
 
 /// `Station.provider` of the directory's stations
 pub const PROVIDER_ID: &str = "radiotrope";
+
+/// The environment variable that names another directory to ask, for
+/// development (see [`RadiotropeProvider::new`])
+pub const DEV_API_URL_VAR: &str = "RADIOTROPE_DEV_API_URL";
 
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
@@ -111,6 +118,96 @@ struct ApiPage {
     total: Option<usize>,
     #[serde(default)]
     next_cursor: Option<String>,
+    /// The directory's snapshot the page is of
+    #[serde(default)]
+    snapshot: Option<u64>,
+    /// The `offset` asked for, said back by a directory that knows it. One
+    /// that doesn't ignores it and answers with the list's start.
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+/// How [`RadiotropeProvider::station_page`] may get a page
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAsk {
+    /// From the response cache only, and only an answer stored less than a
+    /// day ago ([`STATION_CACHE_TTL`]). Nothing is sent.
+    CacheFresh,
+    /// From the response cache only, however old. Nothing is sent.
+    CacheAny,
+    /// From the directory: with the stored answer's ETag when there is one
+    /// (a 304 then serves it). When the directory can't be reached, a
+    /// stored answer is served instead ([`PageSource::Stored`]).
+    Network,
+}
+
+/// Where a page came from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSource {
+    /// The response cache; `fresh`: stored less than a day ago
+    Cache { fresh: bool },
+    /// A new answer of the directory
+    Network,
+    /// The directory said the stored answer is still the page (a 304)
+    Unchanged,
+    /// The directory failed, and the stored answer stands in for it
+    Stored,
+}
+
+/// One page of a station list, by its place in the list
+#[derive(Debug, Clone)]
+pub struct DirectoryPage {
+    /// The stations in the directory's order. A station without a stream
+    /// to play is `None`: it keeps its place, so row `offset + i` is
+    /// `rows[i]`.
+    pub rows: Vec<Option<Station>>,
+    /// How many stations the list has (in the snapshot of the page)
+    pub total: Option<usize>,
+    /// The snapshot the page is of. After a 304, the one the directory
+    /// said it is on now.
+    pub snapshot: Option<u64>,
+    /// The directory said back the `offset` asked for: it pages by
+    /// offset. Without it the rows are the list's first, whatever was
+    /// asked (an older directory server).
+    pub by_offset: bool,
+    /// The list goes on after this page
+    pub has_more: bool,
+    pub source: PageSource,
+}
+
+impl DirectoryPage {
+    /// A page of a list that has no stations (or can't be asked for)
+    pub fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            total: Some(0),
+            snapshot: None,
+            by_offset: true,
+            has_more: false,
+            source: PageSource::Network,
+        }
+    }
+
+    /// The page as a list's first page for those who page by cursor: the
+    /// stations that can be played
+    pub fn into_results(self) -> SearchResults {
+        SearchResults {
+            total: self.total,
+            has_more: self.has_more,
+            stations: self.rows.into_iter().flatten().collect(),
+        }
+    }
+}
+
+/// The directory's snapshot in an answer's headers
+fn snapshot_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("radiotrope-snapshot")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The answer to a lookup of several stations
@@ -234,10 +331,18 @@ impl RadiotropeProvider {
     ///
     /// Responses are cached on disk (see [`ApiCache`]) and the HTTP
     /// connections are shared with every other provider instance.
+    ///
+    /// For development, `RADIOTROPE_DEV_API_URL` names another directory
+    /// to ask (a local test server, say `http://127.0.0.1:8099/v1`).
     pub fn new() -> Result<Self> {
+        let base_url = std::env::var(DEV_API_URL_VAR)
+            .ok()
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            .unwrap_or_else(|| RADIOTROPE_API_URL.to_string());
         Ok(Self {
             client: HttpClient::shared()?.with_cache(ApiCache::open_default()),
-            base_url: RADIOTROPE_API_URL.to_string(),
+            base_url,
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
         })
@@ -387,6 +492,188 @@ impl RadiotropeProvider {
             has_more: page.next_cursor.is_some() && !page.stations.is_empty(),
             stations: stations_of(page.stations),
         })
+    }
+
+    /// The directory's parameters for `filter` (its codec and bitrate are
+    /// not among them); `None` when it can match no station (a country the
+    /// directory can't be asked for, a name of punctuation only)
+    fn filter_params(&self, filter: &StationFilter) -> Option<ListParams> {
+        let text = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let mut params = ListParams::new();
+        if let Some(name) = text(&filter.name) {
+            params.push(("q", search_text(&name)?));
+        }
+        // A country or language the directory can't be asked for matches
+        // no station
+        if let Some(country) = text(&filter.country) {
+            params.push(("country", country_param(&country)?));
+        }
+        if let Some(language) = text(&filter.language) {
+            params.push(("language", language_param(&language)?));
+        }
+        // Several genres: stations with any of them
+        if let Some(genres) = text(&filter.genre) {
+            for genre in genres_of(&genres) {
+                params.push(("genre", self.genre_slug(genre)));
+            }
+        }
+        if let Some(category) = text(&filter.category) {
+            params.push(("category", self.category_param(&category)?));
+        }
+        match filter.order {
+            // The directory's default: most played, or the best match
+            // first when a name is given
+            SearchOrder::Popular => {}
+            SearchOrder::Name => params.push(("sort", "name".to_string())),
+            SearchOrder::MostPlayed => params.push(("sort", "popularity".to_string())),
+        }
+        Some(params)
+    }
+
+    /// The page of `filter`'s list that starts at row `offset`, `limit`
+    /// long, asked for by its place (`offset=`), so any page is one
+    /// request. A directory server that pages by cursor only answers with
+    /// the list's first rows: `by_offset` is false then.
+    ///
+    /// Each page is an answer of its own in the response cache, with its
+    /// ETag (the URL holds the offset). The filter's codec and bitrate are
+    /// not used: a page filtered here would not be as long as its place.
+    pub fn station_page(
+        &self,
+        filter: &StationFilter,
+        offset: usize,
+        limit: usize,
+        ask: PageAsk,
+    ) -> Result<DirectoryPage> {
+        let get = |d: &Self| -> Result<DirectoryPage> {
+            let Some(params) = d.filter_params(filter) else {
+                return Ok(DirectoryPage::empty());
+            };
+            d.fetch_page_at(&params, offset, limit, ask)
+        };
+        match ask {
+            // The genres' and programme types' lists from the cache too
+            PageAsk::CacheFresh | PageAsk::CacheAny => self
+                .from_cache_only(get)
+                .ok_or_else(|| AppError::NotFound("Not in the response cache".into())),
+            PageAsk::Network => get(self),
+        }
+    }
+
+    /// [`station_page`](Self::station_page) for the list of `params`
+    fn fetch_page_at(
+        &self,
+        params: &ListParams,
+        offset: usize,
+        limit: usize,
+        ask: PageAsk,
+    ) -> Result<DirectoryPage> {
+        let mut all = params.clone();
+        all.push(("limit", limit.clamp(1, MAX_PAGE).to_string()));
+        // Sent also when 0: the answer says it back if the directory knows
+        // it, which is how an older server is told
+        all.push(("offset", offset.to_string()));
+        let url = self.url("/stations", &all)?;
+        let key = format!("GET {url}");
+        let (page, source, header_snapshot): (ApiPage, PageSource, Option<u64>) = match ask {
+            PageAsk::CacheFresh | PageAsk::CacheAny => {
+                let stored = self
+                    .client
+                    .cache()
+                    .and_then(|cache| cache.get_aged(&key, STATION_CACHE_TTL))
+                    .filter(|(_, fresh)| *fresh || ask == PageAsk::CacheAny)
+                    .and_then(|(body, fresh)| {
+                        serde_json::from_slice::<ApiPage>(&body).ok().map(|p| (p, fresh))
+                    });
+                let Some((page, fresh)) = stored else {
+                    CACHE_MISSED.set(true);
+                    return Err(AppError::NotFound("Not in the response cache".into()));
+                };
+                (page, PageSource::Cache { fresh }, None)
+            }
+            PageAsk::Network => self.ask_page(&key, url)?,
+        };
+        let by_offset = page.offset == Some(offset);
+        // The cursor after this page, for a caller that pages on by cursor
+        // (only where its rows really are at `offset`)
+        if let Some(next) = page.next_cursor.as_deref() {
+            if by_offset || offset == 0 {
+                let place = if by_offset { offset } else { 0 } + page.stations.len();
+                self.remember(&format!("{params:?}"), place, next);
+            }
+        }
+        Ok(DirectoryPage {
+            total: page.total,
+            snapshot: header_snapshot.or(page.snapshot),
+            by_offset,
+            has_more: page.next_cursor.is_some() && !page.stations.is_empty(),
+            rows: page
+                .stations
+                .into_iter()
+                .map(ApiStation::into_station)
+                .collect(),
+            source,
+        })
+    }
+
+    /// Ask the directory for the answer cached under `key`, with its ETag
+    /// when one is stored. A 304 serves the stored answer; a failure
+    /// serves it too, when there is one (and a busy directory is told, as
+    /// in [`get_cached`](Self::get_cached)).
+    fn ask_page(
+        &self,
+        key: &str,
+        url: reqwest::Url,
+    ) -> Result<(ApiPage, PageSource, Option<u64>)> {
+        let cache = self.client.cache();
+        let stored = cache
+            .and_then(|cache| cache.get_any(key))
+            .and_then(|body| {
+                serde_json::from_slice::<ApiPage>(&body)
+                    .ok()
+                    .map(|page| (page, body))
+            });
+        let etag = stored
+            .as_ref()
+            .zip(cache)
+            .and_then(|((_, body), cache)| cache.etag(key, body));
+        let mut snapshot = None;
+        let fetched = fetch_json_if_changed_with::<ApiPage>(
+            self.client.inner().get(url),
+            etag.as_deref(),
+            |headers| snapshot = snapshot_header(headers),
+        );
+        if let Some(retry_after) = fetched.as_ref().err().and_then(AppError::busy_for) {
+            *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry_after);
+        }
+        match fetched {
+            Ok(Fetched::New { data, body, etag }) => {
+                if let Some(cache) = cache {
+                    cache.put_with_etag(key, &body, etag.as_deref());
+                }
+                Ok((data, PageSource::Network, snapshot))
+            }
+            Ok(Fetched::Unchanged) => match stored {
+                Some((page, _)) if etag.is_some() => {
+                    if let Some(cache) = cache {
+                        cache.touch(key);
+                    }
+                    Ok((page, PageSource::Unchanged, snapshot))
+                }
+                _ => Err(AppError::InvalidResponse(
+                    "Not modified, but nothing was stored".into(),
+                )),
+            },
+            Err(e) => stored
+                .map(|(page, _)| (page, PageSource::Stored, None))
+                .ok_or(e),
+        }
     }
 
     /// The directory's genres, most stations first
@@ -781,53 +1068,9 @@ impl StationProvider for RadiotropeProvider {
         limit: usize,
         offset: usize,
     ) -> Result<SearchResults> {
-        let text = |value: &Option<String>| {
-            value
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
+        let Some(params) = self.filter_params(filter) else {
+            return Ok(SearchResults::empty());
         };
-        let mut params = ListParams::new();
-        if let Some(name) = text(&filter.name) {
-            match search_text(&name) {
-                Some(q) => params.push(("q", q)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        // A country or language the directory can't be asked for matches
-        // no station
-        if let Some(country) = text(&filter.country) {
-            match country_param(&country) {
-                Some(code) => params.push(("country", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        if let Some(language) = text(&filter.language) {
-            match language_param(&language) {
-                Some(code) => params.push(("language", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        // Several genres: stations with any of them
-        if let Some(genres) = text(&filter.genre) {
-            for genre in genres_of(&genres) {
-                params.push(("genre", self.genre_slug(genre)));
-            }
-        }
-        if let Some(category) = text(&filter.category) {
-            match self.category_param(&category) {
-                Some(code) => params.push(("category", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        match filter.order {
-            // The directory's default: most played, or the best match
-            // first when a name is given
-            SearchOrder::Popular => {}
-            SearchOrder::Name => params.push(("sort", "name".to_string())),
-            SearchOrder::MostPlayed => params.push(("sort", "popularity".to_string())),
-        }
         let mut results = self.list(params, limit, offset)?;
         // Codec and bitrate aren't directory filters: keep this page's
         // stations that pass them
@@ -1036,6 +1279,202 @@ mod tests {
         assert_eq!(page.stations[0].name, "s3");
         // Past the end
         assert!(fresh.search("", 2, 9).unwrap().stations.is_empty());
+    }
+
+
+    /// A directory of `total` stations ("s0", "s1"…; "s3" has no stream)
+    /// that knows `offset` when `by_offset`, says its snapshot in the
+    /// body and on every answer's headers, and tags its pages. Returns the
+    /// base URL, the requests seen, and the snapshot and the label to
+    /// change between requests (or 0 to fail every request).
+    #[allow(clippy::type_complexity)]
+    fn serve_offsets(
+        total: usize,
+        by_offset: bool,
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<(u64, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new((7u64, "s".to_string())));
+        let (log, now) = (seen.clone(), state.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut condition = None;
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("if-none-match") {
+                            condition = Some(value.trim().to_string());
+                        }
+                    }
+                    header.clear();
+                }
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(target.clone());
+                let (snapshot, label) = now.lock().unwrap().clone();
+                if snapshot == 0 {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let url = reqwest::Url::parse(&format!("http://x{target}")).unwrap();
+                let get = |key: &str| {
+                    url.query_pairs()
+                        .find(|(k, _)| k == key)
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                };
+                let limit = get("limit").unwrap_or(50);
+                let asked = get("offset").filter(|_| by_offset);
+                let start = asked.or(get("cursor")).unwrap_or(0).min(total);
+                let end = (start + limit).min(total);
+                let rows: Vec<String> = (start..end)
+                    .map(|i| {
+                        let streams = if i == 3 {
+                            "[]".to_string()
+                        } else {
+                            format!(r#"[{{"url":"https://{label}{i}.example/"}}]"#)
+                        };
+                        format!(r#"{{"id":"st_{i}","name":"{label}{i}","streams":{streams}}}"#)
+                    })
+                    .collect();
+                let next = if end < total {
+                    format!("\"{end}\"")
+                } else {
+                    "null".into()
+                };
+                let echo = asked.map(|o| format!(r#","offset":{o}"#)).unwrap_or_default();
+                // The content's tag, the snapshot's number not in it
+                let content = format!(r#""stations":[{}],"total":{total},"next_cursor":{next}{echo}"#, rows.join(","));
+                let tag = format!("W/\"{:032x}\"", crate::data::types::fnv1a(content.as_bytes()));
+                if condition.as_deref() == Some(&tag) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 304 X\r\nETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let body = format!(r#"{{{content},"snapshot":{snapshot}}}"#);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nETag: {tag}\r\n\
+                     Radiotrope-Snapshot: {snapshot}\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen, state)
+    }
+
+    fn names(page: &DirectoryPage) -> Vec<String> {
+        page.rows
+            .iter()
+            .map(|row| row.as_ref().map(|s| s.name.clone()).unwrap_or_default())
+            .collect()
+    }
+
+    /// Any page is one request, asked for by its place; a station with no
+    /// stream keeps its place in the page
+    #[test]
+    fn a_page_is_asked_for_by_its_place_in_one_request() {
+        let (base, seen, _) = serve_offsets(250, true);
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let filter = StationFilter::default();
+        let last = provider
+            .station_page(&filter, 200, 100, PageAsk::Network)
+            .unwrap();
+        assert!(last.by_offset);
+        assert_eq!(last.rows.len(), 50);
+        assert_eq!(names(&last)[0], "s200");
+        assert_eq!(last.total, Some(250));
+        assert_eq!(last.snapshot, Some(7));
+        assert!(!last.has_more);
+        assert_eq!(last.source, PageSource::Network);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap()[0].contains("offset=200"));
+
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(first.by_offset, "offset=0 is sent and said back too");
+        assert_eq!(first.rows.len(), 100);
+        assert!(first.rows[3].is_none(), "no stream: an empty place");
+        assert_eq!(names(&first)[4], "s4");
+        assert!(first.has_more);
+        // As a first page for those who page by cursor: the playable ones
+        assert_eq!(first.into_results().stations.len(), 99);
+    }
+
+    /// An older directory server ignores `offset`: its answer is the
+    /// list's start, which the missing echo tells. Its first page still
+    /// leads on by cursor, with no walk.
+    #[test]
+    fn a_directory_without_offset_is_told_by_the_missing_echo() {
+        let (base, seen, _) = serve_offsets(250, false);
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let filter = StationFilter::default();
+        let deep = provider
+            .station_page(&filter, 200, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!deep.by_offset);
+        assert_eq!(names(&deep)[0], "s0", "the list's start, not row 200");
+
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!first.by_offset);
+        let asked = seen.lock().unwrap().len();
+        let next = provider.search_filtered(&filter, 100, 100).unwrap();
+        assert_eq!(next.stations[0].name, "s100");
+        assert_eq!(seen.lock().unwrap().len(), asked + 1, "one request");
+        assert!(seen.lock().unwrap()[asked].contains("cursor=100"));
+    }
+
+    /// A page from the cache, then asked about with its ETag: unchanged in
+    /// a newer snapshot it is a 304 that says the snapshot; changed, the new
+    /// rows come; with the directory down, the stored page stands in
+    #[test]
+    fn a_page_is_kept_and_checked_with_its_etag() {
+        let (base, seen, state) = serve_offsets(250, true);
+        let cache = temp_cache("pages");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask);
+        assert!(page(PageAsk::CacheAny).is_err(), "nothing stored yet");
+        assert_eq!(page(PageAsk::Network).unwrap().source, PageSource::Network);
+        let cached = page(PageAsk::CacheFresh).unwrap();
+        assert_eq!(cached.source, PageSource::Cache { fresh: true });
+        assert_eq!(cached.snapshot, Some(7));
+        make_old(&cache);
+        assert!(page(PageAsk::CacheFresh).is_err(), "a day old");
+        let old = page(PageAsk::CacheAny).unwrap();
+        assert_eq!(old.source, PageSource::Cache { fresh: false });
+        assert_eq!(seen.lock().unwrap().len(), 1, "the cache sends nothing");
+
+        state.lock().unwrap().0 = 8;
+        let checked = page(PageAsk::Network).unwrap();
+        assert_eq!(checked.source, PageSource::Unchanged);
+        assert_eq!(checked.snapshot, Some(8), "the 304's snapshot");
+        assert_eq!(names(&checked)[0], "s100");
+
+        *state.lock().unwrap() = (9, "t".into());
+        let changed = page(PageAsk::Network).unwrap();
+        assert_eq!(changed.source, PageSource::Network);
+        assert_eq!(changed.snapshot, Some(9));
+        assert_eq!(names(&changed)[0], "t100");
+
+        state.lock().unwrap().0 = 0;
+        let down = page(PageAsk::Network).unwrap();
+        assert_eq!(down.source, PageSource::Stored);
+        assert_eq!(names(&down)[0], "t100");
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     #[test]
