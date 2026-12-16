@@ -637,6 +637,30 @@ async fn anyone_on_the_network_sees_who_the_player_is() {
 }
 
 #[tokio::test]
+async fn info_lists_the_features_beyond_the_base_api() {
+    let player = Player::start();
+    let (status, info) = player.request("GET", "/v1/info", None, None).await;
+    assert_eq!(status, 200);
+    // The additions keep the API at 2; phones tell this desktop by its features
+    assert_eq!(info["api"], 2);
+    assert_eq!(
+        info["features"],
+        json!([
+            "streams",
+            "favorite_streams_edit",
+            "order_most_played",
+            "search_total",
+            "category_filter",
+            "programme_categories",
+        ])
+    );
+    // The same list for a paired phone
+    let token = player.pair("phone-1").await;
+    let (_, paired) = player.request("GET", "/v1/info", Some(&token), None).await;
+    assert_eq!(paired["features"], info["features"]);
+}
+
+#[tokio::test]
 async fn only_paired_phones_reach_the_player() {
     let player = Player::start();
     let (status, body) = player.request("GET", "/v1/state", None, None).await;
