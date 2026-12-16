@@ -333,6 +333,7 @@ fn station_json(origin: &str, label: &str, i: usize) -> String {
 /// The window with Search Stations wired as in the app, on a directory of
 /// the test's own
 struct Search {
+    ctx: crate::context::AppContext,
     ui: App,
     window: Rc<MinimalSoftwareWindow>,
     pixels: SharedPixelBuffer<Rgb8Pixel>,
@@ -443,9 +444,9 @@ impl Search {
         ui.set_top_genres(ModelRc::default());
         // Nothing of the test reaches the settings or the favorites on disk
         ui.on_search_order_changed(|_| {});
-        ui.on_toggle_browse_favorite(|_| {});
         ui.on_play_station(|_| {});
         let mut search = Self {
+            ctx,
             ui,
             window,
             pixels,
@@ -636,6 +637,85 @@ impl Drop for Search {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.folder);
     }
+}
+
+#[test]
+fn both_stars_save_the_same_station_even_on_a_backup_offline() {
+    use radiotrope_app::data::types::{Station, Stream};
+    let search = Search::open("search-popular", Options::default(), false);
+    let (ui, ctx) = (&search.ui, &search.ctx);
+    search.directory.failing.store(true, Ordering::SeqCst);
+    crate::favorites_ui::setup(ui, ctx);
+    let mut station = Station::new("Jazz", "http://a.test")
+        .with_provider("radiotrope", Some("st_0000000000001".into()))
+        .with_streams(vec![
+            Stream::new("http://a.test"),
+            Stream {
+                hls: true,
+                status: Some("online".into()),
+                ..Stream::new("http://b.test").with_audio_info(Some("AAC".into()), Some(96))
+            },
+            Stream::new("http://c.test"),
+        ]);
+    station.set_default("http://b.test");
+    let row = crate::BrowseStation {
+        name: station.name.as_str().into(),
+        url: station.url.as_str().into(),
+        provider_id: station.provider_id.as_deref().unwrap().into(),
+        streams: crate::stream_edit::rows_of(&station),
+        ..Default::default()
+    };
+    ui.invoke_toggle_browse_favorite(row);
+    let path = search.folder.join("favorites.json");
+    let saved = || {
+        ctx.favorites.lock().unwrap().save_to(&path).unwrap();
+        FavoritesManager::load_from(&path)
+            .unwrap()
+            .get_by_url(&station.url)
+            .unwrap()
+            .station
+            .clone()
+    };
+    assert_eq!(saved(), station);
+    std::fs::remove_file(&path).unwrap();
+    *ctx.favorites.lock().unwrap() = FavoritesManager::new();
+    crate::player_ui::setup_header(ui, ctx, Some(&station));
+    ctx.state.lock().unwrap().stream_url = Some("http://c.test".into());
+    ui.invoke_toggle_favorite();
+    assert_eq!(saved(), station);
+    let last = crate::window_settings::window_settings(&ctx.state.lock().unwrap(), ui).last_station;
+    assert_eq!(last.as_ref(), Some(&station));
+
+    // An edit after playback started survives an unstar and re-star.
+    let key = radiotrope_app::data::types::url_to_id(&station.url);
+    ctx.favorites
+        .lock()
+        .unwrap()
+        .get_mut(&key)
+        .unwrap()
+        .station
+        .name = "Edited".into();
+    ui.invoke_toggle_favorite();
+    assert!(ctx.favorites.lock().unwrap().is_empty());
+    ui.invoke_toggle_favorite();
+    assert_eq!(saved().name, "Edited");
+
+    let mut other = station.clone();
+    other.set_default("http://a.test");
+    crate::player_ui::setup_header(ui, ctx, Some(&other));
+    assert!(ui.get_is_station_favorited());
+    ui.invoke_toggle_favorite();
+    assert!(ctx.favorites.lock().unwrap().is_empty());
+    ui.invoke_toggle_favorite();
+    assert_eq!(saved().url, station.url);
+    assert_eq!(ctx.favorites.lock().unwrap().count(), 1);
+
+    ui.set_station_url("http://unrelated.test".into());
+    ui.invoke_toggle_favorite();
+    let favorites = ctx.favorites.lock().unwrap();
+    let bare = favorites.get_by_url("http://unrelated.test").unwrap();
+    assert_eq!(bare.station.provider_id, None);
+    assert_eq!(bare.station.streams.len(), 1);
 }
 
 #[test]

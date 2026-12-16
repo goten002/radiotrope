@@ -1005,7 +1005,12 @@ impl RadioTools {
     async fn get_status(&self) -> Json<Status> {
         let s = self.control.snapshot();
         let favorite_id = match s.station_url.clone() {
-            Some(url) => self.control.favorite_id(url).await,
+            Some(url) => {
+                let id = s
+                    .station_for(&url)
+                    .and_then(|station| station.provider_id.clone());
+                self.control.favorite_id(url, id).await
+            }
             None => None,
         };
         let station = (s.station_name.is_some() || s.station_url.is_some()).then(|| StationRef {
@@ -1132,7 +1137,10 @@ impl RadioTools {
             return Err("id must not be empty".into());
         }
         let station = self.control.station(id).await.map_err(agent_text)?;
-        let favorite_id = self.control.favorite_id(station.url.clone()).await;
+        let favorite_id = self
+            .control
+            .favorite_id(station.url.clone(), station.provider_id.clone())
+            .await;
         Ok(Json(found_station(Found {
             station,
             favorite_id,
@@ -1311,8 +1319,13 @@ impl RadioTools {
         if args.country.is_some() {
             fav = fav.with_metadata(args.country, None, HashSet::new());
         }
-        let id = fav.id();
-        self.control.add_favorite(fav).await.map_err(agent_text)?;
+        // The station in the player is saved whole, under its default
+        let id = self
+            .control
+            .add_favorite(fav)
+            .await
+            .map_err(agent_text)?
+            .id();
         self.note_change(&ctx, format!("add favorite {name}"));
         Ok(format!("Added \"{name}\" to favorites (id {id})"))
     }

@@ -21,7 +21,7 @@ use crate::app::shown_station::ShownStation;
 use crate::app::state::{AppSnapshot, PlayerPhase};
 use crate::context::{lock, AppContext};
 use crate::favorites_list::{refresh_favorites, FAVORITES_SHOWN};
-use crate::favorites_ui::track_listening;
+use crate::favorites_ui::{is_favorite, track_listening};
 use crate::recording_ui::show_recording_state;
 use crate::stats_ui::{format_playtime, EngineStats};
 use crate::viz_ui::viz_wanted;
@@ -52,8 +52,7 @@ pub(crate) fn setup_header(ui: &App, ctx: &AppContext, last_station: Option<&Sta
     if let Some(station) = last_station {
         ui.set_station_name(station.name.as_str().into());
         ui.set_station_url(station.url.as_str().into());
-        // Play starts it with the streams it had
-        *lock(&LAST_BACKUPS) = (station.url.clone(), station.backups());
+
         let shown = show_station(&station.url);
         if let Some(ref logo_url) = station.logo_url {
             ui.set_station_logo_url(logo_url.as_str().into());
@@ -61,7 +60,7 @@ pub(crate) fn setup_header(ui: &App, ctx: &AppContext, last_station: Option<&Sta
         // Check if it's favorited
         {
             let favs = lock(favorites);
-            ui.set_is_station_favorited(favs.is_favorite(&station.url));
+            ui.set_is_station_favorited(is_favorite(&favs, &station.url, Some(station)));
         }
         // Its logo: the cached one, or fetched (e.g. removed by an older
         // cleanup)
@@ -81,6 +80,7 @@ pub(crate) fn setup_header(ui: &App, ctx: &AppContext, last_station: Option<&Sta
         // Update shared state so controller knows about the last station
         {
             let mut s = lock(shared_state);
+            s.station = Some(Arc::new(station.clone()));
             s.station_name = Some(station.name.clone());
             s.station_url = Some(station.url.clone());
             s.station_logo_url = station.logo_url.clone();
@@ -102,22 +102,22 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext) {
                 let keep = |value: slint::SharedString| {
                     Some(value.to_string()).filter(|v| current && !v.is_empty())
                 };
+                let replay = lock(&ctx.state)
+                    .station_for(&url)
+                    .filter(|_| current)
+                    .map(PlayMetadata::of);
                 play_station_with_metadata(
                     &ui,
                     &ctx,
-                    PlayMetadata {
+                    replay.unwrap_or_else(|| PlayMetadata {
                         url: url.to_string(),
-                        // And its other streams
-                        backups: if current {
-                            backups_of(&url)
-                        } else {
-                            Vec::new()
-                        },
+                        backups: Vec::new(),
                         name: keep(ui.get_station_name()),
                         logo_url: keep(ui.get_station_logo_url()),
                         country: keep(ui.get_station_country()),
+                        station: None,
                         provider_id: None,
-                    },
+                    }),
                 );
             }
         });
@@ -144,6 +144,7 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext) {
                     name: opt(&name),
                     logo_url: opt(&logo_url),
                     country: opt(&country),
+                    station: None,
                     provider_id: None,
                 },
             );
@@ -194,6 +195,7 @@ struct PlayerView {
     volume: f32,
     is_muted: bool,
     station_url: Option<slint::SharedString>,
+    station: Option<Arc<Station>>,
     /// Given with the Play, by the UI or an agent
     station_logo: Option<String>,
     station_country: Option<String>,
@@ -227,6 +229,7 @@ impl PlayerView {
             volume: s.volume,
             is_muted: s.is_muted,
             station_url: s.station_url.as_deref().map(Into::into),
+            station: s.station.clone(),
             station_logo: s.station_logo_url.clone(),
             station_country: s.station_country.clone(),
             eq_gains: s.eq_gains,
@@ -396,7 +399,7 @@ impl Poll {
             // Update favorite star based on current station (while a
             // save holds the favorites, the star stays as it was)
             if let Ok(f) = self.ctx.favorites.try_lock() {
-                ui.set_is_station_favorited(f.is_favorite(url.as_str()));
+                ui.set_is_station_favorited(is_favorite(&f, &url, view.station.as_deref()));
             }
 
             // When station URL changes (e.g. MCP play), update logo
@@ -736,6 +739,7 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
         PlayMetadata {
             url,
             backups,
+            station,
             name,
             logo_url,
             country,
@@ -743,9 +747,10 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
         },
         is_favorite,
     ) = {
-        let favs = lock(&ctx.favorites);
+        let mut favs = lock(&ctx.favorites);
+        favs.reload_if_changed();
         let play = favs.resolve_play(req);
-        let is_favorite = favs.is_favorite(&play.url);
+        let is_favorite = is_favorite(&favs, &play.url, play.station.as_deref());
         (play, is_favorite)
     };
 
@@ -765,7 +770,7 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
         }
         *last = Some((url.clone(), now));
     }
-    *lock(&LAST_BACKUPS) = (url.clone(), backups.clone());
+
     let shown = show_station(&url);
 
     // Set UI metadata properties
@@ -797,6 +802,7 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
         app::state::AppCommand::Step {
             url: url.clone(),
             backups,
+            station: station.clone(),
             name: name.clone(),
             logo_url: logo_url.clone(),
             country: country.clone(),
@@ -805,6 +811,7 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
         app::state::AppCommand::Play {
             url: url.clone(),
             backups,
+            station: station.clone(),
             name: name.clone(),
             logo_url: logo_url.clone(),
             country: country.clone(),
@@ -827,28 +834,13 @@ fn start_station(ui: &App, ctx: &AppContext, req: PlayMetadata, step: bool) {
     // Save settings (persists last_station, volume, eq, etc.)
     {
         let mut s = lock(&ctx.state);
+        s.station = station;
         s.station_url = Some(url.clone());
         s.station_name = name.clone();
         s.station_logo_url = logo_url.clone();
         s.station_country = country;
         drop(s);
         save_settings(&ctx.state, ui);
-    }
-}
-
-/// The station started last from the UI and its other streams, so
-/// playing it again from the Play button (which knows only its address)
-/// has them to fall back to
-static LAST_BACKUPS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
-
-/// The other streams of the station at `url`, when it is the one started
-/// last from the UI
-pub(crate) fn backups_of(url: &str) -> Vec<String> {
-    let last = lock(&LAST_BACKUPS);
-    if last.0 == url {
-        last.1.clone()
-    } else {
-        Vec::new()
     }
 }
 

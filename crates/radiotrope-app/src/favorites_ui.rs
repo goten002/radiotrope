@@ -185,6 +185,16 @@ pub(crate) fn remove_keeping_place(favorites: &mut FavoritesManager, id: &str) -
 /// got shorter than that since). False when its stream is a favorite
 /// again already.
 fn put_back(favorites: &mut FavoritesManager, removed: Removed) -> bool {
+    favorites.reload_if_changed();
+    if favorites
+        .find_match(
+            removed.favorite.url(),
+            removed.favorite.station.provider_id.as_deref(),
+        )
+        .is_some()
+    {
+        return false;
+    }
     let id = removed.favorite.id();
     if favorites.add(removed.favorite).is_err() {
         return false;
@@ -210,15 +220,62 @@ pub(crate) fn offer_undo(ui: &App, removed: Option<Removed>) {
     ui.set_favorite_undo(offer);
 }
 
-/// The favorite whose Undo is offered was starred again by hand: its Undo
-/// has nothing left to do
-pub(crate) fn forget_undo_of(ui: &App, starred_again: impl Fn(&Favorite) -> bool) {
-    let was_removed =
-        REMOVED.with_borrow(|removed| removed.as_ref().is_some_and(|r| starred_again(&r.favorite)));
-    if was_removed {
-        REMOVED.set(None);
-        ui.set_favorite_undo(0);
-    }
+pub(crate) fn is_favorite(
+    favorites: &FavoritesManager,
+    url: &str,
+    station: Option<&Station>,
+) -> bool {
+    !url.is_empty()
+        && favorites
+            .find_match(
+                url,
+                station
+                    .filter(|s| s.url == url)
+                    .and_then(|s| s.provider_id.as_deref()),
+            )
+            .is_some()
+}
+
+fn update_star(ui: &App, ctx: &AppContext) {
+    let url = ui.get_station_url();
+    let station = lock(&ctx.state).station.clone();
+    ui.set_is_station_favorited(is_favorite(&lock(&ctx.favorites), &url, station.as_deref()));
+}
+
+pub(crate) fn toggle(
+    ui: &App,
+    ctx: &AppContext,
+    station: Station,
+    cache_logo: impl FnOnce(&Favorite),
+) {
+    let mut f = lock(&ctx.favorites);
+    f.reload_if_changed();
+    let id = station.provider_id.as_deref().filter(|id| !id.is_empty());
+    let removed = if let Some(existing) = f.find_match(&station.url, id) {
+        let key = existing.id();
+        remove_keeping_place(&mut f, &key)
+    } else {
+        let undo = REMOVED.with_borrow_mut(|slot| {
+            slot.take_if(|r| {
+                r.favorite.url() == station.url
+                    || (id.is_some() && r.favorite.station.provider_id.as_deref() == id)
+            })
+        });
+        if let Some(record) = undo {
+            ui.set_favorite_undo(0);
+            put_back(&mut f, record);
+        } else {
+            let favorite = Favorite::from_station(station);
+            cache_logo(&favorite);
+            let _ = f.add(favorite);
+        }
+        None
+    };
+    drop(f);
+    save_favorites();
+    update_star(ui, ctx);
+    refresh_favorites(ui, &ctx.favorites, &ctx.logos);
+    offer_undo(ui, removed);
 }
 
 /// What to play for a favorite's row (the player adds the favorite's
@@ -231,6 +288,7 @@ fn play_of(station: &FavoriteStation) -> PlayMetadata {
         name: Some(station.name.to_string()),
         logo_url: filled(&station.logo_url),
         country: filled(&station.country),
+        station: None,
         provider_id: None,
     }
 }
@@ -266,44 +324,22 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext) {
             if url.is_empty() {
                 return;
             }
-            // A stream without a name shows as "Radiotrope"; it is saved
-            // under its address instead
-            let name = lock(&ctx.state)
-                .station_name
-                .clone()
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| radiotrope_app::data::types::name_from_url(&url));
-            let logo_url = ui.get_station_logo_url().to_string();
-            let country = ui.get_station_country().to_string();
-
-            let mut f = lock(&ctx.favorites);
-            let mut removed = None;
-            if f.is_favorite(&url) {
-                let id = f.get_id_for_url(&url);
-                removed = remove_keeping_place(&mut f, &id);
-            } else {
-                use std::collections::HashSet;
-                let mut fav = Favorite::new(&name, &url);
-                if !logo_url.is_empty() {
-                    fav = fav.with_logo(&logo_url);
-                }
-                let country_opt = if country.is_empty() {
-                    None
-                } else {
-                    Some(country)
-                };
-                fav = fav.with_metadata(country_opt, None, HashSet::new());
-                let _ = f.add(fav);
-                forget_undo_of(&ui, |removed| removed.url() == url);
-            }
-            let is_fav = f.is_favorite(&url);
-            drop(f);
-            save_favorites();
-
-            ui.set_is_station_favorited(is_fav);
-            refresh_favorites(&ui, &ctx.favorites, &ctx.logos);
-            // One click removes; the offer under the list puts it back
-            offer_undo(&ui, removed);
+            let state = lock(&ctx.state);
+            let station = state.station_for(&url).cloned().unwrap_or_else(|| {
+                let name = state
+                    .station_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| radiotrope_app::data::types::name_from_url(&url));
+                let mut station = Station::new(name, url);
+                station.logo_url =
+                    Some(ui.get_station_logo_url().to_string()).filter(|s| !s.is_empty());
+                station.country =
+                    Some(ui.get_station_country().to_string()).filter(|s| !s.is_empty());
+                station
+            });
+            drop(state);
+            toggle(&ui, &ctx, station, |_| {});
         });
     }
 
@@ -317,15 +353,12 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext) {
             let Some(removed) = REMOVED.take() else {
                 return;
             };
-            let url = removed.favorite.url().to_string();
             let back = put_back(&mut lock(&ctx.favorites), removed);
             if !back {
                 return;
             }
             save_favorites();
-            if ui.get_station_url() == url.as_str() {
-                ui.set_is_station_favorited(true);
-            }
+            update_star(&ui, &ctx);
             refresh_favorites(&ui, &ctx.favorites, &ctx.logos);
         });
     }
@@ -463,10 +496,7 @@ pub(crate) fn setup(ui: &App, ctx: &AppContext) {
             invalidate_logo_image(&id);
 
             if let Some(ui) = ctx.ui.upgrade() {
-                let current_url = ui.get_station_url().to_string();
-                if station.url == current_url {
-                    ui.set_is_station_favorited(false);
-                }
+                update_star(&ui, &ctx);
                 refresh_favorites(&ui, &ctx.favorites, &ctx.logos);
                 offer_undo(&ui, removed);
             }
@@ -763,6 +793,7 @@ pub(crate) fn show_edited_favorite(
         ui.set_station_url(url.into());
         // Also update shared_state so the 200ms poll timer doesn't overwrite
         let mut s = lock(shared_state);
+        s.station = now.map(|fav| Arc::new(fav.station));
         s.station_name = Some(name.to_string());
         s.station_url = Some(url.to_string());
         s.station_logo_url = Some(logo_url.to_string()).filter(|l| !l.is_empty());

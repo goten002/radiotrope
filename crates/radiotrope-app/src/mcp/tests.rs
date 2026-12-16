@@ -962,6 +962,76 @@ async fn a_slow_search_does_not_hold_up_other_calls() {
 }
 
 #[tokio::test]
+async fn adding_the_playing_url_keeps_the_station_and_refuses_a_second_default() {
+    use radiotrope_app::data::types::Stream;
+    let mut s = Session::start(Duration::ZERO).await;
+    s.legacy_handshake("2025-11-25").await;
+    let a = "http://news.test/a";
+    let b = "http://news.test/b";
+    let mut station = Station::new("News", a)
+        .with_provider("radiotrope", Some("news-id".into()))
+        .with_streams(vec![
+            Stream::new(a),
+            Stream::new(b).with_audio_info(Some("AAC".into()), Some(96)),
+        ]);
+    for url in [a, b] {
+        station.set_default(url);
+        {
+            let mut state = s.state.lock().unwrap();
+            state.station_url = Some(url.into());
+            state.station = Some(Arc::new(station.clone()));
+        }
+        let result = s
+            .call("add_favorite", json!({"url":url, "name":"My News"}))
+            .await;
+        assert_eq!(result["isError"] == true, url == b);
+    }
+    let favorites = s.favorites.lock().unwrap();
+    assert!(favorites.get_by_url(b).is_none());
+    let saved = &favorites.get_by_url(a).unwrap().station;
+    assert_eq!(saved.name, "My News");
+    assert_eq!(saved.streams, station.streams);
+    assert_eq!(saved.provider_id, station.provider_id);
+}
+
+// The status gives the address of the stream that plays: adding that one
+// while a backup plays saves the station, not the backup alone
+#[tokio::test]
+async fn adding_the_backup_that_plays_saves_the_station_under_its_default() {
+    use radiotrope_app::data::types::{url_to_id, Stream};
+    let mut s = Session::start(Duration::ZERO).await;
+    s.legacy_handshake("2025-11-25").await;
+    let a = "http://news.test/a";
+    let b = "http://news.test/b";
+    let station = Station::new("News", a)
+        .with_provider("radiotrope", Some("news-id".into()))
+        .with_streams(vec![Stream::new(a), Stream::new(b)]);
+    {
+        let mut state = s.state.lock().unwrap();
+        state.station_url = Some(a.into());
+        state.stream_url = Some(b.into());
+        state.station = Some(Arc::new(station.clone()));
+    }
+    let result = s
+        .call("add_favorite", json!({"url":b, "name":"News"}))
+        .await;
+    assert!(result["isError"] != true, "{result}");
+    assert!(result.to_string().contains(&url_to_id(a)), "{result}");
+    {
+        let favorites = s.favorites.lock().unwrap();
+        assert!(favorites.get_by_url(b).is_none());
+        assert_eq!(favorites.get_by_url(a).unwrap().station, station);
+    }
+    // A backup that isn't the one playing is an address like any other
+    s.favorites.lock().unwrap().remove_by_url(a).unwrap();
+    s.state.lock().unwrap().stream_url = Some(a.into());
+    s.call("add_favorite", json!({"url":b, "name":"Other"}))
+        .await;
+    let favorites = s.favorites.lock().unwrap();
+    assert_eq!(favorites.get_by_url(b).unwrap().station.streams.len(), 1);
+}
+
+#[tokio::test]
 async fn favorites_can_be_added_listed_played_and_removed() {
     let mut s = Session::start(Duration::ZERO).await;
     s.legacy_handshake("2025-11-25").await;
@@ -1155,6 +1225,7 @@ async fn play_reports_its_own_station_not_one_started_just_before() {
     s.window
         .send(AppCommand::Play {
             url: "http://broken.test/stream".into(),
+            station: None,
             backups: Vec::new(),
             name: None,
             logo_url: None,
