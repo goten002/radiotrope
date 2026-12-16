@@ -71,5 +71,96 @@ fn every_dialog_opens_and_esc_closes_it() {
     for failure in &known {
         eprintln!("known bug: {failure}");
     }
+    failures.extend(disabled_play_has_no_halo(&made, &time));
+    failures.extend(statistics_fits_a_small_window(&made, &time));
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Stage `shot` at `options`, let it settle and draw it
+fn draw(
+    made: &Cell<Option<Rc<MinimalSoftwareWindow>>>,
+    time: &Cell<Duration>,
+    shot: &str,
+    theme: &str,
+    options: &Options,
+) -> (App, Rc<MinimalSoftwareWindow>, SharedPixelBuffer<Rgb8Pixel>) {
+    let shot = SHOTS
+        .iter()
+        .find(|s| s.name == shot)
+        .unwrap_or_else(|| panic!("no shot {shot}"));
+    let Staged {
+        ui,
+        window,
+        mut pixels,
+    } = stage(made, shot, theme, options).unwrap_or_else(|error| panic!("{}: {error}", shot.name));
+    settle(time);
+    paint(&window, &mut pixels);
+    (ui, window, pixels)
+}
+
+/// With no station the Play button is greyed out, and has no ring of the
+/// accent round it: its glow's shadow is see-through, not just unblurred.
+/// The default accent is orange, so an accent pixel is one clearly redder
+/// than it is blue; the panel and the greyed-out button are grey.
+fn disabled_play_has_no_halo(
+    made: &Cell<Option<Rc<MinimalSoftwareWindow>>>,
+    time: &Cell<Duration>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for theme in ["dark", "light"] {
+        let options = Options {
+            scale: Some(1.0),
+            ..Options::default()
+        };
+        let (ui, _window, pixels) = draw(made, time, "main-empty", theme, &options);
+        ui.hide().expect("the window hides");
+        // The Play button sits at the left of the bottom panel
+        let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+        let tinted = pixels.as_slice()[(height - 62) * width..]
+            .chunks(width)
+            .flat_map(|row| &row[..90])
+            .filter(|p| i16::from(p.r) - i16::from(p.b) > 4)
+            .count();
+        if tinted > 0 {
+            failures.push(format!(
+                "{theme}: {tinted} accent-tinted pixels round the disabled Play button"
+            ));
+        }
+    }
+    failures
+}
+
+/// Statistics fits a 480-pixel-high window (the smallest window, and the
+/// kiosk's screen) with nothing to scroll: End changes nothing. In a window
+/// too small for it, it still scrolls.
+fn statistics_fits_a_small_window(
+    made: &Cell<Option<Rc<MinimalSoftwareWindow>>>,
+    time: &Cell<Duration>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (size, touch, should_scroll) in [
+        (Size::Min, false, false),
+        (Size::Exact(800.0, 480.0), true, false),
+        (Size::Exact(640.0, 400.0), false, true),
+    ] {
+        let options = Options {
+            theme: Theme::Dark,
+            size,
+            touch,
+            ..Options::default()
+        };
+        let (ui, window, mut pixels) = draw(made, time, "statistics", "dark", &options);
+        let before = pixels.as_bytes().to_vec();
+        press(&ui, Key::End);
+        settle(time);
+        paint(&window, &mut pixels);
+        ui.hide().expect("the window hides");
+        let scrolled = pixels.as_bytes() != before.as_slice();
+        if scrolled != should_scroll {
+            failures.push(format!(
+                "statistics at {size:?} (touch {touch}): scrolls is {scrolled}, should be {should_scroll}"
+            ));
+        }
+    }
+    failures
 }

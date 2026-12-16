@@ -15,14 +15,14 @@ component StatTile inherits Rectangle {
     horizontal-stretch: 1;
     min-width: 0;
     preferred-width: 0;
-    height: 62px;
+    height: 54px;
     border-radius: Theme.radius-md;
     background: Theme.elevated;
     border-width: 1px;
     border-color: Theme.hairline;
 
     VerticalLayout {
-        padding: Theme.space-8;
+        padding: Theme.space-6;
         padding-left: Theme.space-12;
         spacing: Theme.space-2;
         alignment: center;
@@ -61,6 +61,7 @@ component StatGroup inherits Rectangle {
     VerticalLayout {
         padding: Theme.space-12;
         padding-top: Theme.space-4;
+        padding-bottom: Theme.space-8;
         spacing: 0;
         alignment: start;
 
@@ -130,9 +131,12 @@ export component StatisticsDialog inherits Rectangle {
             StatTile { label: "BUFFER"; value: StatsData.buffer-level; }
         }
 
-        // Two equal columns lined up with the tiles above; rows share a height
+        // Two equal columns lined up with the tiles above; rows share a
+        // height. Kept short so the whole window fits a 480px-high screen
+        // with no scroll bar.
         GridLayout {
-            spacing: Theme.space-12;
+            spacing-horizontal: Theme.space-12;
+            spacing-vertical: Theme.space-8;
 
             Row {
                 StatGroup {

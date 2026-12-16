@@ -21,9 +21,12 @@ export component AccentButton inherits Rectangle {
                 : Theme.accent;
     border-width: root.enabled ? 0px : 1px;
     border-color: Theme.disabled-border;
-    drop-shadow-blur: root.enabled && touch.has-hover ? 12px : 0px;
-    drop-shadow-color: Theme.accent.with-alpha(0.35);
-    animate drop-shadow-blur { duration: Theme.fast; }
+    // The colour fades out with the glow: a shadow with no blur still
+    // shows as a thin accent ring round the edge
+    property <bool> glows: root.enabled && touch.has-hover;
+    drop-shadow-blur: root.glows ? 12px : 0px;
+    drop-shadow-color: Theme.accent.with-alpha(root.glows ? 0.35 : 0);
+    animate drop-shadow-blur, drop-shadow-color { duration: Theme.fast; }
     animate background { duration: Theme.fast; }
     forward-focus: focus;
 
