@@ -92,7 +92,7 @@ pub(crate) struct UpkeepDone {
 
 impl Upkeep {
     /// One pass: API responses older than a month, browser logos not shown
-    /// for 90 days, the oldest of either past a size (50 MB of responses,
+    /// for 90 days, the oldest of either past a size (64 MB of responses,
     /// 150 MB of logos), and the logos of stations that are neither
     /// favorites nor the one in the player.
     ///

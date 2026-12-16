@@ -1350,7 +1350,29 @@ fn virtual_memory_run(stations: usize, by_offset: bool, rounds: usize) -> Vec<se
     for round in 1..=rounds {
         search.session_round(round);
         search.logos_shown();
-        mark(&format!("session round {round}, dialog open"), &search);
+        // What the tests themselves keep of the round is not the app's:
+        // the steps noted for the measurements, the requests the test
+        // directory saw
+        let noted = {
+            let mut timeline = crate::context::lock(&crate::browse_ui::TIMELINE);
+            let noted = timeline.len();
+            *timeline = Vec::new();
+            noted
+        };
+        let seen = {
+            let mut lists = search
+                .directory
+                .lists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let seen = lists.len();
+            *lists = Vec::new();
+            seen
+        };
+        mark(
+            &format!("session round {round}, dialog open ({noted} steps noted, {seen} lists seen by the tests)"),
+            &search,
+        );
     }
     search.close();
     for _ in 0..30 {
