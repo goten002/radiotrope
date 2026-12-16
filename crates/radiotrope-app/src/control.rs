@@ -543,14 +543,22 @@ impl Control {
         .unwrap_or_default()
     }
 
-    /// Save a station, keeping the playing selection for a bare URL.
+    /// Save a station. A bare URL that is the station in the player, or
+    /// the stream of it that plays (a backup), saves that station: every
+    /// stream, under its default. Tells what was saved.
     pub async fn add_favorite(&self, mut fav: Favorite) -> Result<Favorite, Error> {
         if fav.station.provider == "manual"
             && fav.station.provider_id.is_none()
             && fav.station.streams.len() == 1
         {
             let state = self.snapshot();
-            if let Some(playing) = state.station_for(fav.url()) {
+            let playing = state.station_for(fav.url()).or_else(|| {
+                let station = state.station_for(state.station_url.as_deref()?)?;
+                (state.stream_url.as_deref() == Some(fav.url())
+                    && station.streams.iter().any(|s| s.url == fav.url()))
+                .then_some(station)
+            });
+            if let Some(playing) = playing {
                 let mut station = playing.clone();
                 if !fav.station.name.is_empty() {
                     station.name = fav.station.name;

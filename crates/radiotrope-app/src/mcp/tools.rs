@@ -1319,8 +1319,13 @@ impl RadioTools {
         if args.country.is_some() {
             fav = fav.with_metadata(args.country, None, HashSet::new());
         }
-        let id = fav.id();
-        self.control.add_favorite(fav).await.map_err(agent_text)?;
+        // The station in the player is saved whole, under its default
+        let id = self
+            .control
+            .add_favorite(fav)
+            .await
+            .map_err(agent_text)?
+            .id();
         self.note_change(&ctx, format!("add favorite {name}"));
         Ok(format!("Added \"{name}\" to favorites (id {id})"))
     }

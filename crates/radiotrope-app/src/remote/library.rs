@@ -289,7 +289,7 @@ struct AddFavoriteBody {
     country: Option<String>,
 }
 
-/// `POST /v1/favorites`; a URL already there is updated
+/// `POST /v1/favorites`; a station that is a favorite already is refused
 pub(super) async fn add_favorite(shared: &Shared, request: Request<Incoming>) -> Response<Body> {
     let body: AddFavoriteBody = match read_json(request).await {
         Ok(body) => body,

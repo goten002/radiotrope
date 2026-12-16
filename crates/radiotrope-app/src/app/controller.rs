@@ -143,9 +143,9 @@ pub struct AppController {
     /// The `play_seq` of the station it was last asked about: it is asked
     /// once a start
     stream_finder_asked: Option<u64>,
-    /// The backups of a station started by its address alone (a scheduled
-    /// entry): see [`fallback::favorite_backups`]
-    backups_of: Option<fallback::BackupsOf>,
+    /// The station started by its address alone (a scheduled entry): see
+    /// [`fallback::favorite_station`]
+    station_of: Option<fallback::StationOf>,
     /// Told the state after every change the controller makes (see
     /// [`AppController::with_observer`])
     observer: Option<StateObserver>,
@@ -202,7 +202,7 @@ impl AppController {
             new_station: None,
             stream_finder: None,
             stream_finder_asked: None,
-            backups_of: None,
+            station_of: None,
             observer: None,
         }
     }
@@ -626,19 +626,28 @@ impl AppController {
         }
     }
 
-    /// Find the backups of a station started by its address alone (see
-    /// [`fallback::favorite_backups`])
-    pub fn with_backups_of(mut self, backups_of: fallback::BackupsOf) -> Self {
-        self.backups_of = Some(backups_of);
+    /// Find the station started by its address alone (see
+    /// [`fallback::favorite_station`])
+    pub fn with_station_of(mut self, station_of: fallback::StationOf) -> Self {
+        self.station_of = Some(station_of);
         self
     }
 
-    /// The backups of the station at `url`, as far as is known
-    pub(super) fn backups_of(&self, url: &str) -> Vec<String> {
-        self.backups_of
+    /// The station at `url` with all its streams, as far as is known: the
+    /// favorite with that address, else the station the player last had
+    /// when it is the same one
+    pub(super) fn station_of(
+        &self,
+        url: &str,
+    ) -> Option<Arc<radiotrope_app::data::types::Station>> {
+        self.station_of
             .as_ref()
-            .map(|backups_of| backups_of(url))
-            .unwrap_or_default()
+            .and_then(|station_of| station_of(url))
+            .map(Arc::new)
+            .or_else(|| {
+                let state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.station.clone().filter(|station| station.url == url)
+            })
     }
 
     /// Ask `finder` for more streams when every one of a station's

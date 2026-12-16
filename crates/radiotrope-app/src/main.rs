@@ -518,7 +518,7 @@ fn main() {
     let ctrl_tx = cmd_tx.clone();
     let schedule_path = radiotrope_app::data::data_path(radiotrope_app::data::schedule::FILE_NAME);
     let play_reporter = app::controller::play_report::reporter(favorites.clone());
-    let backups_of = app::controller::fallback::favorite_backups(favorites.clone());
+    let station_of = app::controller::fallback::favorite_station(favorites.clone());
     let stream_finder = app::controller::fresh_streams::finder(
         favorites.clone(),
         cmd_tx.clone(),
@@ -531,7 +531,7 @@ fn main() {
             let mut ctrl = AppController::new(cmd_rx, ctrl_tx, ctrl_state, analysis_tx, stats_tx)
                 .with_cover_source(cover_source)
                 .with_play_reporter(play_reporter)
-                .with_backups_of(backups_of)
+                .with_station_of(station_of)
                 .with_stream_finder(stream_finder);
             #[cfg(feature = "desktop")]
             {

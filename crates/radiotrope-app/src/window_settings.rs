@@ -409,19 +409,25 @@ pub(crate) fn window_settings(s: &AppSnapshot, ui: &App) -> WindowSettings {
         .filter(|url| !url.is_empty())
         .map(|url| {
             if let Some(station) = s.station_for(url) {
-                return station.clone();
+                // With every stream, so the next run can fall back to them
+                // and its star saves them all; the logo and country it
+                // plays with (a favorite without its own gets the
+                // directory's) stay
+                let mut station = station.clone();
+                station.logo_url = station.logo_url.or(s.station_logo_url.clone());
+                station.country = station.country.or(s.station_country.clone());
+                return station;
             }
+            let logo_url = Some(ui.get_station_logo_url().to_string()).filter(|l| !l.is_empty());
+            let country = Some(ui.get_station_country().to_string()).filter(|c| !c.is_empty());
             let name = s
                 .station_name
                 .clone()
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| radiotrope_app::data::types::name_from_url(url));
             let mut station = Station::new(&name, url);
-            let logo_url = ui.get_station_logo_url().to_string();
-            if !logo_url.is_empty() {
-                station = station.with_logo(&logo_url);
-            }
-            station.country = Some(ui.get_station_country().to_string()).filter(|c| !c.is_empty());
+            station.logo_url = logo_url;
+            station.country = country;
             station
         });
 
