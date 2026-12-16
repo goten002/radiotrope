@@ -1,6 +1,6 @@
 import { DesktopShortcuts, ShortcutAction } from "../shortcuts.slint";
 import { Theme, Defaults } from "../defaults.slint";
-import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, SectionHeader } from "../components.slint";
+import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, SectionHeader, Picker, PickerChoice } from "../components.slint";
 import { StationState, StationRowSurface, StationLogo, StationStateMark } from "../station-row.slint";
 import { KeyListCursor } from "../key-list.slint";
 import { FilterDropdown, FilterEntry, FilterPicks } from "../filter-dropdown.slint";
@@ -390,6 +390,94 @@ component TextButton inherits Rectangle {
     }
 }
 
+// A filter in force, over the results of a wide window: tinted like a set
+// filter's pill, with the flag of a country, the name and a ✕ that removes
+// it. Only the ✕ does something (a click on the rest does nothing): it is
+// the one Tab stop.
+component FilterChip inherits Rectangle {
+    in property <string> label;
+    in property <image> flag;
+    out property <bool> has-focus: keys.has-focus;
+    callback removed();
+
+    public function focus-remove() {
+        keys.focus();
+    }
+
+    height: Theme.control-pill;
+    width: chip-row.preferred-width;
+    border-radius: self.height / 2;
+    background: Theme.accent-tint;
+    border-width: 1px;
+    border-color: Theme.accent-graphic;
+
+    chip-row := HorizontalLayout {
+        padding-left: Theme.space-12;
+        padding-right: Theme.space-4;
+        spacing: Theme.space-6;
+
+        if root.flag.width > 0: VerticalLayout {
+            alignment: center;
+
+            Image {
+                source: root.flag;
+                width: 18px;
+                height: 13px;
+                image-fit: contain;
+                // Decoration: the name beside it says the country
+                accessible-role: none;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: Theme.text-primary;
+            font-size: Theme.font-base;
+            vertical-alignment: center;
+            // The ✕ says it with the name
+            accessible-role: none;
+        }
+
+        Rectangle {
+            width: 24px;
+            accessible-role: button;
+            accessible-label: "Remove filter: \{root.label}";
+            accessible-action-default => { root.removed(); }
+
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: self.width;
+                border-radius: self.height / 2;
+                background: remove-touch.pressed ? Theme.pressed-bg
+                    : remove-touch.has-hover ? Theme.hover-bg : transparent;
+
+                if keys.has-focus: FocusRing {
+                    radius: parent.border-radius;
+                    offset: 0px;
+                }
+
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: Theme.icon-sm;
+                    height: Theme.icon-sm;
+                    source: @image-url("../icons/xmark.svg");
+                    colorize: Theme.text-primary;
+                }
+            }
+
+            remove-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.removed(); }
+            }
+
+            keys := ButtonKeys {
+                activated => { root.removed(); }
+            }
+        }
+    }
+}
+
 // A section of the side panel while its picks are loading, or after they
 // could not be loaded: one quiet line, and Try Again after a failure. As
 // tall as the picks it stands for, so the panel keeps its shape.
@@ -529,6 +617,13 @@ export component StationBrowserDialog inherits Rectangle {
         : [{ name: "Best match", code: "popular" }, { name: "Name, A to Z", code: "name" }];
     property <string> sort-shown-code: root.sort-order == "name" ? "name"
         : root.sort-order == "most-played" && root.named ? "most-played" : "popular";
+    // The orders as the wide window's picker: "Most played" is greyed
+    // until a name is typed, so the picker keeps its width
+    property <[PickerChoice]> sort-choices: [
+        { id: "popular", label: "Best match" },
+        { id: "name", label: "A to Z" },
+        { id: "most-played", label: "Most played", disabled: !root.named },
+    ];
     // How many stations the directory has for this search (-1: it didn't say)
     in property <int> total: -1;
     // How many stations are listed, of how many: "100 of 2500 stations"
@@ -614,6 +709,10 @@ export component StationBrowserDialog inherits Rectangle {
         root.run-search();
     }
     property <length> field-height: root.touch ? Theme.control-touch : Theme.control-field;
+    // Requests to give a chip's ✕ or Clear All the focus (the one before
+    // went away)
+    property <int> focus-genre-chip-request;
+    property <int> focus-clear-all-request;
     property <length> pill-height: root.touch ? Theme.control-touch : Theme.control-pill;
     property <length> link-height: root.touch ? Theme.control-touch : Theme.row-menu;
     // How far the pill row fades out at an edge it is scrolled past
@@ -1054,7 +1153,6 @@ export component StationBrowserDialog inherits Rectangle {
 
         // Search input: the field and Search share one height
         HorizontalLayout {
-            padding-left: root.side-inset;
             spacing: Theme.space-8;
             height: root.field-height;
 
@@ -1324,11 +1422,104 @@ export component StationBrowserDialog inherits Rectangle {
             }
         }
 
-        // The side panel of a wide window, and the results beside it. The
-        // panel starts level with the search field, which stands over the
-        // results only. It comes after the field in the Tab order: Reset
-        // Filters, the countries, All countries, the genres, All genres,
-        // the orders, then the results.
+        // A wide window's second row, always there so nothing under it
+        // moves: the filters in force as chips (each with a ✕), Clear All
+        // while one is set, then at the right end how many stations are
+        // listed and the order, one click each
+        if root.wide: HorizontalLayout {
+            height: Theme.control-pill;
+            spacing: Theme.space-8;
+
+            if root.country-code != "": country-chip := FilterChip {
+                label: root.country-name;
+                flag: root.country-flag;
+                removed => {
+                    // It goes away: the focus goes on to the next chip,
+                    // else Clear All, else the search field
+                    if self.has-focus {
+                        if root.genre-code != "" {
+                            root.focus-genre-chip-request += 1;
+                        } else {
+                            search-input.focus-input();
+                        }
+                    }
+                    root.country-name = "";
+                    root.country-code = "";
+                    root.run-search();
+                }
+            }
+
+            if root.genre-code != "": FilterChip {
+                label: root.genre-name;
+                property <int> focus-request: root.focus-genre-chip-request;
+                changed focus-request => { self.focus-remove(); }
+                removed => {
+                    if self.has-focus {
+                        if root.country-code != "" {
+                            root.focus-clear-all-request += 1;
+                        } else {
+                            search-input.focus-input();
+                        }
+                    }
+                    root.genre-name = "";
+                    root.genre-code = "";
+                    root.run-search();
+                }
+            }
+
+            // Only while a filter is set. The order is not one: it stays
+            // as it is.
+            if root.filtered: VerticalLayout {
+                alignment: center;
+
+                TextButton {
+                    label: "Clear All";
+                    property <int> focus-request: root.focus-clear-all-request;
+                    changed focus-request => { self.focus(); }
+                    clicked => {
+                        // It goes away with the filters: the search field
+                        // takes the focus first, so Esc still closes the
+                        // dialog
+                        search-input.focus-input();
+                        root.reset-filters();
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            // How many are listed, as at the end of the pill row
+            Text {
+                text: root.count-label;
+                color: Theme.text-secondary;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                // Said when a search returns
+                accessible-live-region: polite;
+            }
+
+            // "Most played" only while a name is typed, as in the pill's
+            // list
+            VerticalLayout {
+                alignment: center;
+
+                Picker {
+                    compact: true;
+                    label: "Sort order";
+                    option-width: 84px;
+                    choices: root.sort-choices;
+                    selected: root.sort-shown-code;
+                    changed(order) => { root.pick-order(order); }
+                }
+            }
+        }
+
+        // The side panel of a wide window, and the results beside it, under
+        // the second row. It comes after that row in the Tab order: the
+        // countries, More countries, the genres, More genres, then the
+        // results.
         Rectangle {
             vertical-stretch: 1;
 
@@ -1337,11 +1528,8 @@ export component StationBrowserDialog inherits Rectangle {
             // the whole list. Sort by: the orders. In a window too short
             // for them all, they scroll; the count stays at the foot.
             if root.wide: Rectangle {
-                property <length> rise: root.field-height + Theme.dialog-gap;
                 x: 0;
-                y: -self.rise;
                 width: Defaults.station-browser-panel-width;
-                height: parent.height + self.rise;
                 border-radius: Theme.radius-sm;
                 background: Theme.surface;
                 clip: true;
@@ -1379,23 +1567,7 @@ export component StationBrowserDialog inherits Rectangle {
                                     padding-left: Theme.space-8;
 
                                     SectionHeader {
-                                        horizontal-stretch: 1;
                                         title: "COUNTRY";
-                                    }
-
-                                    // Only while a filter is set. The
-                                    // order is not one: it stays as it is.
-                                    if root.filtered: TextButton {
-                                        label: "Reset Filters";
-                                        height: 26px;
-                                        clicked => {
-                                            // It goes away with the filters:
-                                            // the search field takes the
-                                            // focus first, so Esc still
-                                            // closes the dialog
-                                            search-input.focus-input();
-                                            root.reset-filters();
-                                        }
                                     }
                                 }
 
@@ -1519,28 +1691,6 @@ export component StationBrowserDialog inherits Rectangle {
                                         root.run-search();
                                     }
                                 }
-
-                                HorizontalLayout {
-                                    padding-left: Theme.space-8;
-
-                                    SectionHeader {
-                                        title: "SORT BY";
-                                    }
-                                }
-
-                                // "Most played" only while a name is typed,
-                                // as in the pill's list
-                                FilterPicks {
-                                    label: "Sort by";
-                                    entries: root.sort-entries;
-                                    selected-code: root.sort-shown-code;
-                                    picked(entry) => {
-                                        if entry.code != root.sort-shown-code {
-                                            root.pick-order(entry.code);
-                                        }
-                                    }
-                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
-                                }
                             }
                         }
 
@@ -1549,21 +1699,6 @@ export component StationBrowserDialog inherits Rectangle {
                             viewport-height: side-flick.height;
                             content-height: side-flick.content-height;
                             content-y <=> side-flick.content-y;
-                        }
-                    }
-
-                    // How many are listed, as at the end of the pill row
-                    HorizontalLayout {
-                        height: 20px;
-                        padding-left: Theme.space-8;
-
-                        Text {
-                            text: root.count-label;
-                            color: Theme.text-secondary;
-                            font-size: Theme.font-sm;
-                            vertical-alignment: center;
-                            // Said when a search returns
-                            accessible-live-region: polite;
                         }
                     }
                 }

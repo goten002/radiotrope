@@ -704,9 +704,9 @@ fn the_side_panel_is_used_by_keyboard() {
         (country.to_string(), genre.to_string(), order.to_string())
     };
 
-    // From the search field: its ✕, Search, then the countries, on the
-    // first. Enter picks it
-    press_times(&ui, &time, Key::Tab, 3);
+    // From the search field: its ✕, Search, the three orders, then the
+    // countries, on the first. Enter picks it
+    press_times(&ui, &time, Key::Tab, 6);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(last("a country"), picked("US", "", "popular"));
@@ -757,48 +757,58 @@ fn the_side_panel_is_used_by_keyboard() {
     settle(&time);
     assert_eq!(last("a genre"), picked("", "jazz", "popular"));
 
-    // All genres, then the orders, on Best match. A name is typed, so
-    // there are three: Down is Name, A to Z and End is Most played
-    let orders = Rc::new(RefCell::new(Vec::<String>::new()));
-    ui.on_search_order_changed({
-        let orders = orders.clone();
-        move |order| orders.borrow_mut().push(order.to_string())
-    });
-    press_times(&ui, &time, Key::Tab, 2);
-    press(&ui, Key::DownArrow);
-    settle(&time);
-    press(&ui, Key::Return);
-    settle(&time);
-    assert_eq!(last("an order"), picked("", "jazz", "name"));
-    press(&ui, Key::End);
-    settle(&time);
-    press(&ui, Key::Return);
-    settle(&time);
-    assert_eq!(last("the last order"), picked("", "jazz", "most-played"));
-    assert_eq!(*orders.borrow(), ["name", "most-played"]);
-    // The order in force again: nothing to do
-    let searches = searched.borrow().len();
-    press(&ui, Key::Return);
-    settle(&time);
-    assert_eq!(searched.borrow().len(), searches);
-    assert_eq!(orders.borrow().len(), 2);
-
-    // The next Tab is the results, then Close
-    press_times(&ui, &time, Key::Tab, 2);
+    // All genres, then the results, then Close
+    press_times(&ui, &time, Key::Tab, 3);
     press(&ui, Key::Return);
     settle(&time);
     assert!(!ui.get_dialog_open());
 }
 
 #[test]
-fn reset_filters_in_the_side_panel_leaves_the_order() {
+fn the_order_is_one_click_in_a_wide_window() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    let orders = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_search_order_changed({
+        let orders = orders.clone();
+        move |order| orders.borrow_mut().push(order.to_string())
+    });
+    // From the search field: its ✕, Search, then the orders. A name is
+    // typed, so all three can be picked.
+    press_times(&ui, &time, Key::Tab, 4);
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::Tab);
+    settle(&time);
+    press(&ui, Key::Space);
+    settle(&time);
+    assert_eq!(*orders.borrow(), ["name", "most-played"]);
+    assert_eq!(
+        searched.borrow().last().map(|asked| asked[3].clone()),
+        Some("most-played".to_string())
+    );
+    // The order in force again: nothing to do
+    let searches = searched.borrow().len();
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(searched.borrow().len(), searches);
+    // Back to A to Z: one key again
+    press(&ui, Key::Backtab);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(*orders.borrow(), ["name", "most-played", "name"]);
+}
+
+#[test]
+fn clear_all_in_the_top_bar_leaves_the_order() {
     let (ui, time) = open_sized("search-filtered", 1200.0, 800.0, false);
     ui.set_search_order("name".into());
     settle(&time);
     let searched = all_searches(&ui);
 
-    // From the search field: its ✕, Search, Reset Filters
-    press_times(&ui, &time, Key::Tab, 3);
+    // From the search field: its ✕, Search, the two chips' ✕, Clear All
+    press_times(&ui, &time, Key::Tab, 5);
     press(&ui, Key::Return);
     settle(&time);
     assert_eq!(
@@ -806,7 +816,7 @@ fn reset_filters_in_the_side_panel_leaves_the_order() {
         [["jazz", "", "", "name"].map(String::from)]
     );
     assert_eq!(ui.get_search_order(), "name");
-    // Reset Filters went away with the focus on it: Esc still closes
+    // Clear All went away with the focus on it: Esc still closes
     press(&ui, Key::Escape);
     settle(&time);
     assert!(!ui.get_dialog_open());
@@ -832,7 +842,7 @@ fn a_window_resized_across_the_width_keeps_its_filters_and_order() {
     assert_eq!(ui.get_top_countries().row_count(), 5, "the panel shows");
     assert_eq!(*searched.borrow(), std::slice::from_ref(&kept));
 
-    // The focus on Reset Filters in the panel, and back to the pills
+    // The focus on a chip's ✕ over the results, and back to the pills
     press_times(&ui, &time, Key::Tab, 3);
     ui.window().set_size(LogicalSize::new(800.0, 600.0));
     settle(&time);
