@@ -387,6 +387,7 @@ impl AppController {
         if !same_station {
             // Its streams as the favorite has them now: a backup plays if
             // the default doesn't connect
+            self.new_station = None;
             self.new_backups = Some(self.backups_of(&station.url));
             self.start_new(
                 &station.url,
@@ -1156,6 +1157,7 @@ mod tests {
         assert!(controller.active.is_some());
         controller.handle_command(AppCommand::Play {
             url: "http://127.0.0.1:1/other.mp3".into(),
+            station: None,
             backups: Vec::new(),
             name: Some("Other".into()),
             logo_url: None,
@@ -1192,6 +1194,10 @@ mod tests {
     #[test]
     fn a_scheduled_station_falls_back_to_its_favorites_backups() {
         let (controller, state) = controller();
+        state.lock().unwrap().station = Some(Arc::new(radiotrope_app::data::types::Station::new(
+            "Previous",
+            "http://old.test",
+        )));
         // Nothing listens on these either
         const BACKUP: &str = "http://127.0.0.1:1/jazz-backup.mp3";
         let mut controller = controller.with_backups_of(Arc::new(|url: &str| {
@@ -1203,6 +1209,7 @@ mod tests {
         }));
         let (_, at) = save(&mut controller, entry(Action::Play));
         controller.run_schedule(at);
+        assert!(state.lock().unwrap().station.is_none());
         assert_eq!(state.lock().unwrap().stream_count, 2);
         // The default doesn't connect: the backup is tried
         controller.handle_command(AppCommand::InternalStreamResolved {

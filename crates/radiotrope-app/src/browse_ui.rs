@@ -221,42 +221,13 @@ pub(crate) fn setup(
         let ctx = ctx.clone();
         ui.on_toggle_browse_favorite(move |item| {
             let Some(ui) = ctx.ui.upgrade() else { return };
-            let mut f = lock(&ctx.favorites);
-            let existing = f
-                .find_match(&item.url, Some(item.provider_id.as_str()))
-                .map(|fav| fav.id());
-            let mut removed = None;
-            match existing {
-                // One click removes; the Undo offered for a favorite
-                // removed from the list puts it back
-                Some(id) => removed = crate::favorites_ui::remove_keeping_place(&mut f, &id),
-                None => {
-                    use radiotrope_app::data::types::Favorite;
-                    // With every stream the directory lists, and the one
-                    // the row plays as its default
-                    let fav = Favorite::from_station(station_of(&item));
-                    if !item.logo_url.is_empty() {
-                        // The browser already has the logo: no new download
-                        if let Some(png) = row_logos.logos().cached_png(&item.logo_url) {
-                            let _ = ctx.logos.cache().put_logo(&fav, &png);
-                        }
+            crate::favorites_ui::toggle(&ui, &ctx, station_of(&item), |fav| {
+                if !item.logo_url.is_empty() {
+                    if let Some(png) = row_logos.logos().cached_png(&item.logo_url) {
+                        let _ = ctx.logos.cache().put_logo(fav, &png);
                     }
-                    let _ = f.add(fav);
-                    // Starred again by hand: its Undo has nothing left to do
-                    crate::favorites_ui::forget_undo_of(&ui, |removed| {
-                        removed.url() == item.url.as_str()
-                            || (!item.provider_id.is_empty()
-                                && removed.station.provider_id.as_deref()
-                                    == Some(item.provider_id.as_str()))
-                    });
                 }
-            }
-            let current = ui.get_station_url();
-            ui.set_is_station_favorited(!current.is_empty() && f.is_favorite(&current));
-            drop(f);
-            crate::favorites_ui::save_favorites();
-            refresh_favorites(&ui, &ctx.favorites, &ctx.logos);
-            crate::favorites_ui::offer_undo(&ui, removed);
+            });
         });
     }
 
@@ -297,17 +268,16 @@ pub(crate) fn setup(
         let ctx = ctx.clone();
         ui.on_play_station(move |station| {
             if let Some(ui) = ctx.ui.upgrade() {
-                // Its play is counted once it plays (Report Play Count)
-                if !station.provider_id.is_empty() {
-                    crate::app::controller::play_report::picked_from_directory(
-                        &Station::new(station.name.as_str(), station.url.as_str()).with_provider(
-                            radiotrope_app::providers::radiotrope::PROVIDER_ID,
-                            Some(station.provider_id.to_string()),
-                        ),
-                    );
+                let station = station_of(&station);
+                if station.provider_id.is_some() {
+                    crate::app::controller::play_report::picked_from_directory(&station);
+                    if lock(&ctx.favorites)
+                        .adopt_directory(&station, crate::stream_edit::MAX_STREAMS)
+                    {
+                        crate::favorites_ui::save_favorites();
+                    }
                 }
-                // Its default stream, with the others to fall back to
-                play_station_with_metadata(&ui, &ctx, PlayMetadata::of(&station_of(&station)));
+                play_station_with_metadata(&ui, &ctx, PlayMetadata::of(&station));
             }
         });
     }

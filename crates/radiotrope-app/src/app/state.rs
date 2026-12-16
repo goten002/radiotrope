@@ -15,6 +15,7 @@ use radiotrope::audio::{
 };
 use radiotrope_app::data::schedule::{Action, Entry, LastRun};
 use radiotrope_app::data::settings::Settings;
+use radiotrope_app::data::types::Station;
 
 /// Told whether a schedule change was made, or why not
 pub type ScheduleReply<T> = Option<tokio::sync::oneshot::Sender<Result<T, String>>>;
@@ -28,6 +29,7 @@ pub enum AppCommand {
         /// The station's other streams, tried in order when `url`
         /// doesn't connect
         backups: Vec<String>,
+        station: Option<Arc<Station>>,
         name: Option<String>,
         /// The station's logo, for the header while it plays
         logo_url: Option<String>,
@@ -44,6 +46,7 @@ pub enum AppCommand {
     Step {
         url: String,
         backups: Vec<String>,
+        station: Option<Arc<Station>>,
         name: Option<String>,
         logo_url: Option<String>,
         country: Option<String>,
@@ -175,6 +178,7 @@ impl AppCommand {
 #[derive(Clone, Debug)]
 pub struct AppSnapshot {
     pub playback: PlaybackState,
+    pub station: Option<Arc<Station>>,
     pub station_name: Option<String>,
     /// The station's address: its default stream's, whichever plays
     pub station_url: Option<String>,
@@ -319,6 +323,11 @@ impl PlayerPhase {
 }
 
 impl AppSnapshot {
+    /// The UI can already show another pick while the controller switches.
+    pub fn station_for(&self, url: &str) -> Option<&Station> {
+        self.station.as_deref().filter(|s| s.url == url)
+    }
+
     /// What the player is doing now
     pub fn phase(&self) -> PlayerPhase {
         if self.playback == PlaybackState::Playing {
@@ -522,6 +531,7 @@ impl Default for AppSnapshot {
     fn default() -> Self {
         Self {
             playback: PlaybackState::default(),
+            station: None,
             station_name: None,
             station_url: None,
             stream_url: None,

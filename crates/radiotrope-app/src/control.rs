@@ -210,6 +210,7 @@ impl Control {
         // does for a station picked in the UI
         self.send(AppCommand::Play {
             url: play.url,
+            station: play.station,
             backups: play.backups,
             name: play.name,
             logo_url: play.logo_url,
@@ -269,6 +270,14 @@ impl Control {
     /// Play Count allowed (see `play_report`)
     pub async fn station_to_play(&self, id: String) -> Result<Station, Error> {
         let station = self.station(id).await?;
+        let fresh = station.clone();
+        // A failed favorites save must not prevent playback.
+        let _ = self
+            .change_favorites(move |favorites| {
+                favorites.adopt_directory(&fresh, crate::stream_edit::MAX_STREAMS);
+                Ok(())
+            })
+            .await;
         crate::app::controller::play_report::picked_from_directory(&station);
         Ok(station)
     }
@@ -371,8 +380,8 @@ impl Control {
                 .into_iter()
                 .map(|station| Found {
                     favorite_id: favorites
-                        .is_favorite(&station.url)
-                        .then(|| url_to_id(&station.url)),
+                        .find_match(&station.url, station.provider_id.as_deref())
+                        .map(Favorite::id),
                     station,
                 })
                 .collect();
@@ -523,26 +532,56 @@ impl Control {
             .unwrap_or_default()
     }
 
-    /// The favorite id of a station URL, if it is a favorite
-    pub async fn favorite_id(&self, url: String) -> Option<String> {
+    /// Match the selected default first, then the directory station.
+    pub async fn favorite_id(&self, url: String, provider_id: Option<String>) -> Option<String> {
         self.with_favorites(move |_, favorites| {
-            favorites.is_favorite(&url).then(|| url_to_id(&url))
+            favorites
+                .find_match(&url, provider_id.as_deref())
+                .map(Favorite::id)
         })
         .await
         .unwrap_or_default()
     }
 
-    /// Save a station to the favorites (a URL already there is updated)
-    pub async fn add_favorite(&self, fav: Favorite) -> Result<(), Error> {
-        let ((), saved) = self
+    /// Save a station, keeping the playing selection for a bare URL.
+    pub async fn add_favorite(&self, mut fav: Favorite) -> Result<Favorite, Error> {
+        if fav.station.provider == "manual"
+            && fav.station.provider_id.is_none()
+            && fav.station.streams.len() == 1
+        {
+            let state = self.snapshot();
+            if let Some(playing) = state.station_for(fav.url()) {
+                let mut station = playing.clone();
+                if !fav.station.name.is_empty() {
+                    station.name = fav.station.name;
+                }
+                station.country = fav.station.country.or(station.country);
+                station.logo_url = fav.station.logo_url.or(station.logo_url);
+                fav.station = station;
+            }
+        }
+        if fav.station.name.is_empty() {
+            fav.station.name = name_from_url(fav.url());
+        }
+        let (added, saved) = self
             .change_favorites(move |favorites| {
-                if favorites.count() >= MAX_FAVORITES && !favorites.is_favorite(fav.url()) {
+                if favorites
+                    .find_match(fav.url(), fav.station.provider_id.as_deref())
+                    .is_some()
+                {
+                    return Err(Error::Failed("Station is already a favorite".into()));
+                }
+                if favorites.count() >= MAX_FAVORITES {
                     return Err(Error::TooManyFavorites);
                 }
-                favorites.add(fav).map_err(|e| Error::Failed(e.to_string()))
+                favorites
+                    .add(fav.clone())
+                    .map_err(|e| Error::Failed(e.to_string()))?;
+                Ok(fav)
             })
             .await?;
-        saved.map_err(|e| Error::Failed(format!("Can't save: {e}")))
+        saved.map_err(|e| Error::Failed(format!("Can't save: {e}")))?;
+        Ok(added)
     }
 
     /// Remove the favorite with this id; tells which it was

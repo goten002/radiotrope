@@ -313,11 +313,6 @@ pub(super) async fn add_favorite(shared: &Shared, request: Request<Incoming>) ->
             if let Err(text) = checked {
                 return error(StatusCode::BAD_REQUEST, "bad_request", &text);
             }
-            let name = if name.is_empty() {
-                radiotrope_app::data::types::name_from_url(url)
-            } else {
-                name.to_string()
-            };
             let mut station = Station::new(name, url);
             station.logo_url = logo.map(str::to_string);
             station.country = country.map(str::to_string);
@@ -331,9 +326,11 @@ pub(super) async fn add_favorite(shared: &Shared, request: Request<Incoming>) ->
             )
         }
     };
-    let item = FavoriteItem::new(&fav, StationStats::default());
     match shared.control.add_favorite(fav).await {
-        Ok(()) => json(StatusCode::CREATED, &item),
+        Ok(added) => json(
+            StatusCode::CREATED,
+            &FavoriteItem::new(&added, StationStats::default()),
+        ),
         Err(e) => control_error(e),
     }
 }
