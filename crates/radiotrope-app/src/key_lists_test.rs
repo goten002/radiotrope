@@ -700,30 +700,36 @@ fn the_side_panel_is_used_by_keyboard() {
         let asked = searched.borrow().last().cloned().expect(what);
         (asked[1].clone(), asked[2].clone(), asked[3].clone())
     };
-    let picked = |country: &str, genre: &str, order: &str| {
-        (country.to_string(), genre.to_string(), order.to_string())
+    let picked = |country: &str, genre: &str| {
+        (
+            country.to_string(),
+            genre.to_string(),
+            "popular".to_string(),
+        )
     };
+    let count = || searched.borrow().len();
 
-    // From the search field: its ✕, Search, the three orders, then the
-    // countries, on the first. Enter picks it
-    press_times(&ui, &time, Key::Tab, 6);
+    // From the search field: its ✕, Search, the three orders, the Country
+    // head, then the countries, on the first. Enter picks it
+    press_times(&ui, &time, Key::Tab, 7);
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(last("a country"), picked("US", "", "popular"));
+    assert_eq!(last("a country"), picked("US", ""));
     // Down, Enter: another one instead
     press(&ui, Key::DownArrow);
     settle(&time);
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(last("another country"), picked("DE", "", "popular"));
+    assert_eq!(last("another country"), picked("DE", ""));
     // Enter on the one in force clears it
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(last("no country"), picked("", "", "popular"));
-    assert_eq!(searched.borrow().len(), 3);
+    assert_eq!(last("no country"), picked("", ""));
+    assert_eq!(count(), 3, "one list for each pick");
 
-    // Tab: All countries. Enter opens the whole list with its text box
-    // ready; a country that is not among the five is picked by typing
+    // Tab: More countries. Enter opens Country in place, its find box with
+    // the focus; a country that is not among the five is picked by typing,
+    // at once
     press(&ui, Key::Tab);
     settle(&time);
     press(&ui, Key::Return);
@@ -732,34 +738,133 @@ fn the_side_panel_is_used_by_keyboard() {
     type_text(&ui, &time, "portu");
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(last("a country from the list"), picked("PT", "", "popular"));
-    // Esc in the list closes the list only
-    press(&ui, Key::Return);
-    settle(&time);
-    press(&ui, Key::Escape);
-    settle(&time);
-    assert!(ui.get_dialog_open());
-    // Back in the countries, it follows the five as a sixth row: End,
-    // then Enter clears it
-    press(&ui, Key::Backtab);
-    settle(&time);
-    press(&ui, Key::End);
-    settle(&time);
-    press(&ui, Key::Return);
-    settle(&time);
-    assert_eq!(last("no country again"), picked("", "", "popular"));
-
-    // All countries, then the genres: the second is Jazz
-    press_times(&ui, &time, Key::Tab, 2);
+    assert_eq!(last("a country from the list"), picked("PT", ""));
+    assert_eq!(count(), 4);
+    // The section stays open, the text selected: what is typed next
+    // replaces it
+    type_text(&ui, &time, "germ");
+    assert_eq!(ui.get_filter_entries_text(), "germ");
+    // Down into the list, Enter: picked at once
     press(&ui, Key::DownArrow);
     settle(&time);
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(last("a genre"), picked("", "jazz", "popular"));
+    assert_eq!(last("a country from the rows"), picked("DE", ""));
+    assert_eq!(count(), 5);
+    // Again on the one in force: nothing to do
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(count(), 5);
+    // A letter in the rows goes to the find box
+    type_text(&ui, &time, "a");
+    assert_eq!(ui.get_filter_entries_text(), "germa");
+    // Esc clears the text, a second Esc closes the section
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert_eq!(ui.get_filter_entries_text(), "");
+    assert!(ui.get_dialog_open());
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(ui.get_dialog_open());
+    // The Country head has the focus: Enter opens the section again, on
+    // an empty find box
+    press(&ui, Key::Return);
+    settle(&time);
+    type_text(&ui, &time, "fr");
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("France"), picked("FR", ""));
+    press_times(&ui, &time, Key::Escape, 2);
 
-    // All genres, then the results, then Close
+    // Closed again. The Country head, its picks, More countries, then the
+    // Genre head: Enter opens it; Down from the find box is Any genre, then
+    // Classical (most stations first)
     press_times(&ui, &time, Key::Tab, 3);
     press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(ui.get_filter_kind(), "genre");
+    press_times(&ui, &time, Key::DownArrow, 2);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(last("a genre"), picked("FR", "classical"));
+
+    // Back to the Country head (closed to one line above): Enter opens
+    // Country and closes Genre. Esc closes Country, and Esc on its head
+    // closes the dialog.
+    // (from the rows: the find box, the Genre head, the Country head)
+    press_times(&ui, &time, Key::Backtab, 3);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(ui.get_filter_kind(), "country");
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(ui.get_dialog_open());
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn a_chip_removed_by_keyboard_hands_the_focus_on() {
+    let (ui, time) = open_sized("search-filtered", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    // From the search field: its ✕, Search, the country chip's ✕
+    press_times(&ui, &time, Key::Tab, 3);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(
+        *searched.borrow(),
+        [["jazz", "", "jazz", "popular"].map(String::from)]
+    );
+    // The genre chip's ✕ has the focus now: Space removes it too
+    press(&ui, Key::Space);
+    settle(&time);
+    assert_eq!(searched.borrow().len(), 2);
+    assert_eq!(searched.borrow()[1][2], "");
+    // The last chip went: the search field has the focus, Esc closes
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn a_section_left_open_is_closed_by_a_narrower_window() {
+    let (ui, time) = open_sized("search-filtered", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    // From the search field: its ✕, Search, the two chips, Clear All, the
+    // three orders, then the Country head: open it and type
+    press_times(&ui, &time, Key::Tab, 9);
+    press(&ui, Key::Return);
+    settle(&time);
+    type_text(&ui, &time, "uni");
+    assert_eq!(ui.get_filter_entries_text(), "uni");
+
+    // The window narrows: the filters stay, the find text goes, and the
+    // search field has the focus (Enter there searches nothing new)
+    ui.window().set_size(LogicalSize::new(800.0, 600.0));
+    settle(&time);
+    assert_eq!(ui.get_filter_entries_text(), "");
+    assert_eq!(
+        (ui.get_browse_country(), ui.get_browse_genre()),
+        ("GB".into(), "jazz".into())
+    );
+    // Wide again: both sections closed. Tab nine times lands on the Country
+    // head again, and once more on the countries (not a find box, which
+    // an open section would have there): Down, Enter picks Germany
+    ui.window().set_size(LogicalSize::new(1200.0, 800.0));
+    settle(&time);
+    assert!(searched.borrow().is_empty(), "nothing new to search");
+    press_times(&ui, &time, Key::Tab, 10);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(
+        searched.borrow().last().map(|asked| asked[1].clone()),
+        Some("DE".into())
+    );
+    assert_eq!(searched.borrow().len(), 1, "one list for the pick");
+    press(&ui, Key::Escape);
     settle(&time);
     assert!(!ui.get_dialog_open());
 }
@@ -883,26 +988,124 @@ fn finger_sizes_keep_the_pills_in_a_wide_window() {
     assert_eq!(searched.borrow().len(), 1);
 }
 
+/// Click down the panel from `y`, 10 px at a time, until a search is asked
+/// for (or the panel's foot is passed); the `y` that did it
+fn click_down_until_a_search(ui: &App, time: &Cell<Duration>, searched: &Asked, mut y: f32) -> f32 {
+    let button = slint::platform::PointerEventButton::Left;
+    let before = searched.borrow().len();
+    while searched.borrow().len() == before && y < 700.0 {
+        click_at(ui, time, button, y);
+        y += 10.0;
+    }
+    y - 10.0
+}
+
+fn click_at(ui: &App, time: &Cell<Duration>, button: slint::platform::PointerEventButton, y: f32) {
+    let position = slint::LogicalPosition::new(180.0, y);
+    let window = ui.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle(time);
+}
+
+/// Where the Country head of the side panel is, found by clicking down
+/// the panel until one opens the section; that click closes it again
+fn country_head_y(ui: &App, time: &Cell<Duration>) -> f32 {
+    let button = slint::platform::PointerEventButton::Left;
+    let mut y = 150.0;
+    while ui.get_filter_kind() != "country" {
+        assert!(y < 400.0, "a head under the field");
+        click_at(ui, time, button, y);
+        y += 4.0;
+    }
+    y -= 4.0;
+    click_at(ui, time, button, y);
+    y
+}
+
 #[test]
 fn a_click_on_a_pick_in_the_side_panel_sets_the_filter() {
     let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
     let searched = all_searches(&ui);
-    // Down the panel's first rows, under its Country heading, until a
-    // click lands on a country
-    let button = slint::platform::PointerEventButton::Left;
-    let mut y = 170.0;
-    while searched.borrow().is_empty() && y < 300.0 {
-        let position = slint::LogicalPosition::new(180.0, y);
-        let window = ui.window();
-        window.dispatch_event(WindowEvent::PointerMoved { position });
-        window.dispatch_event(WindowEvent::PointerPressed { position, button });
-        window.dispatch_event(WindowEvent::PointerReleased { position, button });
-        settle(&time);
-        y += 10.0;
-    }
+    // Under the Country head (32 px), until a click lands on a country
+    let head = country_head_y(&ui, &time);
+    assert!(searched.borrow().is_empty(), "the head searches nothing");
+    click_down_until_a_search(&ui, &time, &searched, head + 30.0);
     assert!(ui.get_dialog_open(), "the clicks were inside the dialog");
     let asked = searched.borrow().first().cloned().expect("a pick");
     assert_eq!(asked[0], "jazz");
     assert_ne!(asked[1], "", "a country is set");
     assert_eq!(asked[2], "");
+}
+
+#[test]
+fn a_click_in_an_open_section_filters_at_once_and_leaves_it_open() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    let button = slint::platform::PointerEventButton::Left;
+    let head = country_head_y(&ui, &time);
+    // Genre opens (as the snapshot tool opens it). Country closes to its
+    // head above it; under the two heads come the find box and Any genre.
+    ui.set_snapshot_overlay("more-genre".into());
+    settle(&time);
+    assert_eq!(ui.get_filter_kind(), "genre");
+    assert!(searched.borrow().is_empty(), "opening searches nothing");
+    // Clicks down the open list, past Any genre (in force: a click on it
+    // does nothing), until one sets a genre: one new list
+    let y = click_down_until_a_search(&ui, &time, &searched, head + 120.0);
+    assert_eq!(searched.borrow().len(), 1, "one new list");
+    let genre = searched.borrow()[0][2].clone();
+    assert_ne!(genre, "", "a genre is set");
+    assert_eq!(searched.borrow()[0][1], "", "no country");
+    // The section is still open and its rows where they were: the same
+    // row again is the one in force, so nothing more is asked for (a double
+    // click is harmless); the next row down picks another genre
+    click_at(&ui, &time, button, y);
+    assert_eq!(searched.borrow().len(), 1);
+    click_at(&ui, &time, button, y + 28.0);
+    assert_eq!(searched.borrow().len(), 2);
+    assert_ne!(searched.borrow()[1][2], genre);
+    assert_eq!(ui.get_filter_kind(), "genre");
+}
+
+#[test]
+fn a_section_closed_by_a_click_on_its_head_leaves_the_focus_there() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    // Opened by a click (the find box takes the focus), closed by another
+    country_head_y(&ui, &time);
+    // The head has the focus: Enter opens the section again, and what is
+    // typed goes to its find box
+    press(&ui, Key::Return);
+    settle(&time);
+    type_text(&ui, &time, "fr");
+    assert_eq!(ui.get_filter_entries_text(), "fr");
+    // Esc clears it, Esc closes the section, Esc on the head closes the
+    // dialog
+    press_times(&ui, &time, Key::Escape, 2);
+    assert!(ui.get_dialog_open());
+    press(&ui, Key::Escape);
+    settle(&time);
+    assert!(!ui.get_dialog_open());
+}
+
+#[test]
+fn down_from_the_search_field_goes_into_the_results_in_a_wide_window() {
+    let (ui, time) = open_sized("search-filtered", 1200.0, 800.0, false);
+    let played = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_play_station({
+        let played = played.clone();
+        move |station| played.borrow_mut().push(station.name.to_string())
+    });
+    // Past the chips, Clear All, the orders and the panel: Down from the
+    // field is the first result, Down again the second
+    press_times(&ui, &time, Key::DownArrow, 2);
+    press(&ui, Key::Return);
+    settle(&time);
+    assert_eq!(played.borrow().len(), 1);
+    let second = ui
+        .get_search_results()
+        .row_data(1)
+        .expect("a second result");
+    assert_eq!(played.borrow()[0], second.name.as_str());
 }

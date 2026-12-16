@@ -1983,14 +1983,19 @@ fn top_entries(all: &[FilterEntry]) -> Vec<FilterEntry> {
 /// False while they are not.
 pub(crate) fn show_top_filters(ui: &App) -> bool {
     let top = ALL_FILTER_ENTRIES.with_borrow(|all| {
+        let (countries, genres) = (all.get("country")?, all.get("genre")?);
         Some((
-            top_entries(all.get("country")?),
-            top_entries(all.get("genre")?),
+            top_entries(countries),
+            top_entries(genres),
+            countries.len(),
+            genres.len(),
         ))
     });
-    let Some((countries, genres)) = top else {
+    let Some((countries, genres, country_total, genre_total)) = top else {
         return false;
     };
+    ui.set_top_country_total(i32::try_from(country_total).unwrap_or(i32::MAX));
+    ui.set_top_genre_total(i32::try_from(genre_total).unwrap_or(i32::MAX));
     ui.set_top_countries(ModelRc::from(std::rc::Rc::new(VecModel::from(countries))));
     ui.set_top_genres(ModelRc::from(std::rc::Rc::new(VecModel::from(genres))));
     ui.set_top_filters_error(Default::default());

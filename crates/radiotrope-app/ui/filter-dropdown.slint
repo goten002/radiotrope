@@ -146,6 +146,8 @@ export component FilterListBody inherits FocusScope {
     in property <string> plural;
     // The list's name for screen readers: "Countries"
     in property <string> list-label;
+    // What the empty text box says
+    in property <string> placeholder: "Type to filter";
     // The code of the entry in force (empty: none)
     in property <string> selected-code;
     // Rows have a flag slot
@@ -158,7 +160,7 @@ export component FilterListBody inherits FocusScope {
     in property <length> row-height: Theme.control-button;
     // The text box
     in property <length> box-height: Theme.control-field;
-    // Room around the text box and the list, and between them
+    // Room around the text box and the list
     in property <length> inset: Theme.space-6;
     // The most rows the list shows (the popup's rule); 0: as many as fit
     in property <int> max-rows: 0;
@@ -166,6 +168,9 @@ export component FilterListBody inherits FocusScope {
     in property <bool> focus-on-open: true;
     // On the panel's `surface` (see FilterRow's `pick`)
     in property <bool> on-surface: false;
+    // A pick leaves the list open (the side panel): after Enter picks, the
+    // text stays, selected, so the next text typed replaces it
+    in property <bool> stays-open: false;
     // A letter typed in the rows goes to the text box (type-to-find)
     in property <bool> type-to-find: false;
     // Finger-sized: a tap on the text box asks for the on-screen keyboard
@@ -239,12 +244,12 @@ export component FilterListBody inherits FocusScope {
 
     VerticalLayout {
         padding: root.inset;
-        spacing: root.inset;
+        spacing: Theme.space-6;
 
         filter-input := StyledLineEdit {
             height: root.box-height;
             label: "Filter \{root.plural}";
-            placeholder-text: "Type to filter";
+            placeholder-text: root.placeholder;
             clearable: true;
             tap-to-type: root.touch;
             tapped => { root.tapped(); }
@@ -259,6 +264,9 @@ export component FilterListBody inherits FocusScope {
             accepted(text) => {
                 if root.first-match {
                     root.picked(root.entries[0]);
+                    if root.stays-open {
+                        self.select-all();
+                    }
                 }
             }
             // Each key typed on the on-screen keyboard: the caret goes
@@ -441,9 +449,7 @@ export component FilterListBody inherits FocusScope {
 // Space, an arrow or a click opens the list under it. `compact` makes it a
 // pill as wide as its text, for a row of filters: tinted while a filter is
 // set. `touch` makes the field, its ✕ and the list's rows finger-sized.
-// `as-row` makes it the last row of a short list of picks (FilterPicks): it
-// says `row-label` ("All countries") and opens the whole list. In the list, typing
-// narrows it and Enter picks the first match; Down goes into the rows (the
+// In the list (a FilterListBody), typing narrows it and Enter picks the first match; Down goes into the rows (the
 // arrows, Page Up / Page Down, Home / End, then Enter or Space); Esc or a
 // click elsewhere closes the list and changes nothing.
 //
@@ -483,10 +489,6 @@ export component FilterDropdown inherits Rectangle {
     in property <bool> touch: false;
     // Open the list with the on-screen keyboard up (the snapshot tool)
     in property <bool> show-keyboard;
-    // A plain row that opens the whole list, under a short list of picks:
-    // it shows `row-label`, and the picks above it show the choice
-    in property <bool> as-row: false;
-    in property <string> row-label;
     // The field or its ✕ has the keyboard focus
     out property <bool> has-focus: keys.has-focus || root.clear-focused;
     property <bool> clear-focused;
@@ -558,7 +560,7 @@ export component FilterDropdown inherits Rectangle {
         root.picked(entry);
     }
 
-    height: root.touch ? Theme.control-touch : root.as-row ? Theme.row-menu
+    height: root.touch ? Theme.control-touch
         : root.compact ? Theme.control-pill : Theme.control-field;
     // A pill is as wide as its text and never cut short (its row scrolls
     // sideways instead); a field shares its row's width
@@ -571,8 +573,8 @@ export component FilterDropdown inherits Rectangle {
         : root.compact && root.active
             ? (touch.has-hover || root.open ? Theme.accent-tint-strong : Theme.accent-tint)
         : touch.has-hover || root.open ? Theme.hover-bg
-        : root.as-row ? transparent : Theme.elevated;
-    border-width: root.as-row ? 0px : 1px;
+        : Theme.elevated;
+    border-width: 1px;
     border-color: root.active ? Theme.accent-graphic : Theme.field-border;
     animate background, border-color { duration: Theme.fast; }
     forward-focus: keys;
@@ -607,13 +609,12 @@ export component FilterDropdown inherits Rectangle {
     }
 
     field-row := HorizontalLayout {
-        padding-left: root.as-row ? Theme.space-8 : root.compact ? Theme.space-12 : 10px;
-        padding-right: root.as-row ? Theme.space-8
-            : !root.active ? (root.compact ? Theme.space-12 : 10px)
+        padding-left: root.compact ? Theme.space-12 : 10px;
+        padding-right: !root.active ? (root.compact ? Theme.space-12 : 10px)
             : root.compact ? Theme.space-8 : Theme.space-6;
         spacing: Theme.space-6;
 
-        if root.active && !root.as-row && root.flag.width > 0: VerticalLayout {
+        if root.active && root.flag.width > 0: VerticalLayout {
             alignment: center;
 
             Image {
@@ -627,8 +628,8 @@ export component FilterDropdown inherits Rectangle {
         }
 
         Text {
-            text: root.as-row ? root.row-label : root.active ? root.value : root.any-label;
-            color: root.active && !root.as-row ? Theme.text-primary : Theme.text-secondary;
+            text: root.active ? root.value : root.any-label;
+            color: root.active ? Theme.text-primary : Theme.text-secondary;
             font-size: Theme.font-base;
             vertical-alignment: center;
             horizontal-stretch: 1;
@@ -638,7 +639,7 @@ export component FilterDropdown inherits Rectangle {
 
         // Clear the filter. The circle is what shows; with `touch` the
         // target around it is as tall as the field.
-        if root.active && !root.as-row: Rectangle {
+        if root.active: Rectangle {
             width: root.touch ? 36px : 24px;
             accessible-role: button;
             accessible-label: "Clear \{root.value}";

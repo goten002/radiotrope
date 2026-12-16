@@ -147,6 +147,9 @@ impl Shot {
             "schedule" => !matches!(self.state, "" | "empty" | "remove" | "last-result"),
             // Esc first leaves an address edited in place
             "edit-favorite" => matches!(self.state, "edit-stream" | "stream-taken"),
+            // An open section of the side panel with text in its find box:
+            // Esc clears the text, then closes the section
+            "search" => self.state == "more-country",
             _ => false,
         };
         1 + usize::from(dropdown) + usize::from(nested)
@@ -623,19 +626,19 @@ const SHOTS: &[Shot] = &[
         "search-results-wide",
         "search",
         "results",
-        "Station results in a 1920 x 1080 window: the dialog grows to 1080 x 960, with the side panel (Country, Genre, Sort by) beside the results. No filter set.",
+        "Station results in a 1920 x 1080 window: the dialog grows to 1080 x 960. The search field, the count and the order (one click) across the top; the side panel's Country and Genre, both closed (their five biggest and More…), beside the results. No filter set.",
     ),
     Shot::new(
         "search-popular-wide",
         "search",
         "popular",
-        "The side panel with no name typed: Sort by offers two orders.",
+        "No name typed: Most played is greyed in the order picker.",
     ),
     Shot::new(
         "search-filtered-wide",
         "search",
         "filtered",
-        "The side panel with a country and a genre set from its picks: both ticked, Reset Filters beside the first heading.",
+        "A country and a genre set from the panel's picks: both ticked there, both chips with a ✕ and Clear All on top, each section's head says its filter.",
     ),
     Shot::new(
         "search-filtered-other-wide",
@@ -647,19 +650,19 @@ const SHOTS: &[Shot] = &[
         "search-sorted-wide",
         "search",
         "sorted",
-        "The side panel with the order changed to Name, A to Z.",
+        "The order changed to A to Z in the picker on top.",
     ),
     Shot::new(
         "search-side-keys-wide",
         "search",
         "side-keys",
-        "The side panel with the keyboard: Tab to the countries, Down to the second.",
+        "The side panel with the keyboard: Tab past the orders and the Country head to the countries, Down to the second.",
     ),
     Shot::new(
         "search-side-loading-wide",
         "search",
         "side-loading",
-        "The side panel while its picks load: one quiet line in each section, All countries and All genres ready.",
+        "The side panel while its picks load: one quiet line in each section, More countries and More genres ready.",
     ),
     Shot::new(
         "search-side-error-wide",
@@ -671,7 +674,7 @@ const SHOTS: &[Shot] = &[
         "search-more-country-wide",
         "search",
         "more-country",
-        "All countries opened from the side panel: the whole list, narrowed by typing.",
+        "Country opened in place (More countries), \"uni\" typed in its find box: the list narrows; Genre closes to its head at the bottom of the panel.",
     ),
     Shot::new(
         "search-results-w1100",
@@ -707,7 +710,37 @@ const SHOTS: &[Shot] = &[
         "search-more-genre-w1100",
         "search",
         "more-genre",
-        "1100 x 720 with All genres open, low in the panel.",
+        "1100 x 720 with Genre open: Country closed to its head above it, the find box with the focus, Any and the whole list (most stations first).",
+    ),
+    Shot::new(
+        "search-more-country-w1100",
+        "search",
+        "more-country-list",
+        "1100 x 720, a country and a genre set, Country open: the country in force ticked in its place, the Genre head says Jazz.",
+    ),
+    Shot::new(
+        "search-more-loading-wide",
+        "search",
+        "more-loading",
+        "Country opened while the whole list is still loading.",
+    ),
+    Shot::new(
+        "search-more-error-wide",
+        "search",
+        "more-error",
+        "Country opened when the whole list could not be loaded: the reason and Try Again.",
+    ),
+    Shot::new(
+        "search-filtered-other-h480",
+        "search",
+        "filtered-other",
+        "The shortest wide window, 1100 x 480: both sections closed, the panel scrolls as a whole.",
+    ),
+    Shot::new(
+        "search-more-country-h480",
+        "search",
+        "more-country-list",
+        "1100 x 480 with Country open: the panel doesn't scroll, the list does (about six rows).",
     ),
     Shot::new(
         "search-streams",
@@ -1502,6 +1535,8 @@ fn stage<W: Canvas>(
         Size::Default if shot.name.ends_with("-wide") => Size::Exact(1920.0, 1080.0),
         // The narrowest window with Search Stations' side panel
         Size::Default if shot.name.ends_with("-w1100") => Size::Exact(1100.0, 720.0),
+        // The same at the shortest window there is
+        Size::Default if shot.name.ends_with("-h480") => Size::Exact(1100.0, 480.0),
         // The kiosk's screen
         Size::Default if shot.name.ends_with("-touch") => Size::Exact(800.0, 480.0),
         size => size,
@@ -1584,9 +1619,11 @@ fn after_open(ui: &App, shot: &Shot) {
                 slint::platform::update_timers_and_animations();
             }
         }
-        // From the search field: its ✕, Search, then the panel's countries
+        // From the search field: its ✕, Search, the three orders, the
+        // Country head, then its countries
         ("search", "side-keys") => {
-            for key in [Key::Tab, Key::Tab, Key::Tab, Key::DownArrow, Key::DownArrow] {
+            let tabs = [Key::Tab; 7];
+            for key in tabs.into_iter().chain([Key::DownArrow, Key::DownArrow]) {
                 press(ui, key);
                 slint::platform::update_timers_and_animations();
             }
@@ -1644,8 +1681,13 @@ fn after_open(ui: &App, shot: &Shot) {
     if shot.screen == "search" && shot.state.starts_with("filter-") {
         use_filter_list(ui, shot.state);
     }
-    if shot.screen == "search" && shot.state == "more-country" {
-        use_filter_list(ui, "filter-country");
+    if shot.screen == "search" {
+        match shot.state {
+            "more-country" => use_filter_list(ui, "filter-country"),
+            "more-loading" => use_filter_list(ui, "filter-loading"),
+            "more-error" => use_filter_list(ui, "filter-error"),
+            _ => {}
+        }
     }
 }
 
@@ -2184,7 +2226,12 @@ fn configure(ui: &App, shot: &Shot) {
         "search" => {
             if matches!(
                 shot.state,
-                "filtered" | "filtered-empty" | "next-loading" | "next-error" | "reloading"
+                "filtered"
+                    | "filtered-empty"
+                    | "next-loading"
+                    | "next-error"
+                    | "reloading"
+                    | "more-country-list"
             ) {
                 ui.set_snapshot_country_flag(flag_image(Some("GB"), None));
             }

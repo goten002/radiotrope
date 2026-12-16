@@ -1877,6 +1877,75 @@ fn a_key_in_the_search_field_draws_the_field_only_on_the_desktop() {
     keys_draw("search-results");
 }
 
+/// The side panel of a wide window draws itself and nothing else: a
+/// section opening (no animation, the results not touched), each key in
+/// its find box, and the frames after them (the caret at most). Drawing
+/// only what changed, as the software renderer does.
+#[test]
+fn the_side_panel_draws_only_itself() {
+    let mut search = Search::open("search-results-wide", Options::default(), true);
+    search.search("");
+    // The panel asked before the window was wired to the directory
+    search.ui.invoke_load_top_filters();
+    search.frames_until("the panel's picks", |ui| {
+        ui.get_top_countries().row_count() > 0
+    });
+    search.logos_shown();
+    for _ in 0..80 {
+        search.frame();
+    }
+    // The panel is 248 px wide; the results beside it are 776
+    let in_panel = |drawn: &Drawn| drawn.width <= 260;
+
+    // To the Country head: the field's ✕, Search, the three orders
+    for _ in 0..6 {
+        press(&search.ui, Key::Tab);
+        search.frame();
+    }
+    for _ in 0..20 {
+        search.frame();
+    }
+    // Enter opens it, filled from the lists kept: one frame draws it
+    press(&search.ui, Key::Return);
+    search.frames_until("the whole list", |ui| {
+        !ui.get_filter_entries_loading() && ui.get_filter_entries().row_count() > 0
+    });
+    let opened = search.drawn.expect("the section opening draws");
+    assert!(in_panel(&opened), "the section opening drew {opened:?}");
+    let mut after = Vec::new();
+    for _ in 0..30 {
+        search.frame();
+        after.extend(search.drawn);
+    }
+    assert!(
+        after.iter().all(|drawn| drawn.height <= 40),
+        "after the section opened (the caret at most): {after:?}"
+    );
+
+    // Each key narrows the list: the panel again, not the results
+    let mut keys = Vec::new();
+    for c in "uni".chars() {
+        type_text(&search.ui, &c.to_string());
+        search.frame();
+        keys.extend(search.drawn);
+        for _ in 0..3 {
+            search.frame();
+            keys.extend(search.drawn);
+        }
+    }
+    eprintln!("side panel: opening drew {opened:?}; the keys drew {keys:?}");
+    assert!(!keys.is_empty(), "the keys drew something");
+    assert!(keys.iter().all(in_panel), "the keys drew {keys:?}");
+    assert_eq!(search.ui.get_filter_entries_text(), "uni");
+    // Esc clears the find box, then closes the section, then the dialog
+    for _ in 0..2 {
+        press(&search.ui, Key::Escape);
+        search.frame();
+    }
+    assert!(search.ui.get_dialog_open());
+    search.close();
+}
+
 /// A search for jazz in the United Kingdom, two pages, scrolled down
 fn jazz_in_gb_scrolled(search: &mut Search) -> f32 {
     search.ui.set_browse_query("jazz".into());

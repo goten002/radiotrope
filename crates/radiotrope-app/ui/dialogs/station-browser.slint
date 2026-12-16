@@ -1,9 +1,9 @@
 import { DesktopShortcuts, ShortcutAction } from "../shortcuts.slint";
 import { Theme, Defaults } from "../defaults.slint";
-import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, SectionHeader, Picker, PickerChoice } from "../components.slint";
+import { DialogShell, Dropdown, Icon, IconButton, ButtonKeys, FocusRing, Motion, PopupCard, StatusPanel, ChipVariant, ChoiceRow, Picker, PickerChoice } from "../components.slint";
 import { StationState, StationRowSurface, StationLogo, StationStateMark } from "../station-row.slint";
 import { KeyListCursor } from "../key-list.slint";
-import { FilterDropdown, FilterEntry, FilterPicks } from "../filter-dropdown.slint";
+import { FilterDropdown, FilterEntry, FilterPicks, FilterListBody } from "../filter-dropdown.slint";
 import { RecordingGuard, StationStream } from "../favorites.slint";
 import { StyledLineEdit } from "../styled-line-edit.slint";
 import { AccentButton, SecondaryButton } from "../buttons.slint";
@@ -478,6 +478,159 @@ component FilterChip inherits Rectangle {
     }
 }
 
+// The head of a section of the side panel (Country, Genre): a button as
+// wide as the panel that opens the section in place, or closes it. It says
+// the filter in force beside its name in every state ("COUNTRY United
+// Kingdom"); the arrow points down while the section is open, right while
+// it is closed.
+component SideHeader inherits Rectangle {
+    // "COUNTRY"
+    in property <string> title;
+    // "Country", for screen readers
+    in property <string> name;
+    // The filter in force (empty: none)
+    in property <string> value;
+    in property <bool> open;
+    out property <bool> has-focus: keys.has-focus;
+    callback toggled();
+
+    public function focus-header() {
+        keys.focus();
+    }
+
+    height: 32px;
+    border-radius: Theme.radius-sm;
+    // The open section's tint comes and goes at once (the switch is
+    // instant); only what the pointer does fades, over it
+    background: root.open ? Theme.hover-bg : transparent;
+
+    Rectangle {
+        border-radius: root.border-radius;
+        background: touch.pressed ? Theme.pressed-bg
+            : touch.has-hover && !root.open ? Theme.hover-bg : transparent;
+        animate background { duration: Theme.fast; }
+    }
+
+    accessible-role: button;
+    accessible-label: root.value != "" ? "\{root.name}, \{root.value}" : root.name;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.toggled(); }
+    accessible-action-expand => { root.toggled(); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+
+    keys := ButtonKeys {
+        activated => { root.toggled(); }
+    }
+
+    // Inside its own edge: the panel cuts off what is outside it
+    if keys.has-focus: FocusRing {
+        radius: root.border-radius;
+        offset: 0px;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-8;
+        padding-right: Theme.space-8;
+        spacing: Theme.space-8;
+
+        Text {
+            text: root.title;
+            color: Theme.accent-text;
+            font-size: Theme.font-xs;
+            font-weight: Theme.weight-semibold;
+            letter-spacing: 1px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.value;
+            color: Theme.text-primary;
+            font-size: Theme.font-sm;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Icon {
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                source: root.open ? @image-url("../icons/chevron-down.svg")
+                    : @image-url("../icons/chevron-right.svg");
+                colorize: Theme.text-secondary;
+            }
+        }
+    }
+}
+
+// The last row of a closed section: "More countries (119)", which opens
+// the section with the whole list
+component SideMoreRow inherits Rectangle {
+    in property <string> label;
+    out property <bool> has-focus: keys.has-focus;
+    callback clicked();
+
+    height: Theme.row-menu;
+    border-radius: Theme.radius-sm;
+    background: touch.pressed ? Theme.pressed-bg : touch.has-hover ? Theme.hover-bg : transparent;
+    animate background { duration: Theme.fast; }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    keys := ButtonKeys {
+        activated => { root.clicked(); }
+    }
+
+    if keys.has-focus: FocusRing {
+        radius: root.border-radius;
+        offset: 0px;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-8;
+        padding-right: Theme.space-8;
+        spacing: Theme.space-8;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: Theme.accent-text;
+            font-size: Theme.font-base;
+            font-weight: Theme.weight-semibold;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            Icon {
+                width: Theme.icon-sm;
+                height: Theme.icon-sm;
+                source: @image-url("../icons/chevron-down.svg");
+                colorize: Theme.accent-text;
+            }
+        }
+    }
+}
+
 // A section of the side panel while its picks are loading, or after they
 // could not be loaded: one quiet line, and Try Again after a failure. As
 // tall as the picks it stands for, so the panel keeps its shape.
@@ -591,6 +744,8 @@ export component StationBrowserDialog inherits Rectangle {
     // How far the panel pushes the search field and the results aside
     property <length> side-inset: root.wide ? Defaults.station-browser-panel-width + Theme.space-16 : 0px;
     changed wide => {
+        // An open section of the panel is not kept for the next time
+        root.close-section();
         // The pills or the panel went away, maybe with the focus: the
         // search field takes it, so Esc still closes the dialog. The
         // results keep it.
@@ -605,6 +760,27 @@ export component StationBrowserDialog inherits Rectangle {
     in-out property <[FilterEntry]> top-genres: [];
     in-out property <bool> top-loading: false;
     in-out property <string> top-error: "";
+    // How many the whole lists have (0: not known yet)
+    in-out property <int> country-total;
+    in-out property <int> genre-total;
+    // The panel's open section: "country", "genre", or "" (both closed).
+    // One at a time: the filters' lists share one model (filter-entries).
+    // Not kept between openings of the dialog.
+    property <string> open-section: "";
+
+    // Open a section of the panel in place, with the whole list and its
+    // text box (which takes the focus); the other one closes to its head
+    function show-section(kind: string) {
+        if root.open-section != kind {
+            root.open-section = kind;
+            root.open-filter(kind);
+        }
+    }
+
+    function close-section() {
+        root.open-section = "";
+        root.filter-text = "";
+    }
     // The panel shows, or Try Again in it: fill the picks
     callback load-top-filters();
     // The orders as the panel's picks, and the one in force
@@ -795,6 +971,7 @@ export component StationBrowserDialog inherits Rectangle {
             root.opened();
         }
         if !self.show-dialog {
+            root.close-section();
             root.keyboard-open = false;
             root.streams-row = -1;
             root.picked = "";
@@ -991,7 +1168,7 @@ export component StationBrowserDialog inherits Rectangle {
     public function stage(detail: string) {
         root.search-query = detail == "empty" ? "no such station" : detail == "popular" ? "" : "jazz";
         if detail == "filtered" || detail == "filtered-empty" || detail == "next-loading"
-            || detail == "next-error" || detail == "reloading" {
+            || detail == "next-error" || detail == "reloading" || detail == "more-country-list" {
             root.country-code = "GB";
             root.country-name = "United Kingdom";
             root.genre-code = "jazz";
@@ -1523,184 +1700,268 @@ export component StationBrowserDialog inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
 
-            // Country and Genre: the five with the most stations to pick
-            // from with one click (again clears it), and a row that opens
-            // the whole list. Sort by: the orders. In a window too short
-            // for them all, they scroll; the count stays at the foot.
+            // Country and Genre. A closed section has the five with the
+            // most stations to pick from with one click (again clears it),
+            // and "More countries (119)". One section at a time opens in
+            // place: its head, a text box with the focus, Any and the whole
+            // list with its own scroll bar, filling the panel; the other
+            // closes to its head, which says its filter. A pick takes
+            // effect at once and leaves the section open. Never two scroll
+            // bars: in a window too short for both closed sections the
+            // panel scrolls; an open one doesn't, its list does.
             if root.wide: Rectangle {
                 x: 0;
                 width: Defaults.station-browser-panel-width;
                 border-radius: Theme.radius-sm;
                 background: Theme.surface;
                 clip: true;
-                init => { root.load-top-filters(); }
+                init => {
+                    root.load-top-filters();
+                    self.show-overlay();
+                }
+                // The snapshot tool opens a section
+                property <string> overlay: root.snapshot-overlay;
+                changed overlay => { self.show-overlay(); }
 
-                VerticalLayout {
-                    padding: Theme.space-8;
-                    padding-top: Theme.space-4;
-                    spacing: Theme.space-4;
+                function show-overlay() {
+                    if root.snapshot-overlay == "more-country" || root.snapshot-overlay == "more-country-list"
+                        || root.snapshot-overlay == "more-loading" || root.snapshot-overlay == "more-error" {
+                        root.show-section("country");
+                    } else if root.snapshot-overlay == "more-genre" {
+                        root.show-section("genre");
+                    }
+                }
 
-                    Rectangle {
-                        vertical-stretch: 1;
-                        clip: true;
+                side-flick := Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: root.open-section != "" ? self.height : side-list.preferred-height;
+                    // A section opened or closed: the panel starts at its
+                    // top again
+                    property <string> section: root.open-section;
+                    changed section => { self.content-y = 0; }
 
-                        side-flick := Flickable {
-                            content-width: self.width;
-                            content-height: side-list.preferred-height;
+                    // Scroll just far enough to show a row
+                    function reveal(y: length, height: length) {
+                        let shown = -self.content-y;
+                        let target = y < shown ? y
+                            : y + height > shown + self.height ? y + height - self.height
+                            : shown;
+                        self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                    }
 
-                            // Scroll just far enough to show a row
-                            function reveal(y: length, height: length) {
-                                let shown = -self.content-y;
-                                let target = y < shown ? y
-                                    : y + height > shown + self.height ? y + height - self.height
-                                    : shown;
-                                self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
-                            }
+                    side-list := VerticalLayout {
+                        width: side-flick.width;
+                        height: side-flick.content-height;
+                        padding: Theme.space-8;
+                        padding-top: Theme.space-4;
+                        spacing: Theme.space-2;
 
-                            side-list := VerticalLayout {
-                                width: side-flick.width;
-                                height: self.preferred-height;
-                                alignment: start;
-                                spacing: Theme.space-2;
-
-                                HorizontalLayout {
-                                    padding-left: Theme.space-8;
-
-                                    SectionHeader {
-                                        title: "COUNTRY";
-                                    }
-                                }
-
-                                FilterPicks {
-                                    label: "Country";
-                                    entries: root.top-countries;
-                                    has-extra: root.country-code != ""
-                                        && !root.in-top(root.top-countries, root.country-code);
-                                    extra: {
-                                        name: root.country-name,
-                                        code: root.country-code,
-                                        flag: root.country-flag,
-                                    };
-                                    selected-code: root.country-code;
-                                    show-flags: true;
-                                    picked(entry) => { root.toggle-country(entry); }
-                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
-                                    emptied => { search-input.focus-input(); }
-                                }
-
-                                if root.top-countries.length == 0
-                                    && (root.top-loading || root.top-error != ""): PicksStatus {
-                                    plural: "countries";
-                                    failed: !root.top-loading;
-                                    retry => {
-                                        // Try Again goes away while it
-                                        // loads: keep the focus in the dialog
-                                        search-input.focus-input();
-                                        root.load-top-filters();
-                                    }
-                                }
-
-                                FilterDropdown {
-                                    as-row: true;
-                                    row-label: "All countries";
-                                    name: "Country";
-                                    any-label: "Any country";
-                                    plural: "countries";
-                                    list-label: "Countries";
-                                    value: root.country-name;
-                                    selected-code: root.country-code;
-                                    show-flags: true;
-                                    entries: root.filter-entries;
-                                    loading: root.filter-loading;
-                                    error: root.filter-error;
-                                    filter-text <=> root.filter-text;
-                                    popup-bounds: shell.popup-bounds;
-                                    show-popup: root.snapshot-overlay == "more-country";
-                                    changed has-focus => {
-                                        if self.has-focus {
-                                            side-flick.reveal(self.y, self.height);
-                                        }
-                                    }
-                                    opening => { root.open-filter("country"); }
-                                    filter-entries(text) => { root.filter-filter-entries(text); }
-                                    retry => { root.load-filter-entries("country"); }
-                                    picked(entry) => {
-                                        root.country-name = entry.name;
-                                        root.country-code = entry.code;
-                                        root.country-flag = entry.flag;
-                                        root.run-search();
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    padding-left: Theme.space-8;
-
-                                    SectionHeader {
-                                        title: "GENRE";
-                                    }
-                                }
-
-                                FilterPicks {
-                                    label: "Genre";
-                                    entries: root.top-genres;
-                                    has-extra: root.genre-code != ""
-                                        && !root.in-top(root.top-genres, root.genre-code);
-                                    extra: { name: root.genre-name, code: root.genre-code };
-                                    selected-code: root.genre-code;
-                                    picked(entry) => { root.toggle-genre(entry); }
-                                    moved(y, height) => { side-flick.reveal(self.y + y, height); }
-                                    emptied => { search-input.focus-input(); }
-                                }
-
-                                if root.top-genres.length == 0
-                                    && (root.top-loading || root.top-error != ""): PicksStatus {
-                                    plural: "genres";
-                                    failed: !root.top-loading;
-                                    retry => {
-                                        search-input.focus-input();
-                                        root.load-top-filters();
-                                    }
-                                }
-
-                                FilterDropdown {
-                                    as-row: true;
-                                    row-label: "All genres";
-                                    name: "Genre";
-                                    any-label: "Any genre";
-                                    plural: "genres";
-                                    list-label: "Genres";
-                                    value: root.genre-name;
-                                    selected-code: root.genre-code;
-                                    entries: root.filter-entries;
-                                    loading: root.filter-loading;
-                                    error: root.filter-error;
-                                    filter-text <=> root.filter-text;
-                                    popup-bounds: shell.popup-bounds;
-                                    show-popup: root.snapshot-overlay == "more-genre";
-                                    changed has-focus => {
-                                        if self.has-focus {
-                                            side-flick.reveal(self.y, self.height);
-                                        }
-                                    }
-                                    opening => { root.open-filter("genre"); }
-                                    filter-entries(text) => { root.filter-filter-entries(text); }
-                                    retry => { root.load-filter-entries("genre"); }
-                                    picked(entry) => {
-                                        root.genre-name = entry.name;
-                                        root.genre-code = entry.code;
-                                        root.run-search();
-                                    }
+                        country-head := SideHeader {
+                            title: "COUNTRY";
+                            name: "Country";
+                            value: root.country-name;
+                            open: root.open-section == "country";
+                            toggled => {
+                                if root.open-section == "country" {
+                                    // The list goes away, maybe with the
+                                    // focus: the head takes it, as a
+                                    // button pressed does
+                                    self.focus-header();
+                                    root.close-section();
+                                } else {
+                                    root.show-section("country");
                                 }
                             }
                         }
 
-                        ScrollBar {
-                            x: parent.width - self.width;
-                            viewport-height: side-flick.height;
-                            content-height: side-flick.content-height;
-                            content-y <=> side-flick.content-y;
+                        if root.open-section == "": FilterPicks {
+                            label: "Country";
+                            entries: root.top-countries;
+                            has-extra: root.country-code != ""
+                                && !root.in-top(root.top-countries, root.country-code);
+                            extra: {
+                                name: root.country-name,
+                                code: root.country-code,
+                                flag: root.country-flag,
+                            };
+                            selected-code: root.country-code;
+                            show-flags: true;
+                            picked(entry) => { root.toggle-country(entry); }
+                            moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                            emptied => { search-input.focus-input(); }
+                        }
+
+                        if root.open-section == "" && root.top-countries.length == 0
+                            && (root.top-loading || root.top-error != ""): PicksStatus {
+                            plural: "countries";
+                            failed: !root.top-loading;
+                            retry => {
+                                // Try Again goes away while it loads: keep
+                                // the focus in the dialog
+                                search-input.focus-input();
+                                root.load-top-filters();
+                            }
+                        }
+
+                        if root.open-section == "": SideMoreRow {
+                            label: root.country-total > 0 ? "More countries (\{root.country-total})" : "More countries";
+                            changed has-focus => {
+                                if self.has-focus {
+                                    side-flick.reveal(self.y, self.height);
+                                }
+                            }
+                            clicked => {
+                                // The row goes away as the section opens:
+                                // the head holds the focus until the text
+                                // box takes it
+                                country-head.focus-header();
+                                root.show-section("country");
+                            }
+                        }
+
+                        if root.open-section == "country": FilterListBody {
+                            vertical-stretch: 1;
+                            inset: 0px;
+                            any-label: "Any country";
+                            plural: "countries";
+                            list-label: "Countries";
+                            placeholder: "Find a country";
+                            selected-code: root.country-code;
+                            show-flags: true;
+                            entries: root.filter-entries;
+                            loading: root.filter-loading;
+                            error: root.filter-error;
+                            filter-text <=> root.filter-text;
+                            row-height: Theme.row-menu;
+                            on-surface: true;
+                            stays-open: true;
+                            type-to-find: true;
+                            filter-entries(text) => { root.filter-filter-entries(text); }
+                            retry => { root.load-filter-entries("country"); }
+                            picked(entry) => {
+                                // The one in force: nothing to do (a double
+                                // click is harmless)
+                                if entry.code != root.country-code {
+                                    root.country-name = entry.name;
+                                    root.country-code = entry.code;
+                                    root.country-flag = entry.flag;
+                                    root.run-search();
+                                }
+                            }
+                            // Esc clears the text first, then closes
+                            escaped => {
+                                if root.filter-text != "" {
+                                    root.filter-text = "";
+                                    root.filter-filter-entries("");
+                                } else {
+                                    country-head.focus-header();
+                                    root.close-section();
+                                }
+                            }
+                        }
+
+                        // Between the closed sections
+                        if root.open-section == "": Rectangle {
+                            height: Theme.space-6;
+                        }
+
+                        genre-head := SideHeader {
+                            title: "GENRE";
+                            name: "Genre";
+                            value: root.genre-name;
+                            open: root.open-section == "genre";
+                            toggled => {
+                                if root.open-section == "genre" {
+                                    self.focus-header();
+                                    root.close-section();
+                                } else {
+                                    root.show-section("genre");
+                                }
+                            }
+                        }
+
+                        if root.open-section == "": FilterPicks {
+                            label: "Genre";
+                            entries: root.top-genres;
+                            has-extra: root.genre-code != ""
+                                && !root.in-top(root.top-genres, root.genre-code);
+                            extra: { name: root.genre-name, code: root.genre-code };
+                            selected-code: root.genre-code;
+                            picked(entry) => { root.toggle-genre(entry); }
+                            moved(y, height) => { side-flick.reveal(self.y + y, height); }
+                            emptied => { search-input.focus-input(); }
+                        }
+
+                        if root.open-section == "" && root.top-genres.length == 0
+                            && (root.top-loading || root.top-error != ""): PicksStatus {
+                            plural: "genres";
+                            failed: !root.top-loading;
+                            retry => {
+                                search-input.focus-input();
+                                root.load-top-filters();
+                            }
+                        }
+
+                        if root.open-section == "": SideMoreRow {
+                            label: root.genre-total > 0 ? "More genres (\{root.genre-total})" : "More genres";
+                            changed has-focus => {
+                                if self.has-focus {
+                                    side-flick.reveal(self.y, self.height);
+                                }
+                            }
+                            clicked => {
+                                genre-head.focus-header();
+                                root.show-section("genre");
+                            }
+                        }
+
+                        if root.open-section == "genre": FilterListBody {
+                            vertical-stretch: 1;
+                            inset: 0px;
+                            any-label: "Any genre";
+                            plural: "genres";
+                            list-label: "Genres";
+                            placeholder: "Find a genre";
+                            selected-code: root.genre-code;
+                            entries: root.filter-entries;
+                            loading: root.filter-loading;
+                            error: root.filter-error;
+                            filter-text <=> root.filter-text;
+                            row-height: Theme.row-menu;
+                            on-surface: true;
+                            stays-open: true;
+                            type-to-find: true;
+                            filter-entries(text) => { root.filter-filter-entries(text); }
+                            retry => { root.load-filter-entries("genre"); }
+                            picked(entry) => {
+                                if entry.code != root.genre-code {
+                                    root.genre-name = entry.name;
+                                    root.genre-code = entry.code;
+                                    root.run-search();
+                                }
+                            }
+                            escaped => {
+                                if root.filter-text != "" {
+                                    root.filter-text = "";
+                                    root.filter-filter-entries("");
+                                } else {
+                                    genre-head.focus-header();
+                                    root.close-section();
+                                }
+                            }
                         }
                     }
+                }
+
+                // The panel's own bar, only while both sections are closed
+                // (an open one has its list's)
+                if root.open-section == "": ScrollBar {
+                    x: parent.width - self.width;
+                    viewport-height: side-flick.height;
+                    content-height: side-flick.content-height;
+                    content-y <=> side-flick.content-y;
                 }
             }
 
