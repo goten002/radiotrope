@@ -239,7 +239,7 @@ fn filters_are_picked_and_reset_by_keyboard() {
 
     // The focus is back on Country: its ✕, then Genre. Down opens the
     // list too; in it, Down goes from the text box to Any genre, on to
-    // Ambient and to Blues
+    // Classical (the most stations first) and to Jazz
     press_times(&ui, &time, Key::Tab, 2);
     press(&ui, Key::DownArrow);
     settle(&time);
@@ -247,7 +247,7 @@ fn filters_are_picked_and_reset_by_keyboard() {
     press_times(&ui, &time, Key::DownArrow, 3);
     press(&ui, Key::Return);
     settle(&time);
-    assert_eq!(asked(1), ("GB".to_string(), "blues".to_string()));
+    assert_eq!(asked(1), ("GB".to_string(), "jazz".to_string()));
 
     // Genre's ✕, then Reset
     press_times(&ui, &time, Key::Tab, 2);

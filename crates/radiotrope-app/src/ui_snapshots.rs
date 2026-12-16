@@ -2739,7 +2739,7 @@ fn filter_list(kind: &str) -> Vec<FilterEntry> {
             ("Soul", "soul", 496),
         ]
     };
-    entries
+    let mut entries: Vec<FilterEntry> = entries
         .iter()
         .map(|&(name, code, count)| FilterEntry {
             name: name.into(),
@@ -2751,7 +2751,10 @@ fn filter_list(kind: &str) -> Vec<FilterEntry> {
                 Image::default()
             },
         })
-        .collect()
+        .collect();
+    // In the order the app keeps them in
+    crate::browse_ui::order_filter_entries(kind, &mut entries);
+    entries
 }
 
 #[cfg(test)]
