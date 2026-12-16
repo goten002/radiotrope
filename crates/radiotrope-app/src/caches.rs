@@ -17,8 +17,9 @@ use crate::context::lock;
 const IDS_MIGRATED: &str = "ids-migrated";
 
 /// The most the cached API responses may take on disk: past it, the
-/// oldest are removed
-const API_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// oldest are removed. A whole list read to its end (Search Stations'
+/// pages, 12,000 stations) is about 10 MB.
+const API_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Logos cached by builds before the stable favorite ids (FNV-1a) are named
 /// by the old id. Give them the current name before anything looks them up,
@@ -91,7 +92,7 @@ pub(crate) struct UpkeepDone {
 
 impl Upkeep {
     /// One pass: API responses older than a month, browser logos not shown
-    /// for 90 days, the oldest of either past a size (50 MB of responses,
+    /// for 90 days, the oldest of either past a size (64 MB of responses,
     /// 150 MB of logos), and the logos of stations that are neither
     /// favorites nor the one in the player.
     ///
@@ -323,10 +324,10 @@ mod offline_tests {
         logos.put_thumbnail("00000000deadbeef", &png(1)).unwrap();
         set_age(&logos.dir().join("00000000deadbeef.png"), 2 * DAY);
 
-        // 60 MB of directory answers, some older than a month
+        // 100 MB of directory answers, some older than a month
         let api = ApiCache::with_dir(root.join("cache/api")).unwrap();
         let megabyte = vec![b' '; 1024 * 1024];
-        for i in 0..60 {
+        for i in 0..100 {
             api.put(&format!("GET page {i}"), &megabyte);
         }
         for (i, entry) in std::fs::read_dir(api.dir()).unwrap().flatten().enumerate() {

@@ -500,6 +500,9 @@ export global Defaults {
     // A list on its way says so with a line over the old rows once it has
     // taken this long; a quick answer just changes the rows
     out property <duration> search-busy-after: 300ms;
+    // While the thumb of a full-size Search Stations list is dragged, a
+    // label beside it says where it is ("Station 8300 of 12216")
+    out property <bool> search-thumb-label: true;
     out property <length> dialog-width-wide: 540px;
     out property <length> statistics-width: dialog-width-wide;
     out property <length> keyboard-shortcuts-width: dialog-width-wide;

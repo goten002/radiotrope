@@ -7,7 +7,7 @@ pub mod traits;
 pub mod types;
 
 // Re-exports
-pub use radiotrope::RadiotropeProvider;
+pub use radiotrope::{DirectoryPage, PageAsk, PageSource, RadiotropeProvider};
 pub use traits::StationProvider;
 pub use types::{
     Category, CategoryType, DirectoryAnswer, SearchOrder, SearchResults, StationFilter,

@@ -7,6 +7,8 @@
 //! The directory pages with cursors; callers here page with offsets. The
 //! provider remembers the cursor that continues each list at each offset it
 //! has reached, and walks the list from the start for an offset it has not.
+//! A directory that knows `offset` is asked for a page by its place
+//! instead ([`RadiotropeProvider::station_page`]); it says the offset back.
 
 use crate::config::providers::{
     CATEGORY_CACHE_TTL, RADIOTROPE_API_URL, STATION_CACHE_TTL, STATION_GONE_CACHE_TTL,
@@ -16,7 +18,8 @@ use crate::data::languages::{language_code, language_name};
 use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
 use crate::network::client::{
-    body_of, etag_of, fetch_json, fetch_json_if_changed, read_body, Fetched,
+    body_of, cache_policy, etag_of, fetch_json, fetch_json_if_changed, fetch_json_if_changed_with,
+    read_body, Fetched,
 };
 use crate::network::{ApiCache, HttpClient};
 
@@ -33,6 +36,33 @@ use std::time::Duration;
 
 /// `Station.provider` of the directory's stations
 pub const PROVIDER_ID: &str = "radiotrope";
+
+/// The environment variable that names another directory to ask, for
+/// development (see [`RadiotropeProvider::new`])
+pub const DEV_API_URL_VAR: &str = "RADIOTROPE_DEV_API_URL";
+
+/// The development directory is said once, however many providers are made
+static DEV_URL_SAID: std::sync::Once = std::sync::Once::new();
+
+/// The directory `RADIOTROPE_DEV_API_URL` names, if it may be used: an
+/// http(s) address on this machine (127.0.0.1, localhost, [::1]). The
+/// variable is for trying the player against a local test server; set to
+/// anything else it is not used, so it can't send a user's searches,
+/// station lookups and play counts to another host.
+pub fn dev_api_url(set: &str) -> Option<String> {
+    let set = set.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(set).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    local.then(|| set.to_string())
+}
 
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
@@ -111,6 +141,111 @@ struct ApiPage {
     total: Option<usize>,
     #[serde(default)]
     next_cursor: Option<String>,
+    /// The directory's snapshot the page is of
+    #[serde(default)]
+    snapshot: Option<u64>,
+    /// The `offset` asked for, said back by a directory that knows it. One
+    /// that doesn't ignores it and answers with the list's start.
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+impl ApiPage {
+    /// Its rows are the list's from row `offset` on: the directory said
+    /// the offset back, or the page is the list's first (which an answer
+    /// without the offset is too)
+    fn is_at(&self, offset: usize) -> bool {
+        offset == 0 || self.offset == Some(offset)
+    }
+}
+
+/// How [`RadiotropeProvider::station_page`] may get a page
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAsk {
+    /// From the response cache only, and only an answer stored less than a
+    /// day ago ([`STATION_CACHE_TTL`]). Nothing is sent.
+    CacheFresh,
+    /// From the response cache only, however old. Nothing is sent.
+    CacheAny,
+    /// From the directory: with the stored answer's ETag when there is one
+    /// (a 304 then serves it). When the directory can't be reached, a
+    /// stored answer is served instead ([`PageSource::Stored`]).
+    Network,
+}
+
+/// Where a page came from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSource {
+    /// The response cache; `fresh`: stored less than a day ago
+    Cache { fresh: bool },
+    /// A new answer of the directory
+    Network,
+    /// The directory said the stored answer is still the page (a 304)
+    Unchanged,
+    /// The directory failed, and the stored answer stands in for it
+    Stored,
+}
+
+/// One page of a station list, by its place in the list
+#[derive(Debug, Clone)]
+pub struct DirectoryPage {
+    /// The stations in the directory's order. A station without a stream
+    /// to play is `None`: it keeps its place, so row `offset + i` is
+    /// `rows[i]`.
+    pub rows: Vec<Option<Station>>,
+    /// How many stations the list has (in the snapshot of the page)
+    pub total: Option<usize>,
+    /// The snapshot the page is of. After a 304, the one the directory
+    /// said it is on now.
+    pub snapshot: Option<u64>,
+    /// The directory said back the `offset` asked for: it pages by
+    /// offset. Without it the rows are the list's first, whatever was
+    /// asked (an older directory server).
+    pub by_offset: bool,
+    /// The list goes on after this page
+    pub has_more: bool,
+    pub source: PageSource,
+    /// How much longer the directory lets the page be used without asking
+    /// again (its `Cache-Control: max-age`, less its `Age`), when it said
+    /// so in this run. A page asked for from the directory within that
+    /// time is served from the response cache and nothing is sent.
+    pub fresh_for: Option<Duration>,
+}
+
+impl DirectoryPage {
+    /// A page of a list that has no stations (or can't be asked for)
+    pub fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            total: Some(0),
+            snapshot: None,
+            by_offset: true,
+            has_more: false,
+            source: PageSource::Network,
+            fresh_for: None,
+        }
+    }
+
+    /// The page as a list's first page for those who page by cursor: the
+    /// stations that can be played
+    pub fn into_results(self) -> SearchResults {
+        SearchResults {
+            total: self.total,
+            has_more: self.has_more,
+            stations: self.rows.into_iter().flatten().collect(),
+        }
+    }
+}
+
+/// The directory's snapshot in an answer's headers
+fn snapshot_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("radiotrope-snapshot")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The answer to a lookup of several stations
@@ -219,6 +354,22 @@ pub struct RadiotropeProvider {
     /// The directory said it is busy (429) since this was last taken, and
     /// for how long, if it said: see [`take_busy`](Self::take_busy)
     busy: Mutex<Option<Option<Duration>>>,
+    /// Pages the directory said may be used without asking again, each
+    /// until when (its `Cache-Control: max-age`): see
+    /// [`station_page`](Self::station_page). Kept for this run only.
+    fresh: Mutex<HashMap<String, std::time::Instant>>,
+}
+
+/// The most pages whose freshness is remembered (all forgotten past it:
+/// a page then is asked about a little sooner than it had to be)
+const MAX_FRESH: usize = 512;
+
+thread_local! {
+    /// This thread's requests are answered from the response cache only
+    /// (see [`RadiotropeProvider::from_cache_only`])
+    static CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Something asked for meanwhile was not in the response cache
+    static CACHE_MISSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl RadiotropeProvider {
@@ -226,12 +377,37 @@ impl RadiotropeProvider {
     ///
     /// Responses are cached on disk (see [`ApiCache`]) and the HTTP
     /// connections are shared with every other provider instance.
+    ///
+    /// For development, `RADIOTROPE_DEV_API_URL` names another directory
+    /// to ask: a test server on this machine only, say
+    /// `http://127.0.0.1:8099/v1` (see [`dev_api_url`]).
     pub fn new() -> Result<Self> {
+        let base_url = match std::env::var(DEV_API_URL_VAR) {
+            Ok(set) => match dev_api_url(&set) {
+                Some(url) => {
+                    DEV_URL_SAID.call_once(|| {
+                        eprintln!("{DEV_API_URL_VAR} is set: the station directory is {url}");
+                    });
+                    url
+                }
+                None => {
+                    DEV_URL_SAID.call_once(|| {
+                        eprintln!(
+                            "{DEV_API_URL_VAR} is not used: it must be an http(s) address on \
+                             this machine (127.0.0.1, localhost or [::1])"
+                        );
+                    });
+                    RADIOTROPE_API_URL.to_string()
+                }
+            },
+            Err(_) => RADIOTROPE_API_URL.to_string(),
+        };
         Ok(Self {
             client: HttpClient::shared()?.with_cache(ApiCache::open_default()),
-            base_url: RADIOTROPE_API_URL.to_string(),
+            base_url,
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 
@@ -243,6 +419,7 @@ impl RadiotropeProvider {
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 
@@ -259,8 +436,16 @@ impl RadiotropeProvider {
 
     /// GET `url` through the response cache. An answer older than `ttl`
     /// is asked about with its ETag: unchanged, it costs a 304 with no
-    /// body and is fresh again.
+    /// body and is fresh again. Within [`from_cache_only`](Self::from_cache_only)
+    /// only a fresh answer is taken, and nothing is sent.
     fn get_cached<T: DeserializeOwned>(&self, url: reqwest::Url, ttl: Duration) -> Result<T> {
+        if CACHE_ONLY.get() {
+            let fresh = self.client.get_fresh(&format!("GET {url}"), ttl);
+            if fresh.is_none() {
+                CACHE_MISSED.set(true);
+            }
+            return fresh.ok_or_else(|| AppError::NotFound("Not in the response cache".into()));
+        }
         self.client
             .get_or_revalidate(&format!("GET {url}"), ttl, |etag| {
                 let fetched = fetch_json_if_changed(self.client.inner().get(url.clone()), etag);
@@ -269,6 +454,27 @@ impl RadiotropeProvider {
                 }
                 fetched
             })
+    }
+
+    /// What `ask` answers from the response cache alone: every answer it
+    /// needs fresh there, and nothing sent. `None` when it would have to
+    /// ask the directory (or it failed). A caller that spaces out its
+    /// requests serves a cached page this way first, with no wait.
+    ///
+    /// One miss is enough for `None`, also where `ask` goes on without the
+    /// answer (a genre's or a programme type's code looked up by name):
+    /// what it then says is not what the directory would.
+    pub fn from_cache_only<T>(&self, ask: impl FnOnce(&Self) -> Result<T>) -> Option<T> {
+        let was = CACHE_ONLY.replace(true);
+        let missed_before = CACHE_MISSED.replace(false);
+        let answer = ask(self);
+        CACHE_ONLY.set(was);
+        let missed = CACHE_MISSED.replace(missed_before);
+        // Within another `from_cache_only`, that one missed too
+        if missed && was {
+            CACHE_MISSED.set(true);
+        }
+        answer.ok().filter(|_| !missed)
     }
 
     /// Whether the directory said it is busy (HTTP 429) since this was
@@ -350,6 +556,250 @@ impl RadiotropeProvider {
             has_more: page.next_cursor.is_some() && !page.stations.is_empty(),
             stations: stations_of(page.stations),
         })
+    }
+
+    /// The directory's parameters for `filter` (its codec and bitrate are
+    /// not among them); `None` when it can match no station (a country the
+    /// directory can't be asked for, a name of punctuation only)
+    fn filter_params(&self, filter: &StationFilter) -> Option<ListParams> {
+        let text = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        let mut params = ListParams::new();
+        if let Some(name) = text(&filter.name) {
+            params.push(("q", search_text(&name)?));
+        }
+        // A country or language the directory can't be asked for matches
+        // no station
+        if let Some(country) = text(&filter.country) {
+            params.push(("country", country_param(&country)?));
+        }
+        if let Some(language) = text(&filter.language) {
+            params.push(("language", language_param(&language)?));
+        }
+        // Several genres: stations with any of them
+        if let Some(genres) = text(&filter.genre) {
+            for genre in genres_of(&genres) {
+                params.push(("genre", self.genre_slug(genre)));
+            }
+        }
+        if let Some(category) = text(&filter.category) {
+            params.push(("category", self.category_param(&category)?));
+        }
+        match filter.order {
+            // The directory's default: most played, or the best match
+            // first when a name is given
+            SearchOrder::Popular => {}
+            SearchOrder::Name => params.push(("sort", "name".to_string())),
+            SearchOrder::MostPlayed => params.push(("sort", "popularity".to_string())),
+        }
+        Some(params)
+    }
+
+    /// The page of `filter`'s list that starts at row `offset`, `limit`
+    /// long, asked for by its place (`offset=`), so any page is one
+    /// request. A directory server that pages by cursor only answers with
+    /// the list's first rows: `by_offset` is false then.
+    ///
+    /// Each page is an answer of its own in the response cache, with its
+    /// ETag (the URL holds the offset). The filter's codec and bitrate are
+    /// not used: a page filtered here would not be as long as its place.
+    ///
+    /// The directory's `Cache-Control` is kept to: an answer with
+    /// `no-store` is not written to the cache; within an answer's
+    /// `max-age` (less its `Age`) [`PageAsk::Network`] sends nothing and
+    /// serves the stored page ([`PageSource::Cache`], with
+    /// [`fresh_for`](DirectoryPage::fresh_for)); past it, or with
+    /// `no-cache`, the page is asked about with its ETag, not asked for
+    /// again whole.
+    pub fn station_page(
+        &self,
+        filter: &StationFilter,
+        offset: usize,
+        limit: usize,
+        ask: PageAsk,
+    ) -> Result<DirectoryPage> {
+        let get = |d: &Self| -> Result<DirectoryPage> {
+            let Some(params) = d.filter_params(filter) else {
+                return Ok(DirectoryPage::empty());
+            };
+            d.fetch_page_at(&params, offset, limit, ask)
+        };
+        match ask {
+            // The genres' and programme types' lists from the cache too
+            PageAsk::CacheFresh | PageAsk::CacheAny => self
+                .from_cache_only(get)
+                .ok_or_else(|| AppError::NotFound("Not in the response cache".into())),
+            PageAsk::Network => get(self),
+        }
+    }
+
+    /// [`station_page`](Self::station_page) for the list of `params`
+    fn fetch_page_at(
+        &self,
+        params: &ListParams,
+        offset: usize,
+        limit: usize,
+        ask: PageAsk,
+    ) -> Result<DirectoryPage> {
+        let mut all = params.clone();
+        all.push(("limit", limit.clamp(1, MAX_PAGE).to_string()));
+        // Sent also when 0: the answer says it back if the directory knows
+        // it, which is how an older server is told
+        all.push(("offset", offset.to_string()));
+        let url = self.url("/stations", &all)?;
+        let key = format!("GET {url}");
+        let fresh_for = |d: &Self| {
+            let fresh = d.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            fresh
+                .get(&key)
+                .and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+                .filter(|left| !left.is_zero())
+        };
+        let (page, source, header_snapshot): (ApiPage, PageSource, Option<u64>) = match ask {
+            PageAsk::CacheFresh | PageAsk::CacheAny => {
+                let stored = self
+                    .client
+                    .cache()
+                    .and_then(|cache| cache.get_aged(&key, STATION_CACHE_TTL))
+                    .filter(|(_, fresh)| *fresh || ask == PageAsk::CacheAny)
+                    .and_then(|(body, fresh)| {
+                        serde_json::from_slice::<ApiPage>(&body)
+                            .ok()
+                            .map(|p| (p, fresh))
+                    })
+                    .filter(|(page, _)| page.is_at(offset));
+                let Some((page, fresh)) = stored else {
+                    CACHE_MISSED.set(true);
+                    return Err(AppError::NotFound("Not in the response cache".into()));
+                };
+                (page, PageSource::Cache { fresh }, None)
+            }
+            PageAsk::Network => self.ask_page(&key, url, offset)?,
+        };
+        let by_offset = page.offset == Some(offset);
+        // The cursor after this page, for a caller that pages on by cursor
+        // (only where its rows really are at `offset`)
+        if let Some(next) = page.next_cursor.as_deref() {
+            if by_offset || offset == 0 {
+                let place = if by_offset { offset } else { 0 } + page.stations.len();
+                self.remember(&format!("{params:?}"), place, next);
+            }
+        }
+        Ok(DirectoryPage {
+            total: page.total,
+            snapshot: header_snapshot.or(page.snapshot),
+            by_offset,
+            has_more: page.next_cursor.is_some() && !page.stations.is_empty(),
+            rows: page
+                .stations
+                .into_iter()
+                .map(ApiStation::into_station)
+                .collect(),
+            source,
+            fresh_for: fresh_for(self),
+        })
+    }
+
+    /// Ask the directory for the answer cached under `key`, with its ETag
+    /// when one is stored. A 304 serves the stored answer; a failure
+    /// serves it too, when there is one (and a busy directory is told, as
+    /// in [`get_cached`](Self::get_cached)).
+    ///
+    /// An answer whose rows are not at `offset` (an older directory server:
+    /// the list's first rows, whatever was asked) is not kept, and one kept
+    /// before is not used: under this page's key it would be shown as the
+    /// page from then on.
+    fn ask_page(
+        &self,
+        key: &str,
+        url: reqwest::Url,
+        offset: usize,
+    ) -> Result<(ApiPage, PageSource, Option<u64>)> {
+        let cache = self.client.cache();
+        let stored = cache
+            .and_then(|cache| cache.get_any(key))
+            .and_then(|body| {
+                serde_json::from_slice::<ApiPage>(&body)
+                    .ok()
+                    .map(|page| (page, body))
+            })
+            .filter(|(page, _)| page.is_at(offset));
+        // Within the time the directory gave it (max-age): nothing is sent
+        let still_fresh = {
+            let now = std::time::Instant::now();
+            let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            fresh.retain(|_, until| *until > now);
+            fresh.contains_key(key)
+        };
+        if still_fresh {
+            if let Some((page, _)) = stored {
+                return Ok((page, PageSource::Cache { fresh: true }, None));
+            }
+        }
+        let etag = stored
+            .as_ref()
+            .zip(cache)
+            .and_then(|((_, body), cache)| cache.etag(key, body));
+        let mut snapshot = None;
+        let mut policy = Default::default();
+        let fetched = fetch_json_if_changed_with::<ApiPage>(
+            self.client.inner().get(url),
+            etag.as_deref(),
+            |headers| {
+                snapshot = snapshot_header(headers);
+                policy = cache_policy(headers);
+            },
+        );
+        // What the answer (a 304 too) says of its use from now on
+        if fetched.is_ok() {
+            let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            match policy.fresh_for {
+                Some(left) => {
+                    if fresh.len() >= MAX_FRESH {
+                        fresh.clear();
+                    }
+                    fresh.insert(key.to_string(), std::time::Instant::now() + left);
+                }
+                None => {
+                    fresh.remove(key);
+                }
+            }
+        }
+        if let Some(retry_after) = fetched.as_ref().err().and_then(AppError::busy_for) {
+            *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry_after);
+        }
+        match fetched {
+            Ok(Fetched::New { data, body, etag }) => {
+                match cache {
+                    // Not to be kept: nor what was kept before
+                    Some(cache) if policy.no_store => cache.remove(key),
+                    Some(cache) if data.is_at(offset) => {
+                        cache.put_with_etag(key, &body, etag.as_deref())
+                    }
+                    _ => {}
+                }
+                Ok((data, PageSource::Network, snapshot))
+            }
+            Ok(Fetched::Unchanged) => match stored {
+                Some((page, _)) if etag.is_some() => {
+                    if let Some(cache) = cache {
+                        cache.touch(key);
+                    }
+                    Ok((page, PageSource::Unchanged, snapshot))
+                }
+                _ => Err(AppError::InvalidResponse(
+                    "Not modified, but nothing was stored".into(),
+                )),
+            },
+            Err(e) => stored
+                .map(|(page, _)| (page, PageSource::Stored, None))
+                .ok_or(e),
+        }
     }
 
     /// The directory's genres, most stations first
@@ -503,14 +953,14 @@ impl RadiotropeProvider {
     }
 
     /// A provider for the API at `base_url` that caches in `cache` (for
-    /// testing what the cache does)
-    #[cfg(test)]
-    fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
+    /// testing and measuring what the cache does)
+    pub fn with_base_url_and_cache(base_url: impl Into<String>, cache: ApiCache) -> Result<Self> {
         Ok(Self {
             client: HttpClient::new()?.with_cache(Some(cache)),
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -745,53 +1195,9 @@ impl StationProvider for RadiotropeProvider {
         limit: usize,
         offset: usize,
     ) -> Result<SearchResults> {
-        let text = |value: &Option<String>| {
-            value
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
+        let Some(params) = self.filter_params(filter) else {
+            return Ok(SearchResults::empty());
         };
-        let mut params = ListParams::new();
-        if let Some(name) = text(&filter.name) {
-            match search_text(&name) {
-                Some(q) => params.push(("q", q)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        // A country or language the directory can't be asked for matches
-        // no station
-        if let Some(country) = text(&filter.country) {
-            match country_param(&country) {
-                Some(code) => params.push(("country", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        if let Some(language) = text(&filter.language) {
-            match language_param(&language) {
-                Some(code) => params.push(("language", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        // Several genres: stations with any of them
-        if let Some(genres) = text(&filter.genre) {
-            for genre in genres_of(&genres) {
-                params.push(("genre", self.genre_slug(genre)));
-            }
-        }
-        if let Some(category) = text(&filter.category) {
-            match self.category_param(&category) {
-                Some(code) => params.push(("category", code)),
-                None => return Ok(SearchResults::empty()),
-            }
-        }
-        match filter.order {
-            // The directory's default: most played, or the best match
-            // first when a name is given
-            SearchOrder::Popular => {}
-            SearchOrder::Name => params.push(("sort", "name".to_string())),
-            SearchOrder::MostPlayed => params.push(("sort", "popularity".to_string())),
-        }
         let mut results = self.list(params, limit, offset)?;
         // Codec and bitrate aren't directory filters: keep this page's
         // stations that pass them
@@ -1000,6 +1406,385 @@ mod tests {
         assert_eq!(page.stations[0].name, "s3");
         // Past the end
         assert!(fresh.search("", 2, 9).unwrap().stations.is_empty());
+    }
+
+    /// A directory of `total` stations ("s0", "s1"…; "s3" has no stream)
+    /// that knows `offset` when `by_offset`, says its snapshot in the
+    /// body and on every answer's headers, and tags its pages. Returns the
+    /// base URL, the requests seen, and the snapshot and the label to
+    /// change between requests (or 0 to fail every request).
+    #[allow(clippy::type_complexity)]
+    fn serve_offsets(
+        total: usize,
+        by_offset: bool,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<(u64, String, String)>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(Mutex::new((7u64, "s".to_string(), String::new())));
+        let (log, now) = (seen.clone(), state.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut condition = None;
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 2 {
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("if-none-match") {
+                            condition = Some(value.trim().to_string());
+                        }
+                    }
+                    header.clear();
+                }
+                let target = line.split(' ').nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(target.clone());
+                let (snapshot, label, cache_control) = now.lock().unwrap().clone();
+                let cache_control = if cache_control.is_empty() {
+                    String::new()
+                } else {
+                    format!("{cache_control}\r\n")
+                };
+                if snapshot == 0 {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let url = reqwest::Url::parse(&format!("http://x{target}")).unwrap();
+                let get = |key: &str| {
+                    url.query_pairs()
+                        .find(|(k, _)| k == key)
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                };
+                let limit = get("limit").unwrap_or(50);
+                let asked = get("offset").filter(|_| by_offset);
+                let start = asked.or(get("cursor")).unwrap_or(0).min(total);
+                let end = (start + limit).min(total);
+                let rows: Vec<String> = (start..end)
+                    .map(|i| {
+                        let streams = if i == 3 {
+                            "[]".to_string()
+                        } else {
+                            format!(r#"[{{"url":"https://{label}{i}.example/"}}]"#)
+                        };
+                        format!(r#"{{"id":"st_{i}","name":"{label}{i}","streams":{streams}}}"#)
+                    })
+                    .collect();
+                let next = if end < total {
+                    format!("\"{end}\"")
+                } else {
+                    "null".into()
+                };
+                let echo = asked
+                    .map(|o| format!(r#","offset":{o}"#))
+                    .unwrap_or_default();
+                // The content's tag, the snapshot's number not in it
+                let content = format!(
+                    r#""stations":[{}],"total":{total},"next_cursor":{next}{echo}"#,
+                    rows.join(",")
+                );
+                let tag = format!(
+                    "W/\"{:032x}\"",
+                    crate::data::types::fnv1a(content.as_bytes())
+                );
+                if condition.as_deref() == Some(&tag) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 304 X\r\nETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n\
+                         {cache_control}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let body = format!(r#"{{{content},"snapshot":{snapshot}}}"#);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nETag: {tag}\r\n\
+                     Radiotrope-Snapshot: {snapshot}\r\n{cache_control}Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen, state)
+    }
+
+    fn names(page: &DirectoryPage) -> Vec<String> {
+        page.rows
+            .iter()
+            .map(|row| row.as_ref().map(|s| s.name.clone()).unwrap_or_default())
+            .collect()
+    }
+
+    /// Any page is one request, asked for by its place; a station with no
+    /// stream keeps its place in the page
+    #[test]
+    fn a_page_is_asked_for_by_its_place_in_one_request() {
+        let (base, seen, _) = serve_offsets(250, true);
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let filter = StationFilter::default();
+        let last = provider
+            .station_page(&filter, 200, 100, PageAsk::Network)
+            .unwrap();
+        assert!(last.by_offset);
+        assert_eq!(last.rows.len(), 50);
+        assert_eq!(names(&last)[0], "s200");
+        assert_eq!(last.total, Some(250));
+        assert_eq!(last.snapshot, Some(7));
+        assert!(!last.has_more);
+        assert_eq!(last.source, PageSource::Network);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap()[0].contains("offset=200"));
+
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(first.by_offset, "offset=0 is sent and said back too");
+        assert_eq!(first.rows.len(), 100);
+        assert!(first.rows[3].is_none(), "no stream: an empty place");
+        assert_eq!(names(&first)[4], "s4");
+        assert!(first.has_more);
+        // As a first page for those who page by cursor: the playable ones
+        assert_eq!(first.into_results().stations.len(), 99);
+    }
+
+    /// An older directory server ignores `offset`: its answer is the
+    /// list's start, which the missing echo tells. Its first page still
+    /// leads on by cursor, with no walk.
+    #[test]
+    fn a_directory_without_offset_is_told_by_the_missing_echo() {
+        let (base, seen, _) = serve_offsets(250, false);
+        let provider = RadiotropeProvider::with_base_url(&base).unwrap();
+        let filter = StationFilter::default();
+        let deep = provider
+            .station_page(&filter, 200, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!deep.by_offset);
+        assert_eq!(names(&deep)[0], "s0", "the list's start, not row 200");
+
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!first.by_offset);
+        let asked = seen.lock().unwrap().len();
+        let next = provider.search_filtered(&filter, 100, 100).unwrap();
+        assert_eq!(next.stations[0].name, "s100");
+        assert_eq!(seen.lock().unwrap().len(), asked + 1, "one request");
+        assert!(seen.lock().unwrap()[asked].contains("cursor=100"));
+    }
+
+    /// A page from the cache, then asked about with its ETag: unchanged in
+    /// a newer snapshot it is a 304 that says the snapshot; changed, the new
+    /// rows come; with the directory down, the stored page stands in
+    #[test]
+    fn a_page_is_kept_and_checked_with_its_etag() {
+        let (base, seen, state) = serve_offsets(250, true);
+        let cache = temp_cache("pages");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask);
+        assert!(page(PageAsk::CacheAny).is_err(), "nothing stored yet");
+        assert_eq!(page(PageAsk::Network).unwrap().source, PageSource::Network);
+        let cached = page(PageAsk::CacheFresh).unwrap();
+        assert_eq!(cached.source, PageSource::Cache { fresh: true });
+        assert_eq!(cached.snapshot, Some(7));
+        make_old(&cache);
+        assert!(page(PageAsk::CacheFresh).is_err(), "a day old");
+        let old = page(PageAsk::CacheAny).unwrap();
+        assert_eq!(old.source, PageSource::Cache { fresh: false });
+        assert_eq!(seen.lock().unwrap().len(), 1, "the cache sends nothing");
+
+        state.lock().unwrap().0 = 8;
+        let checked = page(PageAsk::Network).unwrap();
+        assert_eq!(checked.source, PageSource::Unchanged);
+        assert_eq!(checked.snapshot, Some(8), "the 304's snapshot");
+        assert_eq!(names(&checked)[0], "s100");
+
+        *state.lock().unwrap() = (9, "t".into(), String::new());
+        let changed = page(PageAsk::Network).unwrap();
+        assert_eq!(changed.source, PageSource::Network);
+        assert_eq!(changed.snapshot, Some(9));
+        assert_eq!(names(&changed)[0], "t100");
+
+        state.lock().unwrap().0 = 0;
+        let down = page(PageAsk::Network).unwrap();
+        assert_eq!(down.source, PageSource::Stored);
+        assert_eq!(names(&down)[0], "t100");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// An older directory server's answer to a page far down is the
+    /// list's start. It is not kept under the page's key (it would be the
+    /// page from then on, with no request to put it right), and one kept
+    /// before is not used: not from the cache, not for a 304, not when
+    /// the directory fails.
+    #[test]
+    fn a_page_not_at_its_place_is_not_kept() {
+        let (base, seen, state) = serve_offsets(250, false);
+        let cache = temp_cache("misplaced");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask);
+        let wrong = page(PageAsk::Network).unwrap();
+        assert!(!wrong.by_offset);
+        assert!(page(PageAsk::CacheAny).is_err(), "not kept");
+
+        // One kept before (by a build that did keep it)
+        let url = provider
+            .url(
+                "/stations",
+                &[("limit", "100".to_string()), ("offset", "100".to_string())],
+            )
+            .unwrap();
+        let body = br#"{"stations":[{"id":"st_0","name":"s0","streams":[{"url":"https://s0.example/"}]}],"total":250,"next_cursor":"100","snapshot":7}"#;
+        cache.put_with_etag(&format!("GET {url}"), body, Some("W/\"old\""));
+        assert!(page(PageAsk::CacheAny).is_err(), "not used");
+        state.lock().unwrap().0 = 0;
+        assert!(
+            page(PageAsk::Network).is_err(),
+            "not in the directory's place"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // The list's first page is its start either way: kept as before
+        state.lock().unwrap().0 = 7;
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!first.by_offset);
+        let kept = provider
+            .station_page(&filter, 0, 100, PageAsk::CacheFresh)
+            .unwrap();
+        assert_eq!(names(&kept)[0], "s0");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The directory's `Cache-Control` is kept to. Within `max-age` (less
+    /// `Age`) a page asked for from the directory sends nothing; past it
+    /// the page is asked about with its ETag (a 304, which starts the time
+    /// again), never asked for whole while it is unchanged. `no-cache`:
+    /// asked about each time. `no-store`: nothing is kept.
+    #[test]
+    fn cache_control_says_when_a_page_is_asked_about_and_whether_it_is_kept() {
+        let (base, seen, state) = serve_offsets(250, true);
+        let cache = temp_cache("cache-control");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask).unwrap();
+        let asked = || seen.lock().unwrap().len();
+        let headers = |value: &str| state.lock().unwrap().2 = value.to_string();
+
+        // What the directory sends today, a second of it left
+        headers("Cache-Control: public, max-age=60\r\nAge: 59\r\nVary: accept-encoding");
+        let first = page(PageAsk::Network);
+        assert_eq!(first.source, PageSource::Network);
+        assert!(first
+            .fresh_for
+            .is_some_and(|left| left <= Duration::from_secs(1)));
+        // Within it: served from the cache, nothing sent, also in a newer
+        // snapshot
+        state.lock().unwrap().0 = 8;
+        for _ in 0..3 {
+            let again = page(PageAsk::Network);
+            assert_eq!(again.source, PageSource::Cache { fresh: true });
+            assert_eq!(again.snapshot, Some(7));
+            assert!(again.fresh_for.is_some());
+        }
+        assert_eq!(asked(), 1, "nothing sent while it is fresh");
+        // Past it: asked about (a 304 with the snapshot), not asked for
+        std::thread::sleep(Duration::from_millis(1100));
+        let checked = page(PageAsk::Network);
+        assert_eq!(checked.source, PageSource::Unchanged);
+        assert_eq!(checked.snapshot, Some(8));
+        assert_eq!(asked(), 2);
+        // The 304 starts the time again
+        assert_eq!(
+            page(PageAsk::Network).source,
+            PageSource::Cache { fresh: true }
+        );
+        assert_eq!(asked(), 2);
+
+        // no-cache: asked about each time, still by ETag
+        std::thread::sleep(Duration::from_millis(1100));
+        headers("Cache-Control: no-cache, max-age=60");
+        for n in 3..=4 {
+            let each = page(PageAsk::Network);
+            assert_eq!(each.source, PageSource::Unchanged);
+            assert_eq!(each.fresh_for, None);
+            assert_eq!(asked(), n);
+        }
+        // s-maxage is the shared caches' time, not ours
+        headers("Cache-Control: public, s-maxage=600");
+        assert_eq!(page(PageAsk::Network).fresh_for, None);
+        assert_eq!(page(PageAsk::Network).source, PageSource::Unchanged);
+
+        // no-store, the rows changed: shown, and nothing is kept (not the
+        // page kept before either)
+        headers("Cache-Control: no-store");
+        state.lock().unwrap().1 = "t".into();
+        let unkept = page(PageAsk::Network);
+        assert_eq!(unkept.source, PageSource::Network);
+        assert_eq!(names(&unkept)[0], "t100");
+        assert!(provider
+            .station_page(&filter, 100, 100, PageAsk::CacheAny)
+            .is_err());
+        assert_eq!(page(PageAsk::Network).source, PageSource::Network);
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The development variable names a directory on this machine only
+    #[test]
+    fn the_dev_directory_is_on_this_machine_only() {
+        for (set, used) in [
+            ("http://127.0.0.1:8099/v1", Some("http://127.0.0.1:8099/v1")),
+            (
+                " http://localhost:8099/v1/ ",
+                Some("http://localhost:8099/v1"),
+            ),
+            ("http://[::1]:8099/v1", Some("http://[::1]:8099/v1")),
+            ("https://127.0.0.1/v1", Some("https://127.0.0.1/v1")),
+            ("http://192.168.1.5:8099/v1", None),
+            ("https://example.com/v1", None),
+            ("http://localhost.example.com/v1", None),
+            ("http://127.0.0.1.example.com/v1", None),
+            ("ftp://127.0.0.1/v1", None),
+            ("127.0.0.1:8099", None),
+            ("", None),
+        ] {
+            assert_eq!(dev_api_url(set).as_deref(), used, "{set:?}");
+        }
+    }
+
+    /// The live directory pages by offset (two requests):
+    /// `cargo test -p radiotrope-library live_pages_by_offset -- --ignored`
+    #[test]
+    #[ignore = "asks the live directory"]
+    fn live_pages_by_offset() {
+        let provider = RadiotropeProvider::with_base_url(RADIOTROPE_API_URL).unwrap();
+        let filter = StationFilter::default();
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        let total = first.total.expect("a total");
+        let last = (total - 1) / 100 * 100;
+        let end = provider
+            .station_page(&filter, last, 100, PageAsk::Network)
+            .unwrap();
+        eprintln!(
+            "total {total}, snapshots {:?}/{:?}, last page {} rows",
+            first.snapshot,
+            end.snapshot,
+            end.rows.len()
+        );
+        assert!(first.by_offset && end.by_offset);
+        assert_eq!(last + end.rows.len(), total);
     }
 
     #[test]
@@ -1280,6 +2065,56 @@ mod tests {
                 )
                 .unwrap();
         }
+    }
+
+    /// A page the response cache has fresh is answered from it alone, with
+    /// no request; one it has past its time, or not at all, is not (and
+    /// still nothing is sent)
+    #[test]
+    fn a_page_from_the_cache_only_sends_nothing() {
+        let (base, seen) = serve(five_stations);
+        let cache = temp_cache("cache-only");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let page = |p: &RadiotropeProvider, offset| {
+            p.search_filtered(&StationFilter::default(), 2, offset)
+        };
+        assert!(provider.from_cache_only(|p| page(p, 0)).is_none());
+        assert!(seen.lock().unwrap().is_empty(), "nothing sent");
+
+        // Two pages asked for once, then a new session (no cursors kept)
+        page(&provider, 0).unwrap();
+        page(&provider, 2).unwrap();
+        let asked = seen.lock().unwrap().len();
+        let again = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let cached = again
+            .from_cache_only(|p| page(p, 2))
+            .expect("from the cache");
+        assert_eq!(cached.stations.len(), 2);
+        assert!(
+            again.from_cache_only(|p| page(p, 4)).is_none(),
+            "never asked for"
+        );
+        assert_eq!(seen.lock().unwrap().len(), asked, "nothing sent");
+        // The thread asks the directory again as usual afterwards
+        assert_eq!(page(&again, 4).unwrap().stations.len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+
+        // Past its time: not served from the cache alone
+        make_old(&cache);
+        assert!(again.from_cache_only(|p| page(p, 2)).is_none());
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+
+        // A programme type given by name is looked up in a list the cache
+        // doesn't have: no answer, not "no such type, so no stations"
+        let jazz = StationFilter {
+            category: Some("Jazz music".into()),
+            ..Default::default()
+        };
+        assert!(again
+            .from_cache_only(|p| p.search_filtered(&jazz, 2, 0))
+            .is_none());
+        assert_eq!(seen.lock().unwrap().len(), asked + 1);
+        let _ = std::fs::remove_dir_all(cache.dir());
     }
 
     /// How long a list takes from the disk cache (what Search Stations

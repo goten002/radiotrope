@@ -2686,6 +2686,7 @@ fn set_results(ui: &App) {
             // The first, and a few more, have several streams to pick from
             streams: fixture_streams(stream_index(index, logo_index), index % 5 == 0),
             is_favorite: index < 2 || index == 7,
+            placeholder: false,
         },
     )));
     ui.set_browse_logos(model(results.iter().map(|result| logo(result.1))));
@@ -2800,6 +2801,10 @@ mod osk_tests;
 #[cfg(all(test, target_os = "linux", feature = "desktop"))]
 #[path = "labels_femtovg_test.rs"]
 mod labels_femtovg_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+#[path = "search_scroll_femtovg_measure.rs"]
+mod search_scroll_femtovg_measure;
 
 #[cfg(test)]
 #[path = "row_reuse_test.rs"]

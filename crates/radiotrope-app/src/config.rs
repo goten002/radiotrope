@@ -95,6 +95,30 @@ pub mod ui {
     /// and bursts of 30.
     pub const SEARCH_MIN_GAP: Duration = Duration::from_millis(250);
 
+    /// After a quiet moment this many requests may go at once (the two
+    /// pages at a page's edge, say); then [`SEARCH_MIN_GAP`] apart again.
+    /// Still 4 a second over time, far under the directory's bursts of 30.
+    pub const SEARCH_BURST: u32 = 3;
+
+    /// Pages of the Search Stations list held in memory (100 rows each):
+    /// the ones in view and nearest it. One let go comes back from the
+    /// disk cache in well under a millisecond.
+    pub const SEARCH_PAGES_KEPT: usize = 8;
+
+    /// The list moves faster than this (rows a second; a hard flick, the
+    /// thumb dragged, a free wheel): pages under the view are asked from
+    /// the directory only once it has stayed for [`SEARCH_SETTLE`]. What
+    /// the disk cache has is shown at any speed.
+    pub const SEARCH_FAST_ROWS_PER_SEC: f32 = 300.0;
+
+    /// How long a fast-moving list must rest before the pages under it are
+    /// asked for
+    pub const SEARCH_SETTLE: Duration = Duration::from_millis(120);
+
+    /// A page that came from a directory server behind the others (an
+    /// older snapshot) is asked about again no sooner than this
+    pub const SEARCH_BEHIND_RECHECK: Duration = Duration::from_secs(60);
+
     /// The longest Search Stations waits after a key before it searches
     /// what is typed. The wait follows the typist (see
     /// `text::TypingPace`): someone whose keys come 400 ms apart is not

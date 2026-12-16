@@ -33,6 +33,7 @@ fn results() -> Vec<BrowseStation> {
             codec: "MP3".into(),
             bitrate: 128,
             is_favorite: false,
+            placeholder: false,
         })
         .collect()
 }

@@ -39,6 +39,7 @@ mod remote_ui;
 mod renderer;
 mod row_logos;
 mod schedule_ui;
+mod search_pages;
 mod shortcuts;
 mod stats_ui;
 mod stream_edit;
