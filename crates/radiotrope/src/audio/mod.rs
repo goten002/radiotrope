@@ -17,7 +17,7 @@ pub mod recording;
 pub mod stats;
 pub mod types;
 
-pub use aac::{aac_decoder, fdk_version, AacDecoderKind};
+pub use aac::{aac_decoder, fdk_version, prefer_aac_decoder, AacDecoderKind};
 pub use analyzer::AnalyzingSource;
 pub use decoder::SymphoniaSource;
 pub use dsp::equalizer::{

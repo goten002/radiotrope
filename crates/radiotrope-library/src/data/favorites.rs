@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Favorites data file name
@@ -39,6 +40,8 @@ const ORPHAN_STATS_SECS: u64 = 90 * 24 * 60 * 60;
 /// Metadata describing a station to play (see [`FavoritesManager::resolve_play`])
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayMetadata {
+    /// The full selection, including stream order and audio details, when known.
+    pub station: Option<Arc<crate::data::types::Station>>,
     /// The stream to play: the station's default
     pub url: String,
     /// The station's other streams, tried in this order when `url`
@@ -56,6 +59,7 @@ impl PlayMetadata {
     /// backups, and what it shows
     pub fn of(station: &crate::data::types::Station) -> Self {
         Self {
+            station: Some(Arc::new(station.clone())),
             url: station.url.clone(),
             backups: station.backups(),
             name: Some(station.name.clone()),
@@ -722,6 +726,58 @@ impl FavoritesManager {
         })
     }
 
+    /// Repair an old playback-star save (one bare stream, no directory id)
+    /// when its station is played from the directory: the favorite whose
+    /// address is exactly one of `station`'s streams takes the directory
+    /// id and the streams it lacks. Its default, name, logo, place and
+    /// stats stay, and nothing is removed.
+    ///
+    /// A favorite the user gave streams or audio details, one from
+    /// another source, and a station that is a favorite already are left
+    /// alone. Returns whether a favorite changed.
+    pub fn adopt_directory(&mut self, station: &crate::data::types::Station, max: usize) -> bool {
+        use crate::data::types::Stream;
+        let Some(id) = station.provider_id.as_deref().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if station.provider != crate::providers::radiotrope::PROVIDER_ID {
+            return false;
+        }
+        self.reload_if_changed();
+        if self
+            .favorites
+            .values()
+            .any(|f| f.station.provider_id.as_deref() == Some(id))
+        {
+            return false;
+        }
+        // The stream the directory play starts with first, then the others
+        let bare = |fav: &Favorite, url: &str| {
+            fav.station.provider == "manual"
+                && fav.station.provider_id.is_none()
+                && fav.station.streams == [Stream::new(url)]
+        };
+        let Some(key) = std::iter::once(station.url.as_str())
+            .chain(station.streams.iter().map(|s| s.url.as_str()))
+            .filter(|url| station.streams.iter().any(|s| s.url == *url))
+            .map(|url| (url_to_id(url), url))
+            .find(|(key, url)| self.favorites.get(key).is_some_and(|fav| bare(fav, url)))
+            .map(|(key, _)| key)
+        else {
+            return false;
+        };
+        let Some(fav) = self.favorites.get_mut(&key) else {
+            return false;
+        };
+        let saved = &mut fav.station;
+        saved.provider.clone_from(&station.provider);
+        saved.provider_id.clone_from(&station.provider_id);
+        saved.merge_directory(station, max);
+        self.dirty = true;
+        self.generation += 1;
+        true
+    }
+
     /// Resolve the metadata for playing a station, favorites taking priority
     ///
     /// When the station is a favorite (see [`find_match`](Self::find_match)),
@@ -733,6 +789,7 @@ impl FavoritesManager {
             return request;
         };
         PlayMetadata {
+            station: Some(Arc::new(fav.station.clone())),
             url: fav.url().to_string(),
             backups: fav.station.backups(),
             name: Some(fav.name().to_string()),
@@ -2424,9 +2481,78 @@ mod tests {
     }
 
     #[test]
+    fn directory_play_repairs_only_an_exact_single_stream_save_offline() {
+        use crate::data::types::Stream;
+        let a = "http://a.test";
+        let b = "http://b.test";
+        let fresh = Station::new("Directory", a)
+            .with_provider("radiotrope", Some("id".into()))
+            .with_streams(vec![Stream::new(a), Stream::new(b)]);
+        let mut manager = empty_manager();
+        let old = Favorite::new("My name", a).with_logo("http://my.test/logo");
+        let key = old.id();
+        manager.add(old.clone()).unwrap();
+        manager.record_play(&key, 120).unwrap();
+        let stats = manager.stats(&key);
+        let path = temp_path();
+        manager.save_to(&path).unwrap();
+        assert!(manager.adopt_directory(&fresh, 12));
+        manager.save_to(&path).unwrap();
+        let manager = FavoritesManager::load_from(&path).unwrap();
+        let saved = manager.get(&key).unwrap();
+        assert_eq!(saved.station.name, old.station.name);
+        assert_eq!(saved.station.logo_url, old.station.logo_url);
+        assert_eq!(saved.station.provider_id, fresh.provider_id);
+        assert_eq!(saved.station.backups(), [b]);
+        assert_eq!(saved.url(), a);
+        assert_eq!(manager.stats(&key), stats);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        let mut manager = empty_manager();
+        let custom = Station::new("Custom", a)
+            .with_streams(vec![Stream::new(a), Stream::new("http://custom.test")]);
+        manager.add(Favorite::from_station(custom.clone())).unwrap();
+        assert!(!manager.adopt_directory(&fresh, 12));
+        assert_eq!(manager.get(&key).unwrap().station, custom);
+
+        let mut manager = empty_manager();
+        manager.add(old.clone()).unwrap();
+        // The station is a favorite already, under another default
+        let mut other = fresh.clone();
+        other.set_default(b);
+        manager.add(Favorite::from_station(other)).unwrap();
+        assert!(!manager.adopt_directory(&fresh, 12));
+        assert_eq!(manager.get(&key).unwrap().station, old.station);
+
+        // Saved while another of its streams was the one picked: it keeps
+        // that one as its default
+        let mut manager = empty_manager();
+        manager.add(Favorite::new("Mine", b)).unwrap();
+        assert!(manager.adopt_directory(&fresh, 12));
+        let saved = &manager.get_by_url(b).unwrap().station;
+        assert_eq!((saved.name.as_str(), saved.url.as_str()), ("Mine", b));
+        assert_eq!(saved.backups(), [a]);
+        assert_eq!(saved.provider_id, fresh.provider_id);
+        assert_eq!(manager.count(), 1);
+
+        // Audio details the user gave, or an address the directory doesn't
+        // list, make it the user's own
+        for own in [
+            Favorite::new("Mine", a).with_audio_info(Some("MP3".into()), Some(128)),
+            Favorite::new("Mine", "http://a.test/"),
+        ] {
+            let mut manager = empty_manager();
+            manager.add(own.clone()).unwrap();
+            assert!(!manager.adopt_directory(&fresh, 12));
+            assert_eq!(manager.get(&own.id()).unwrap().station, own.station);
+        }
+    }
+
+    #[test]
     fn test_resolve_play_favorite_wins() {
         let manager = manager_with_favorite();
         let resolved = manager.resolve_play(PlayMetadata {
+            station: None,
             backups: Vec::new(),
             url: "http://resolved.example/other".to_string(),
             name: Some("Search Name".to_string()),

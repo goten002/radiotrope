@@ -121,9 +121,15 @@ pub fn this_program() -> String {
         .unwrap_or_else(|| "radiotrope".into())
 }
 
-/// The line that adds Radiotrope on this computer
-pub fn local_line(app: AgentApp, exe: &str) -> String {
-    local_line_for(app, exe, SHELL)
+/// The line that adds Radiotrope on this computer. A player with a data
+/// folder of its own (`data_dir`) puts `--data-dir` in it, so that the
+/// agent reaches this player and not the usual one.
+pub fn local_line(app: AgentApp, exe: &str, data_dir: Option<&std::path::Path>) -> String {
+    let extra: Vec<String> = data_dir
+        .map(|dir| format!("--data-dir={}", dir.display()))
+        .into_iter()
+        .collect();
+    local_line_with(app, exe, &extra, SHELL)
 }
 
 /// The line that adds Radiotrope over the network; `token` is `None` when
@@ -141,19 +147,33 @@ pub fn no_network_line(app: AgentApp) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn local_line_for(app: AgentApp, exe: &str, shell: Shell) -> String {
+    local_line_with(app, exe, &[], shell)
+}
+
+/// The line that runs `exe --mcp` with `extra` arguments after it
+fn local_line_with(app: AgentApp, exe: &str, extra: &[String], shell: Shell) -> String {
     let path = quote(exe, shell);
+    let mut args = String::from("--mcp");
+    for arg in extra {
+        args.push(' ');
+        args.push_str(&quote(arg, shell));
+    }
+    let json_args: Vec<&str> = std::iter::once("--mcp")
+        .chain(extra.iter().map(String::as_str))
+        .collect();
     match app {
-        AgentApp::ClaudeCode => format!("claude mcp add radiotrope -- {path} --mcp"),
-        AgentApp::Codex => format!("codex mcp add radiotrope -- {path} --mcp"),
+        AgentApp::ClaudeCode => format!("claude mcp add radiotrope -- {path} {args}"),
+        AgentApp::Codex => format!("codex mcp add radiotrope -- {path} {args}"),
         // "--" keeps --mcp from being read as Gemini's own option
-        AgentApp::Gemini => format!("gemini mcp add -s user radiotrope {path} -- --mcp"),
+        AgentApp::Gemini => format!("gemini mcp add -s user radiotrope {path} -- {args}"),
         AgentApp::VsCode => vscode_line(
-            json!({ "name": "radiotrope", "command": exe, "args": ["--mcp"] }),
+            json!({ "name": "radiotrope", "command": exe, "args": json_args }),
             shell,
         ),
         AgentApp::Cursor | AgentApp::ClaudeDesktop => json!({
-            "mcpServers": { "radiotrope": { "command": exe, "args": ["--mcp"] } }
+            "mcpServers": { "radiotrope": { "command": exe, "args": json_args } }
         })
         .to_string(),
     }
@@ -309,6 +329,31 @@ mod tests {
             format!(
                 "claude mcp add --transport http radiotrope {URL} --header \"Authorization: Bearer <token>\""
             )
+        );
+    }
+
+    #[test]
+    fn a_player_with_a_data_folder_puts_it_in_every_line() {
+        let extra = ["--data-dir=/home/anna/Radio Test".to_string()];
+        let line = |app, shell| local_line_with(app, "/usr/bin/radiotrope", &extra, shell);
+        assert_eq!(
+            line(AgentApp::ClaudeCode, Shell::Unix),
+            "claude mcp add radiotrope -- /usr/bin/radiotrope --mcp '--data-dir=/home/anna/Radio Test'"
+        );
+        assert_eq!(
+            line(AgentApp::Gemini, Shell::Unix),
+            "gemini mcp add -s user radiotrope /usr/bin/radiotrope -- --mcp '--data-dir=/home/anna/Radio Test'"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&line(AgentApp::ClaudeDesktop, Shell::Unix)).unwrap();
+        assert_eq!(
+            json["mcpServers"]["radiotrope"]["args"],
+            serde_json::json!(["--mcp", "--data-dir=/home/anna/Radio Test"])
+        );
+        // Without one, the line is as it always was
+        assert_eq!(
+            local_line(AgentApp::Codex, "/usr/bin/radiotrope", None),
+            local_line_for(AgentApp::Codex, "/usr/bin/radiotrope", SHELL)
         );
     }
 

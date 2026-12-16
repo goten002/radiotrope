@@ -39,6 +39,19 @@ files in a "data" folder beside the programs and writes nothing to
 "Program Files". A portable copy runs as a player of its own, apart from
 an installed one.
 
+Another folder for everything: start radiotrope.exe with
+--data-dir="D:\Radio Test" (in a shortcut's Target, after the quotes). That
+player keeps all its files there and runs beside the usual one.
+
+If the window doesn't open
+--------------------------
+
+Some computers have no usable OpenGL driver (a VM, a remote desktop, an old
+graphics card). Radiotrope then says so. Start it with the software
+renderer: add --renderer=software to the shortcut's Target, after the
+quotes, or run "radiotrope.exe --renderer=software". Setting the variable
+RADIOTROPE_RENDERER=software does the same for every start.
+
 Windows SmartScreen
 -------------------
 

@@ -5,25 +5,25 @@
 use std::sync::{Arc, Mutex};
 
 use radiotrope_app::data::favorites::FavoritesManager;
+use radiotrope_app::data::types::Station;
 
 use crate::app::state::AppSnapshot;
 
 pub(super) use radiotrope_library::fallback::StreamList;
 
-/// Gives the backups of the station at a stream address, for a start that
-/// knows only the address (a scheduled entry)
-pub type BackupsOf = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+/// Gives the station at a stream address, for a start that knows only the
+/// address (a scheduled entry)
+pub type StationOf = Arc<dyn Fn(&str) -> Option<Station> + Send + Sync>;
 
-/// The [`BackupsOf`] the controller is given: a favorite's other streams,
-/// as they are when the station starts (it may have been edited since the
-/// entry was saved)
-pub fn favorite_backups(favorites: Arc<Mutex<FavoritesManager>>) -> BackupsOf {
+/// The [`StationOf`] the controller is given: the favorite with that
+/// address, with its streams as they are when the station starts (it may
+/// have been edited since the entry was saved)
+pub fn favorite_station(favorites: Arc<Mutex<FavoritesManager>>) -> StationOf {
     Arc::new(move |url| {
         let favorites = favorites.lock().unwrap_or_else(|e| e.into_inner());
         favorites
             .get_by_url(url)
-            .map(|favorite| favorite.station.backups())
-            .unwrap_or_default()
+            .map(|favorite| favorite.station.clone())
     })
 }
 

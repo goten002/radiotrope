@@ -231,7 +231,14 @@ pub(crate) fn show_agent_lines(ui: &App) {
     let token = ui.get_agents_token();
     let wants_token =
         McpAuth::ALL.get(ui.get_agents_auth().max(0) as usize) == Some(&McpAuth::Token);
-    ui.set_agents_local_command(setup::local_line(app, &setup::this_program()).into());
+    ui.set_agents_local_command(
+        setup::local_line(
+            app,
+            &setup::this_program(),
+            radiotrope_app::data::storage::data_dir_option(),
+        )
+        .into(),
+    );
     let network = (!url.is_empty())
         .then(|| setup::network_line(app, &url, wants_token.then_some(token.as_str())))
         .flatten();

@@ -8,6 +8,10 @@
 //!   `~/Library/LaunchAgents/app.radiotrope.Radiotrope.plist`, which
 //!   launchd reads when the user logs in
 //!
+//! A player with a data folder of its own (`--data-dir`) writes the option
+//! into the entry, so that it is the player started at login. There is one
+//! entry per user: turning it on in one player turns it off for another.
+//!
 //! Whether it is on is read from there, not from the settings, so removing
 //! the file or the value by hand (or in the desktop's own startup settings)
 //! shows in the menu.
@@ -49,6 +53,15 @@ fn program() -> io::Result<std::path::PathBuf> {
     std::env::current_exe()
 }
 
+/// The arguments the entry starts the program with: `--data-dir=<folder>`
+/// for a player with a data folder of its own, none otherwise
+#[cfg_attr(not(any(free_desktop, windows, target_os = "macos")), allow(dead_code))]
+fn arguments() -> Vec<String> {
+    radiotrope_app::data::storage::data_dir_option()
+        .map(|dir| vec![format!("--data-dir={}", dir.display())])
+        .unwrap_or_default()
+}
+
 #[cfg(free_desktop)]
 mod imp {
     use std::io;
@@ -83,7 +96,10 @@ mod imp {
                 std::fs::create_dir_all(dir)?;
             }
             let program = super::program()?;
-            std::fs::write(&path, desktop_entry(&program.to_string_lossy()))
+            std::fs::write(
+                &path,
+                desktop_entry(&program.to_string_lossy(), &super::arguments()),
+            )
         } else {
             match std::fs::remove_file(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -92,8 +108,13 @@ mod imp {
         }
     }
 
-    /// The autostart file that starts `program`
-    pub(super) fn desktop_entry(program: &str) -> String {
+    /// The autostart file that starts `program` with `args`
+    pub(super) fn desktop_entry(program: &str, args: &[String]) -> String {
+        let exec = std::iter::once(program)
+            .chain(args.iter().map(String::as_str))
+            .map(exec_arg)
+            .collect::<Vec<_>>()
+            .join(" ");
         format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -103,7 +124,7 @@ mod imp {
              Icon={}\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n",
-            exec_arg(program),
+            exec,
             radiotrope_app::config::APP_ID,
         )
     }
@@ -190,7 +211,10 @@ mod imp {
         let (key, value) = (wide(RUN_KEY), wide(VALUE));
         let status = if on {
             let program = super::program()?;
-            let command = wide(&format!("\"{}\"", program.display()));
+            let command = wide(&super::windows_command(
+                &program.display().to_string(),
+                &super::arguments(),
+            ));
             // SAFETY: valid, NUL-terminated wide strings; the size in bytes
             // includes the terminator, as REG_SZ wants
             unsafe {
@@ -216,6 +240,41 @@ mod imp {
             Err(io::Error::from_raw_os_error(status))
         }
     }
+}
+
+/// The Run value's command line: the program and each argument quoted as
+/// a Windows program reads them back (backslashes before a closing quote
+/// doubled)
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_command(program: &str, args: &[String]) -> String {
+    let quote = |arg: &str| {
+        let mut quoted = String::from("\"");
+        let mut backslashes = 0;
+        for c in arg.chars() {
+            match c {
+                '\\' => backslashes += 1,
+                '"' => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                    backslashes = 0;
+                }
+                _ => {
+                    quoted.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
+            }
+            if c != '\\' {
+                quoted.push(c);
+            }
+        }
+        quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+        quoted.push('"');
+        quoted
+    };
+    std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(quote)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The file moved with the program: if Start at Login is on for another
@@ -250,7 +309,11 @@ mod launch_agent {
     ///   background job to slow down;
     /// - `AssociatedBundleIdentifiers`: macOS 13+ lists it in Login Items
     ///   under the app's name and icon.
-    pub fn plist(program: &str) -> String {
+    pub fn plist(program: &str, args: &[String]) -> String {
+        let arguments: String = std::iter::once(program)
+            .chain(args.iter().map(String::as_str))
+            .map(|arg| format!("\t\t<string>{}</string>\n", xml_text(arg)))
+            .collect();
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -261,7 +324,7 @@ mod launch_agent {
              \t<string>{id}</string>\n\
              \t<key>ProgramArguments</key>\n\
              \t<array>\n\
-             \t\t<string>{program}</string>\n\
+             {arguments}\
              \t</array>\n\
              \t<key>RunAtLoad</key>\n\
              \t<true/>\n\
@@ -274,7 +337,6 @@ mod launch_agent {
              </dict>\n\
              </plist>\n",
             id = radiotrope_app::config::APP_ID,
-            program = xml_text(program),
         )
     }
 
@@ -305,14 +367,19 @@ mod launch_agent {
         }
     }
 
-    /// Write the file for `program`, or remove it
-    pub fn set_enabled_at(path: &Path, on: bool, program: &Path) -> io::Result<()> {
+    /// Write the file for `program` with `args`, or remove it
+    pub fn set_enabled_at(
+        path: &Path,
+        on: bool,
+        program: &Path,
+        args: &[String],
+    ) -> io::Result<()> {
         if on {
             let program = usable_program(program)?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(path, plist(program))
+            std::fs::write(path, plist(program, args))
         } else {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -341,18 +408,41 @@ mod launch_agent {
     }
 
     /// The file is on but starts another program than `program` (the app
-    /// was moved): write it again for this one. Leaves a file that is off,
-    /// or already right, alone.
-    pub fn keep_current_at(path: &Path, program: &Path) -> io::Result<bool> {
+    /// was moved), with the same `args`: write it again for this one.
+    /// Leaves a file that is off, already right, or for a player with
+    /// another data folder alone.
+    pub fn keep_current_at(path: &Path, program: &Path, args: &[String]) -> io::Result<bool> {
         let Some(text) = program.to_str() else {
             return Ok(false);
         };
         let stale = is_enabled_at(path)
-            && std::fs::read_to_string(path).is_ok_and(|written| written != plist(text));
+            && std::fs::read_to_string(path).is_ok_and(|written| {
+                written != plist(text, args) && program_arguments(&written).get(1..) == Some(args)
+            });
         if !stale {
             return Ok(false);
         }
-        set_enabled_at(path, true, program).map(|()| true)
+        set_enabled_at(path, true, program, args).map(|()| true)
+    }
+
+    /// The `<string>`s of `ProgramArguments`, as text
+    fn program_arguments(plist: &str) -> Vec<String> {
+        let Some((_, rest)) = plist.split_once("<key>ProgramArguments</key>") else {
+            return Vec::new();
+        };
+        let Some((array, _)) = rest.split_once("</array>") else {
+            return Vec::new();
+        };
+        array
+            .split("<string>")
+            .skip(1)
+            .filter_map(|item| item.split_once("</string>"))
+            .map(|(text, _)| {
+                text.replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+            })
+            .collect()
     }
 }
 
@@ -380,14 +470,14 @@ mod imp {
         } else {
             PathBuf::new()
         };
-        launch_agent::set_enabled_at(&path()?, on, &program)
+        launch_agent::set_enabled_at(&path()?, on, &program, &super::arguments())
     }
 
     pub fn keep_current() {
         let (Ok(path), Ok(program)) = (path(), super::program()) else {
             return;
         };
-        match launch_agent::keep_current_at(&path, &program) {
+        match launch_agent::keep_current_at(&path, &program, &super::arguments()) {
             Ok(true) => eprintln!("Start at Login now starts {}", program.display()),
             Ok(false) => {}
             // A copy that can't be started at login keeps the old file
@@ -424,7 +514,7 @@ mod tests {
 
     #[test]
     fn the_autostart_file_starts_this_program() {
-        let entry = desktop_entry("/usr/bin/radiotrope");
+        let entry = desktop_entry("/usr/bin/radiotrope", &[]);
         assert_eq!(
             entry,
             "[Desktop Entry]\n\
@@ -435,6 +525,18 @@ mod tests {
              Icon=app.radiotrope.Radiotrope\n\
              Terminal=false\n\
              X-GNOME-Autostart-enabled=true\n"
+        );
+    }
+
+    #[test]
+    fn a_player_with_a_data_folder_starts_with_it_at_login() {
+        let entry = desktop_entry(
+            "/usr/bin/radiotrope",
+            &["--data-dir=/home/anna/Radio Test".to_string()],
+        );
+        assert!(
+            entry.contains("\nExec=/usr/bin/radiotrope \"--data-dir=/home/anna/Radio Test\"\n"),
+            "{entry}"
         );
     }
 
@@ -457,16 +559,38 @@ mod tests {
         let path = dir.join("radiotrope.desktop");
 
         assert!(!is_enabled_at(&path), "no file");
-        std::fs::write(&path, desktop_entry("/usr/bin/radiotrope")).unwrap();
+        std::fs::write(&path, desktop_entry("/usr/bin/radiotrope", &[])).unwrap();
         assert!(is_enabled_at(&path));
         std::fs::write(
             &path,
-            desktop_entry("/usr/bin/radiotrope") + "Hidden=true\n",
+            desktop_entry("/usr/bin/radiotrope", &[]) + "Hidden=true\n",
         )
         .unwrap();
         assert!(!is_enabled_at(&path));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod windows_tests {
+    use super::windows_command;
+
+    #[test]
+    fn the_run_value_quotes_each_part_as_windows_reads_it() {
+        assert_eq!(
+            windows_command(r"C:\Program Files\Radiotrope\radiotrope.exe", &[]),
+            r#""C:\Program Files\Radiotrope\radiotrope.exe""#
+        );
+        assert_eq!(
+            windows_command(
+                r"C:\Apps\radiotrope.exe",
+                &[r"--data-dir=D:\Radio Test\".to_string()]
+            ),
+            // The backslash before the closing quote is doubled, or it
+            // would hide the quote
+            r#""C:\Apps\radiotrope.exe" "--data-dir=D:\Radio Test\\""#
+        );
     }
 }
 
@@ -488,7 +612,7 @@ mod launch_agent_tests {
     #[test]
     fn the_launch_agent_starts_this_program_at_login() {
         assert_eq!(
-            plist(PROGRAM),
+            plist(PROGRAM, &[]),
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
              \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -515,7 +639,10 @@ mod launch_agent_tests {
 
     #[test]
     fn a_path_is_written_as_xml_text() {
-        let text = plist("/Users/a&b/<Apps>/Radiotrope.app/Contents/MacOS/radiotrope");
+        let text = plist(
+            "/Users/a&b/<Apps>/Radiotrope.app/Contents/MacOS/radiotrope",
+            &[],
+        );
         assert!(
             text.contains(
                 "<string>/Users/a&amp;b/&lt;Apps&gt;/Radiotrope.app/Contents/MacOS/radiotrope</string>"
@@ -523,7 +650,10 @@ mod launch_agent_tests {
             "{text}"
         );
         // Spaces and other letters need nothing
-        let text = plist("/Users/Άννα/My Apps/Radiotrope.app/Contents/MacOS/radiotrope");
+        let text = plist(
+            "/Users/Άννα/My Apps/Radiotrope.app/Contents/MacOS/radiotrope",
+            &[],
+        );
         assert!(
             text.contains(
                 "<string>/Users/Άννα/My Apps/Radiotrope.app/Contents/MacOS/radiotrope</string>"
@@ -546,12 +676,12 @@ mod launch_agent_tests {
         let path = path_in(&home);
         assert!(!is_enabled_at(&path), "no file");
         // Off with no file: nothing to do, and no error
-        set_enabled_at(&path, false, Path::new("")).unwrap();
+        set_enabled_at(&path, false, Path::new(""), &[]).unwrap();
 
         // `Library/LaunchAgents` is made when missing (a new account)
-        set_enabled_at(&path, true, Path::new(PROGRAM)).unwrap();
+        set_enabled_at(&path, true, Path::new(PROGRAM), &[]).unwrap();
         assert!(is_enabled_at(&path));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), plist(PROGRAM));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plist(PROGRAM, &[]));
 
         // macOS's own tool reads it as a property list
         #[cfg(target_os = "macos")]
@@ -570,7 +700,7 @@ mod launch_agent_tests {
             assert_eq!(String::from_utf8_lossy(&program.stdout).trim(), PROGRAM);
         }
 
-        set_enabled_at(&path, false, Path::new("")).unwrap();
+        set_enabled_at(&path, false, Path::new(""), &[]).unwrap();
         assert!(!path.exists());
         assert!(!is_enabled_at(&path));
         let _ = std::fs::remove_dir_all(&home);
@@ -582,7 +712,7 @@ mod launch_agent_tests {
         let path = path_in(&home);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let disabled = |value: &str| {
-            plist(PROGRAM).replace(
+            plist(PROGRAM, &[]).replace(
                 "</dict>",
                 &format!("\t<key>Disabled</key>\n\t{value}\n</dict>"),
             )
@@ -601,7 +731,7 @@ mod launch_agent_tests {
         let translocated = Path::new(
             "/private/var/folders/ab/T/AppTranslocation/1234/d/Radiotrope.app/Contents/MacOS/radiotrope",
         );
-        let error = set_enabled_at(&path, true, translocated).unwrap_err();
+        let error = set_enabled_at(&path, true, translocated, &[]).unwrap_err();
         assert!(error.to_string().contains("Applications"), "{error}");
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&home);
@@ -615,14 +745,52 @@ mod launch_agent_tests {
         let now = Path::new(PROGRAM);
 
         // Off: stays off
-        assert!(!keep_current_at(&path, now).unwrap());
+        assert!(!keep_current_at(&path, now, &[]).unwrap());
         assert!(!path.exists());
 
-        set_enabled_at(&path, true, old).unwrap();
-        assert!(keep_current_at(&path, now).unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), plist(PROGRAM));
+        set_enabled_at(&path, true, old, &[]).unwrap();
+        assert!(keep_current_at(&path, now, &[]).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plist(PROGRAM, &[]));
         // Right already
-        assert!(!keep_current_at(&path, now).unwrap());
+        assert!(!keep_current_at(&path, now, &[]).unwrap());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_player_with_a_data_folder_starts_with_it_at_login() {
+        let args = ["--data-dir=/Users/anna/Radio Test".to_string()];
+        let text = plist(PROGRAM, &args);
+        assert!(
+            text.contains(&format!(
+                "\t<array>\n\t\t<string>{PROGRAM}</string>\n\
+                 \t\t<string>--data-dir=/Users/anna/Radio Test</string>\n\t</array>\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn another_players_entry_is_left_alone() {
+        let home = temp_home("other-player");
+        let path = path_in(&home);
+        let old = Path::new("/Users/anna/Downloads/Radiotrope.app/Contents/MacOS/radiotrope");
+        let now = Path::new(PROGRAM);
+        let own = ["--data-dir=/Users/anna/Radio Test".to_string()];
+        // The usual player's entry: a player with a data folder doesn't take
+        // it over by starting
+        set_enabled_at(&path, true, old, &[]).unwrap();
+        assert!(!keep_current_at(&path, now, &own).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            plist(old.to_str().unwrap(), &[])
+        );
+        // Its own entry moves with the app
+        set_enabled_at(&path, true, old, &own).unwrap();
+        assert!(keep_current_at(&path, now, &own).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            plist(PROGRAM, &own)
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }

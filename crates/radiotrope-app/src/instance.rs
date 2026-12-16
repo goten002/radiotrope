@@ -22,6 +22,13 @@
 //!   pipe of any name, so a client talks only to a pipe whose server runs as
 //!   its own user. The lock file lives in the local app data folder.
 //!
+//! A player started with a data folder of its own (`--data-dir`) is a
+//! player apart, with its own lock and socket: on Linux and the BSDs in
+//! `$XDG_RUNTIME_DIR/radiotrope-<hash of the folder>`, on macOS in the
+//! folder's `local` folder (the temp folder's fallback gets the hash too),
+//! on Windows in a pipe named by the hash. Without the option nothing
+//! moves.
+//!
 //! A connection starts with one line saying what it wants ([`HELLO_MCP`],
 //! [`HELLO_SHOW`] or [`HELLO_QUIT`]); an MCP session follows the first.
 
@@ -233,12 +240,15 @@ fn allow_to_come_forward(pid: u32) {
 }
 
 /// Start the player as its own process, detached from ours, so that it keeps
-/// playing after the agent that started it has gone
-pub fn spawn_player() -> io::Result<()> {
+/// playing after the agent that started it has gone. `args` are the
+/// start-up options (`radiotrope --mcp --renderer=software` starts the
+/// player with `--renderer=software`).
+pub fn spawn_player(args: &[std::ffi::OsString]) -> io::Result<()> {
     use std::process::{Command, Stdio};
 
     let mut cmd = Command::new(player_program()?);
-    cmd.stdin(Stdio::null())
+    cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // Not the agent's working folder, which the player would keep busy (a
@@ -469,15 +479,19 @@ fn pipe_name(sid: &str, dir: &Path) -> String {
     }
 }
 
-/// FNV-1a of the path, without regard to case (Windows paths ignore it)
-#[cfg(any(windows, test))]
+/// FNV-1a of the path. On Windows and macOS without regard to case, as
+/// their file systems usually ignore it; on Linux and the BSDs `/x/Radio`
+/// and `/x/radio` are two folders, so two players.
 fn path_hash(dir: &Path) -> u64 {
-    dir.to_string_lossy()
-        .to_lowercase()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+    let text = dir.to_string_lossy();
+    let text = if cfg!(any(windows, target_os = "macos")) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    };
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Who a process runs as: its user's SID, e.g. "S-1-5-21-...-1001"
@@ -579,13 +593,18 @@ fn runtime_dir() -> io::Result<PathBuf> {
 
     // SAFETY: getuid has no preconditions and cannot fail
     let uid = unsafe { libc::getuid() };
-    let temp = || std::env::temp_dir().join(format!("radiotrope-{uid}"));
+    // The folder as the file system knows it: a link to it, or `..` in
+    // the path, finds the same player
+    let own = radiotrope_app::data::storage::data_dir_option()
+        .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+    let own = own.as_deref();
+    let temp = || std::env::temp_dir().join(temp_dir_name(uid, own));
     let dir = if cfg!(target_os = "macos") {
         let local = radiotrope_app::data::storage::local_dir().ok();
         mac_runtime_dir(local, temp)
     } else {
         match session_runtime_dir() {
-            Some(base) => base.join("radiotrope"),
+            Some(base) => base.join(runtime_dir_name(own)),
             None => temp(),
         }
     };
@@ -617,6 +636,26 @@ fn runtime_dir() -> io::Result<PathBuf> {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
+}
+
+/// The socket's folder in the session's runtime folder: `radiotrope`, or
+/// for a player with a data folder of its own (`own`),
+/// `radiotrope-<hash of that folder>`
+#[cfg(unix)]
+fn runtime_dir_name(own: Option<&Path>) -> String {
+    match own {
+        None => "radiotrope".into(),
+        Some(dir) => format!("radiotrope-{:016x}", path_hash(dir)),
+    }
+}
+
+/// The socket's folder in the temp folder, of user `uid`
+#[cfg(unix)]
+fn temp_dir_name(uid: u32, own: Option<&Path>) -> String {
+    match own {
+        None => format!("radiotrope-{uid}"),
+        Some(dir) => format!("radiotrope-{uid}-{:016x}", path_hash(dir)),
+    }
 }
 
 /// The longest path of a Unix socket on macOS: `sun_path` has 104 bytes,
@@ -756,6 +795,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_data_folder_of_its_own_gets_a_socket_of_its_own() {
+        // Without one, nothing moves
+        assert_eq!(runtime_dir_name(None), "radiotrope");
+        assert_eq!(temp_dir_name(1000, None), "radiotrope-1000");
+        let a = Path::new("/home/anna/radio-test");
+        let b = Path::new("/home/anna/radio-work");
+        assert!(runtime_dir_name(Some(a)).starts_with("radiotrope-"));
+        assert_ne!(runtime_dir_name(Some(a)), runtime_dir_name(None));
+        assert_ne!(runtime_dir_name(Some(a)), runtime_dir_name(Some(b)));
+        assert_eq!(runtime_dir_name(Some(a)), runtime_dir_name(Some(a)));
+        assert!(temp_dir_name(1000, Some(a)).starts_with("radiotrope-1000-"));
+        assert_ne!(temp_dir_name(1000, Some(a)), temp_dir_name(1000, Some(b)));
+        // Case tells two folders apart where the file system does
+        let upper = Path::new("/home/anna/Radio-Test");
+        assert_eq!(
+            runtime_dir_name(Some(a)) == runtime_dir_name(Some(upper)),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
+    fn players_with_different_folders_each_hold_a_lock() {
+        let a = scratch_dir("own-a");
+        let b = scratch_dir("own-b");
+        let first = acquire_in(a.clone());
+        let second = acquire_in(b.clone());
+        assert!(matches!(first, Acquire::Primary(_)));
+        assert!(matches!(second, Acquire::Primary(_)));
+        // The same folder: the second start hands over
+        assert!(matches!(acquire_in(a.clone()), Acquire::Running));
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_mac_socket_is_beside_the_settings_unless_its_path_is_too_long() {
         let temp = || PathBuf::from("/tmp/radiotrope-501");
         let local = PathBuf::from("/Users/anna/Library/Application Support/radiotrope");
@@ -800,11 +876,13 @@ mod tests {
         assert!(portable_a.starts_with(&format!("radiotrope-{sid}-")));
         assert_ne!(portable_a, format!("radiotrope-{sid}"));
         assert_ne!(portable_a, portable_b);
-        // Windows paths ignore case
-        assert_eq!(
-            portable_a,
-            pipe_name(sid, Path::new("d:/radiotrope/DATA/local"))
-        );
+        // Windows paths ignore case (the pipe is Windows' only)
+        if cfg!(windows) {
+            assert_eq!(
+                portable_a,
+                pipe_name(sid, Path::new("d:/radiotrope/DATA/local"))
+            );
+        }
     }
 
     #[cfg(windows)]

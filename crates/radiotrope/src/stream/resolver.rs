@@ -975,5 +975,66 @@ mod tests {
             assert_eq!(resolved.info.stream_type, StreamType::Hls);
             assert_eq!(resolved.info.original_url, server.url("/radio"));
         }
+
+        fn gzip(text: &str) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        #[test]
+        fn a_gzipped_hls_playlist_behind_a_plain_address_plays_hls() {
+            // Nothing in the address says playlist, so it is opened as a
+            // stream: the gzipped playlist must not reach the decoder
+            let server = TestServer::start();
+            server.route("/radio", Route::redirect(&server.url("/hls/live")));
+            server.route(
+                "/hls/live",
+                Route::new(gzip(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n\
+                     #EXTINF:2.0,\nseg1.aac\n",
+                ))
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .header("Content-Encoding", "gzip"),
+            );
+            server.route("/hls/seg1.aac", Route::new(frame(2048)));
+
+            let resolved = StreamResolver::resolve(&server.url("/radio")).unwrap();
+            assert_eq!(resolved.info.stream_type, StreamType::Hls);
+            assert_eq!(resolved.info.resolved_url, server.url("/hls/live"));
+            for path in ["/radio", "/hls/live", "/hls/seg1.aac"] {
+                assert_eq!(
+                    server.request_header(path, "Accept-Encoding"),
+                    None,
+                    "{path}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_gzipped_playlist_behind_a_script_leads_to_its_station() {
+            let server = TestServer::start();
+            server.route(
+                "/listen.php?id=7",
+                Route::new(gzip(&format!(
+                    "[playlist]\nFile1={}\n",
+                    server.url("/live")
+                )))
+                .header("Content-Type", "audio/x-scpls")
+                .header("Content-Encoding", "gzip"),
+            );
+            let audio = frame(4096);
+            server.route("/live", station(audio.clone()));
+
+            let resolved = StreamResolver::resolve(&server.url("/listen.php?id=7")).unwrap();
+            assert_eq!(resolved.info.stream_type, StreamType::Direct);
+            assert_eq!(resolved.info.resolved_url, server.url("/live"));
+            let mut start = vec![0u8; 64];
+            let mut reader = resolved.reader;
+            reader.read_exact(&mut start).unwrap();
+            assert_eq!(start, audio[..64]);
+        }
     }
 }

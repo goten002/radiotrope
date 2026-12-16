@@ -384,6 +384,7 @@ mod offline_tests {
                 name: None,
                 logo_url: None,
                 country: None,
+                station: None,
                 provider_id: None,
             });
             assert_eq!(play.url, expected.url());

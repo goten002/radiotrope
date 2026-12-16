@@ -205,9 +205,10 @@ fn parent_pid() -> Option<u32> {
     None
 }
 
-/// `radiotrope --mcp`: relay stdin and stdout to the running player. Returns
-/// the process exit code.
-pub fn run_relay() -> i32 {
+/// `radiotrope --mcp`: relay stdin and stdout to the running player,
+/// starting one with the start-up options `player_args` when none runs.
+/// Returns the process exit code.
+pub fn run_relay(player_args: &[std::ffi::OsString]) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -219,7 +220,7 @@ pub fn run_relay() -> i32 {
         }
     };
     let code = runtime.block_on(async {
-        let conn = match connect_or_start().await {
+        let conn = match connect_or_start(player_args).await {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("radiotrope: cannot reach the player: {e}");
@@ -240,7 +241,9 @@ pub fn run_relay() -> i32 {
     code
 }
 
-async fn connect_or_start() -> std::io::Result<interprocess::local_socket::tokio::Stream> {
+async fn connect_or_start(
+    player_args: &[std::ffi::OsString],
+) -> std::io::Result<interprocess::local_socket::tokio::Stream> {
     match instance::connect().await {
         Ok(conn) => return Ok(conn),
         // Another user's socket or pipe, or one we may not open: a player
@@ -248,7 +251,7 @@ async fn connect_or_start() -> std::io::Result<interprocess::local_socket::tokio
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(e),
         Err(_) => {}
     }
-    let started = start_player_if_none(instance::acquire())?;
+    let started = start_player_if_none(instance::acquire(), player_args)?;
     let deadline = Instant::now() + START_WAIT;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -278,12 +281,15 @@ async fn connect_or_start() -> std::io::Result<interprocess::local_socket::tokio
 /// did. One that holds it may still be starting up, so it is waited for
 /// instead; a second player would only show its window, or, without the
 /// lock, run beside it where agents can't reach it.
-fn start_player_if_none(found: Acquire) -> std::io::Result<bool> {
+fn start_player_if_none(
+    found: Acquire,
+    player_args: &[std::ffi::OsString],
+) -> std::io::Result<bool> {
     match found {
         Acquire::Primary(lock) => {
             // Let go, for the player to take
             drop(lock);
-            instance::spawn_player()?;
+            instance::spawn_player(player_args)?;
             Ok(true)
         }
         Acquire::Running => Ok(false),
@@ -551,10 +557,10 @@ mod tests {
     #[test]
     fn a_player_is_started_only_when_none_holds_the_lock() {
         // One that holds the lock is waited for
-        assert!(!start_player_if_none(Acquire::Running).unwrap());
+        assert!(!start_player_if_none(Acquire::Running, &[]).unwrap());
         // Without the lock a player would run where agents can't reach it
         let unavailable = Acquire::Unavailable(std::io::ErrorKind::PermissionDenied.into());
-        let e = start_player_if_none(unavailable).unwrap_err();
+        let e = start_player_if_none(unavailable, &[]).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
     }
 

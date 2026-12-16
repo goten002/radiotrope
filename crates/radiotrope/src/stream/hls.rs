@@ -779,16 +779,17 @@ struct HttpFailure {
     temporary: bool,
 }
 
-/// GET `url`, returning the final URL (after redirects) and the body,
-/// which may be at most `max_bytes` long. Stopped by `cancel`, and given
-/// up after [`MAX_DOWNLOAD_SECS`].
+/// GET the playlist at `url`, returning the final URL (after redirects)
+/// and the body, unpacked (see [`read_playlist_body`]), which may be at most
+/// `max_bytes` long. Stopped by `cancel`, and given up after
+/// [`MAX_DOWNLOAD_SECS`].
 fn http_get(
     client: &reqwest::blocking::Client,
     url: &str,
     max_bytes: usize,
     cancel: &StreamCancel,
 ) -> std::result::Result<(Url, Vec<u8>), HttpFailure> {
-    http_get_part(client, url, None, max_bytes, cancel)
+    get(client, url, None, max_bytes, cancel, true)
 }
 
 /// A part of a resource, as `#EXT-X-BYTERANGE` and the `BYTERANGE` of
@@ -826,15 +827,27 @@ fn init_key(url: &str) -> String {
     }
 }
 
-/// [`http_get`] for `part` of the resource, when one is given. A server
-/// that knows no ranges sends the whole resource, and the part is cut out
-/// of it.
+/// GET a segment: [`http_get`] for `part` of the resource, when one is
+/// given, with the body as it came. A server that knows no ranges sends
+/// the whole resource, and the part is cut out of it.
 fn http_get_part(
     client: &reqwest::blocking::Client,
     url: &str,
     part: Option<Part>,
     max_bytes: usize,
     cancel: &StreamCancel,
+) -> std::result::Result<(Url, Vec<u8>), HttpFailure> {
+    get(client, url, part, max_bytes, cancel, false)
+}
+
+/// [`http_get`] (`playlist`) or [`http_get_part`]
+fn get(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    part: Option<Part>,
+    max_bytes: usize,
+    cancel: &StreamCancel,
+    playlist: bool,
 ) -> std::result::Result<(Url, Vec<u8>), HttpFailure> {
     let network = |e: RadioError| HttpFailure {
         reason: e.to_string(),
@@ -870,7 +883,11 @@ fn http_get_part(
     let budget = Duration::from_secs(MAX_DOWNLOAD_SECS);
     // 206 is the part asked for; 200 is everything
     let whole = part.filter(|_| status != reqwest::StatusCode::PARTIAL_CONTENT);
-    match read_body(response, max_bytes, cancel, budget) {
+    let body = match playlist {
+        true => read_playlist_body(response, max_bytes, cancel, budget),
+        false => read_body(response, max_bytes, cancel, budget),
+    };
+    match body {
         Ok(Some(body)) => match whole {
             None => Ok((final_url, body)),
             Some((start, len)) => usize::try_from(start)
@@ -944,6 +961,98 @@ pub(crate) fn read_body(
 /// Why a body longer than `max_bytes` wasn't read
 pub(crate) fn too_large(max_bytes: usize) -> String {
     format!("larger than {} MB", max_bytes >> 20)
+}
+
+/// [`read_body`] for a playlist, unpacked if the server compressed it.
+///
+/// No request asks for compression: the stream clients are built with
+/// `.gzip(false)`, so they send no `Accept-Encoding` and unpack nothing,
+/// and segments and streams come as they are. But some CDNs gzip
+/// playlists anyway (RTP's Fastly nodes, for `chunklist.m3u8`). A body is
+/// unpacked when its `Content-Encoding` says gzip or deflate and it is
+/// packed that way (see [`unpacker`]). `max_bytes` bounds the packed body
+/// and the unpacked playlist both, so a small body that unpacks to
+/// gigabytes stops at the limit.
+pub(crate) fn read_playlist_body(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+    cancel: &StreamCancel,
+    budget: Duration,
+) -> Result<Option<Vec<u8>>> {
+    let coding = content_coding(response.headers());
+    let Some(body) = read_body(response, max_bytes, cancel, budget)? else {
+        return Ok(None);
+    };
+    unpack(&coding, body, max_bytes)
+}
+
+/// A reply's `Content-Encoding`, in lower case; empty without one
+pub(crate) fn content_coding(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// What unpacks `body`, if `coding` (see [`content_coding`]) says it is
+/// packed and it is. A body that isn't what its coding says is left alone:
+/// servers also put `Content-Encoding` on what they never packed.
+///
+/// "deflate" is zlib (RFC 1950) by the standard, and bare deflate (RFC
+/// 1951) from the servers that got it wrong, which browsers read too. The
+/// bare kind has no header to know it by, so it is whatever isn't zlib
+/// and isn't text, as a playlist that came unpacked would be.
+fn unpacker<'a>(coding: &str, body: &'a [u8]) -> Option<Box<dyn Read + 'a>> {
+    let is_text = || {
+        body.iter()
+            .all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
+    };
+    match (coding, body) {
+        // Each member in turn, if several were joined
+        ("gzip" | "x-gzip", [0x1f, 0x8b, ..]) => {
+            Some(Box::new(flate2::read::MultiGzDecoder::new(body)))
+        }
+        // zlib's two header bytes, which neither text nor bare deflate
+        // starts with
+        ("deflate", [first, second, ..])
+            if first & 0x0f == 8 && u16::from_be_bytes([*first, *second]) % 31 == 0 =>
+        {
+            Some(Box::new(flate2::read::ZlibDecoder::new(body)))
+        }
+        ("deflate", _) if !is_text() => Some(Box::new(flate2::read::DeflateDecoder::new(body))),
+        _ => None,
+    }
+}
+
+/// `body` unpacked if it is packed ([`unpacker`]), or `None` if that is
+/// more than `max_bytes`. Unpacking stops there: no more is ever held.
+fn unpack(coding: &str, body: Vec<u8>, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let Some(unpacked) = unpacker(coding, &body) else {
+        return Ok(Some(body));
+    };
+    let mut playlist = Vec::new();
+    unpacked
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut playlist)
+        .map_err(|e| RadioError::Stream(format!("Playlist sent as {coding}: {e}")))?;
+    Ok((playlist.len() <= max_bytes).then_some(playlist))
+}
+
+/// The start of what `head` unpacks to, when `head` is the start of a
+/// packed body: enough to tell a playlist (`playlist::sniff_playlist`)
+/// where a stream was expected. `None` for a body that isn't packed.
+pub(crate) fn unpacked_head(coding: &str, head: &[u8]) -> Option<Vec<u8>> {
+    /// More than any sniff needs
+    const HEAD_BYTES: u64 = 16 * 1024;
+    let mut start = Vec::new();
+    // The body is cut short, so this ends in an error: what came out
+    // before it is the start all the same
+    let _ = unpacker(coding, head)?
+        .take(HEAD_BYTES)
+        .read_to_end(&mut start);
+    Some(start)
 }
 
 /// What an HLS address turned out to serve
@@ -1026,9 +1135,10 @@ pub(crate) fn resolve_hls(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let content = read_body(response, MAX_PLAYLIST_BYTES, cancel, wait)?.ok_or_else(|| {
-            RadioError::Stream(format!("HLS playlist {}", too_large(MAX_PLAYLIST_BYTES)))
-        })?;
+        let content =
+            read_playlist_body(response, MAX_PLAYLIST_BYTES, cancel, wait)?.ok_or_else(|| {
+                RadioError::Stream(format!("HLS playlist {}", too_large(MAX_PLAYLIST_BYTES)))
+            })?;
 
         // Without `#EXT-X-` tags, an `#EXTM3U` list is a plain one
         let kind = sniff_playlist(content_type.as_deref(), &content);
@@ -3397,6 +3507,261 @@ mod tests {
                 "{err}"
             );
             assert_eq!(server.hits("/seg1.ts"), 0);
+        }
+
+        // --- compressed playlists ---
+
+        fn gzip(data: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        fn zlib(data: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        /// A master playlist and its media playlist, both sent gzipped
+        /// whatever the request asks for, as RTP's CDN does
+        fn gzipped_station(server: &TestServer, audio: &[u8]) {
+            let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\n\
+                          chunklist.m3u8\n";
+            server.route(
+                "/live/playlist.m3u8",
+                Route::new(gzip(master.as_bytes())).header("Content-Encoding", "gzip"),
+            );
+            server.route(
+                "/live/chunklist.m3u8",
+                Route::new(gzip(vod(&["seg1.ts"]).as_bytes())).header("Content-Encoding", "gzip"),
+            );
+            server.route("/live/seg1.ts", Route::new(plain_ts(audio)));
+        }
+
+        #[test]
+        fn gzipped_playlists_are_unpacked() {
+            let server = TestServer::start();
+            let audio = frame(300);
+            gzipped_station(&server, &audio);
+            let master = server.url("/live/playlist.m3u8");
+
+            assert_eq!(
+                resolve_hls_url(&master).unwrap(),
+                server.url("/live/chunklist.m3u8")
+            );
+            let media = resolve_hls_url(&master).unwrap();
+            let (mut reader, _) = HlsReader::new(&media, None).unwrap();
+            assert_eq!(first_chunk(&mut reader), audio);
+        }
+
+        #[test]
+        fn no_request_asks_for_compression() {
+            let server = TestServer::start();
+            let audio = frame(300);
+            gzipped_station(&server, &audio);
+            let media = resolve_hls_url(&server.url("/live/playlist.m3u8")).unwrap();
+            let (mut reader, _) = HlsReader::new(&media, None).unwrap();
+            assert_eq!(first_chunk(&mut reader), audio);
+
+            for path in [
+                "/live/playlist.m3u8",
+                "/live/chunklist.m3u8",
+                "/live/seg1.ts",
+            ] {
+                assert!(server.hits(path) > 0, "{path}");
+                assert_eq!(
+                    server.request_header(path, "Accept-Encoding"),
+                    None,
+                    "{path}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_deflated_playlist_is_unpacked() {
+            let server = TestServer::start();
+            let audio = frame(300);
+            server.route(
+                "/index.m3u8",
+                Route::new(zlib(vod(&["seg1.ts"]).as_bytes()))
+                    .header("Content-Encoding", "deflate"),
+            );
+            server.route("/seg1.ts", Route::new(plain_ts(&audio)));
+            let (mut reader, _) = HlsReader::new(&server.url("/index.m3u8"), None).unwrap();
+            assert_eq!(first_chunk(&mut reader), audio);
+        }
+
+        #[test]
+        fn a_plain_playlist_said_to_be_gzipped_is_read_as_it_is() {
+            let server = TestServer::start();
+            let audio = frame(300);
+            server.route(
+                "/index.m3u8",
+                Route::new(vod(&["seg1.ts"])).header("Content-Encoding", "gzip"),
+            );
+            server.route("/seg1.ts", Route::new(plain_ts(&audio)));
+            let (mut reader, _) = HlsReader::new(&server.url("/index.m3u8"), None).unwrap();
+            assert_eq!(first_chunk(&mut reader), audio);
+        }
+
+        #[test]
+        fn a_gzipped_playlist_is_limited_by_its_unpacked_size() {
+            let server = TestServer::start();
+            // 4 MB and 1 byte of text, which packs to a few KB
+            let padding = "#".repeat(MAX_PLAYLIST_BYTES + 1 - vod(&["seg1.ts"]).len());
+            let playlist = format!("{}{padding}", vod(&["seg1.ts"]));
+            let packed = gzip(playlist.as_bytes());
+            assert!(packed.len() < MAX_PLAYLIST_BYTES / 100);
+            server.route(
+                "/index.m3u8",
+                Route::new(packed).header("Content-Encoding", "gzip"),
+            );
+            server.route("/seg1.ts", Route::new(plain_ts(&frame(300))));
+
+            let err = resolve_hls_url(&server.url("/index.m3u8"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("HLS playlist larger than 4 MB"), "{err}");
+
+            // One byte less fits
+            let playlist = &playlist[..playlist.len() - 1];
+            server.route(
+                "/fits.m3u8",
+                Route::new(gzip(playlist.as_bytes())).header("Content-Encoding", "gzip"),
+            );
+            assert!(resolve_hls_url(&server.url("/fits.m3u8")).is_ok());
+        }
+
+        #[test]
+        fn a_broken_gzipped_playlist_is_an_error() {
+            let server = TestServer::start();
+            let mut packed = gzip(vod(&["seg1.ts"]).as_bytes());
+            packed.truncate(packed.len() / 2);
+            server.route(
+                "/index.m3u8",
+                Route::new(packed).header("Content-Encoding", "gzip"),
+            );
+            let err = resolve_hls_url(&server.url("/index.m3u8"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Playlist sent as gzip"), "{err}");
+        }
+
+        /// The most a playlist may unpack to in these tests
+        const LIMIT: usize = MAX_PLAYLIST_BYTES;
+
+        /// Deflate with no zlib header around it, as some servers send
+        /// for "deflate"
+        fn bare_deflate(data: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        }
+
+        #[test]
+        fn deflate_is_unpacked_with_a_zlib_header_and_without() {
+            let playlist = vod(&["seg1.ts", "seg2.ts"]).into_bytes();
+            for level in 0..=9 {
+                let level = flate2::Compression::new(level);
+                use std::io::Write;
+                let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                encoder.write_all(&playlist).unwrap();
+                let packed = encoder.finish().unwrap();
+                assert_eq!(
+                    unpack("deflate", packed, LIMIT).unwrap().as_ref(),
+                    Some(&playlist)
+                );
+                let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
+                encoder.write_all(&playlist).unwrap();
+                let packed = encoder.finish().unwrap();
+                assert_eq!(
+                    unpack("deflate", packed, LIMIT).unwrap().as_ref(),
+                    Some(&playlist)
+                );
+            }
+            // A playlist that was never packed, whatever the header says
+            for plain in [&playlist[..], b"[playlist]\nFile1=http://a/b\n", b"h", b""] {
+                assert_eq!(
+                    unpack("deflate", plain.to_vec(), LIMIT).unwrap().as_deref(),
+                    Some(plain)
+                );
+            }
+            // And over HTTP
+            let server = TestServer::start();
+            server.route(
+                "/index.m3u8",
+                Route::new(bare_deflate(&playlist)).header("Content-Encoding", "Deflate"),
+            );
+            assert!(resolve_hls_url(&server.url("/index.m3u8")).is_ok());
+        }
+
+        #[test]
+        fn gzip_members_joined_together_are_all_unpacked() {
+            let playlist = vod(&["seg1.ts", "seg2.ts"]).into_bytes();
+            let (first, second) = playlist.split_at(playlist.len() / 2);
+            let packed = [gzip(first), gzip(second)].concat();
+            assert_eq!(
+                unpack("gzip", packed.clone(), LIMIT).unwrap(),
+                Some(playlist.clone())
+            );
+            assert_eq!(
+                unpack("x-gzip", packed.clone(), LIMIT).unwrap(),
+                Some(playlist)
+            );
+            // Packed bytes are only unpacked when the reply says they are
+            for coding in ["", "identity", "br", "deflate, gzip"] {
+                assert_eq!(
+                    unpack(coding, packed.clone(), LIMIT).unwrap(),
+                    Some(packed.clone()),
+                    "{coding}"
+                );
+            }
+        }
+
+        #[test]
+        fn unpacking_stops_at_the_limit() {
+            // 256 MB of zeros in about 250 KB: never unpacked beyond the
+            // limit
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let zeros = vec![0u8; 1 << 20];
+            for _ in 0..256 {
+                std::io::Write::write_all(&mut encoder, &zeros).unwrap();
+            }
+            let bomb = encoder.finish().unwrap();
+            assert!(bomb.len() < LIMIT);
+            assert_eq!(unpack("gzip", bomb.clone(), LIMIT).unwrap(), None);
+            // The same without gzip's 10 byte header: bare deflate
+            assert_eq!(unpack("deflate", bomb[10..].to_vec(), LIMIT).unwrap(), None);
+        }
+
+        #[test]
+        fn the_start_of_a_packed_body_is_enough_to_tell_a_playlist() {
+            let names: Vec<String> = (0..2000).map(|n| format!("seg{n}.ts")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let playlist = vod(&names).into_bytes();
+            for (coding, packed) in [
+                ("gzip", gzip(&playlist)),
+                ("deflate", zlib(&playlist)),
+                ("deflate", bare_deflate(&playlist)),
+            ] {
+                // The first piece of the body only
+                let head = unpacked_head(coding, &packed[..packed.len() / 4]).unwrap();
+                assert!(head.len() >= 1024, "{coding}: {}", head.len());
+                assert!(playlist.starts_with(&head), "{coding}");
+                assert_eq!(sniff_playlist(None, &head), PlaylistCheck::Hls);
+            }
+            // Not packed: nothing to unpack
+            assert_eq!(unpacked_head("gzip", &playlist), None);
+            assert_eq!(unpacked_head("", &gzip(&playlist)), None);
+            assert_eq!(unpacked_head("gzip", &[0x1f, 0x8b]), Some(Vec::new()));
         }
 
         #[test]

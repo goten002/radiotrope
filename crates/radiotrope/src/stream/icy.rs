@@ -22,6 +22,7 @@ use crate::config::network::{
 };
 use crate::config::timeouts::{RECONNECT_GIVE_UP_SECS, STREAM_CONNECT_TIMEOUT_SECS};
 use crate::error::{RadioError, Result};
+use crate::stream::hls::{content_coding, unpacked_head};
 use crate::stream::id3::Id3Scanner;
 use crate::stream::metadata::{
     extract_icy_title_as, MetadataSink, MetadataSource, StationText, StreamMetadata,
@@ -170,6 +171,7 @@ impl IcyReader {
 
         let metaint = headers.metaint;
         let scan_id3 = scans_for_id3(url, headers.content_type.as_deref());
+        let coding = content_coding(&response.headers);
 
         // Channels for audio data and metadata
         let (audio_tx, audio_rx) = bounded::<Vec<u8>>(AUDIO_CHANNEL_BOUND);
@@ -220,7 +222,11 @@ impl IcyReader {
         // text must not reach the decoder
         let web_page = is_web_page(headers.content_type.as_deref());
         if metaint == 0 || web_page {
-            let kind = sniff_playlist(headers.content_type.as_deref(), &initial_data);
+            // Which a CDN can have gzipped unasked, as the playlists that
+            // are fetched as such (`hls::read_playlist_body`)
+            let unpacked = unpacked_head(&coding, &initial_data);
+            let head = unpacked.as_deref().unwrap_or(&initial_data);
+            let kind = sniff_playlist(headers.content_type.as_deref(), head);
             if kind != PlaylistCheck::NotPlaylist {
                 cancel.cancel();
                 return Ok(Opened::Playlist(kind));
@@ -1537,6 +1543,9 @@ mod tests {
             );
             let (mut reader, rx) = IcyReader::new(&server.url("/live"), None).unwrap();
             assert_eq!(read_audio(&mut reader, audio.len()), audio);
+            // Nothing asks for compression, which would change no stream
+            // but isn't wanted on one either
+            assert_eq!(server.request_header("/live", "Accept-Encoding"), None);
             assert_eq!(
                 next_title(&rx),
                 Some(("Track One".to_string(), MetadataSource::Id3v2))

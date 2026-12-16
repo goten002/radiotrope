@@ -114,6 +114,21 @@ struct View {
     favorites_note: Option<&'static str>,
 }
 
+/// The tooltip's first line: "Radiotrope", and for a player with a data
+/// folder of its own (`--data-dir`) that folder, to tell two tray icons
+/// apart
+fn tooltip_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| name_with_folder(radiotrope_app::data::storage::data_dir_option()))
+}
+
+fn name_with_folder(dir: Option<&std::path::Path>) -> String {
+    match dir {
+        None => "Radiotrope".into(),
+        Some(dir) => format!("Radiotrope ({})", dir.display()),
+    }
+}
+
 /// The header of a station that didn't start
 const FAILED: &str = "Can't connect";
 const NO_FAVORITES: &str = "No favorites yet";
@@ -138,10 +153,11 @@ impl View {
             PlayerPhase::Playing => station.clone(),
             _ => "Not playing".to_string(),
         };
+        let name = tooltip_name();
         let mut tooltip = match (active, song.is_empty()) {
-            (false, _) => "Radiotrope".to_string(),
-            (true, true) => format!("Radiotrope\n{station}"),
-            (true, false) => format!("Radiotrope\n{station}\n{song}"),
+            (false, _) => name.to_string(),
+            (true, true) => format!("{name}\n{station}"),
+            (true, false) => format!("{name}\n{station}\n{song}"),
         };
         if p.phase == PlayerPhase::Failed && !station.is_empty() {
             tooltip.push_str(&format!("\n{station}{SEPARATOR}{FAILED}"));
@@ -274,7 +290,7 @@ impl Tray {
         .map_err(|e| e.to_string())?;
         let icon = TrayIconBuilder::new()
             .with_id(TRAY_ID)
-            .with_tooltip("Radiotrope")
+            .with_tooltip(tooltip_name())
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(MENU_ON_LEFT_CLICK);
         // macOS draws the glyph itself, as a template image: black on a
@@ -892,6 +908,10 @@ mod tests {
         let v = View::of(&Player::default());
         assert_eq!(v.header, "Not playing");
         assert_eq!(v.tooltip, "Radiotrope");
+        assert_eq!(
+            name_with_folder(Some(std::path::Path::new("/home/anna/Radio Test"))),
+            "Radiotrope (/home/anna/Radio Test)"
+        );
         assert_eq!(v.play_label, "Play");
         assert!(!v.can_play);
         assert!(!v.can_record);

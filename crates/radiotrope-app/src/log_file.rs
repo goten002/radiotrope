@@ -9,7 +9,7 @@
 //! - macOS: `~/Library/Logs/radiotrope/radiotrope.log`, where Console.app
 //!   lists it under Log Reports
 //!
-//! and in portable mode, the `data\local` folder beside the program. The
+//! and with `--data-dir` (or in portable mode) the `local` folder in it. The
 //! file is started afresh past 1 MB, the old one kept as `radiotrope.old.log`.
 
 // The kiosk build has no log file: only the path's "none" is used there
@@ -40,7 +40,7 @@ pub fn path() -> Option<PathBuf> {
         return None;
     }
     let dirs = radiotrope_app::data::storage::data_dirs();
-    let dir = if cfg!(windows) || dirs.portable.is_some() {
+    let dir = if cfg!(windows) || dirs.root.is_some() {
         dirs.local.clone()?
     } else if cfg!(target_os = "macos") {
         mac_log_dir(&dirs::home_dir()?)
@@ -218,10 +218,7 @@ mod tests {
     #[test]
     fn the_linux_log_is_in_the_state_folder() {
         let path = path().unwrap();
-        if radiotrope_app::data::storage::data_dirs()
-            .portable
-            .is_none()
-        {
+        if radiotrope_app::data::storage::data_dirs().root.is_none() {
             assert!(path.ends_with("radiotrope/radiotrope.log"), "{path:?}");
             assert!(path.starts_with(dirs::state_dir().unwrap()), "{path:?}");
         }

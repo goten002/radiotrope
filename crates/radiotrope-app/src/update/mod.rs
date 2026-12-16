@@ -5,7 +5,8 @@
 //! of what the build allows (`RADIOTROPE_UPDATES` when it was compiled, set
 //! by the packages a package manager updates), what the installed package
 //! says (an `update-mode` file), what the user's environment says
-//! (`RADIOTROPE_UPDATES` again, when the player starts) and what the way it
+//! (`RADIOTROPE_UPDATES` again, when the player starts), what the command
+//! line says (`--updates`, for this run) and what the way it
 //! was installed can do: only an install by the Windows setup program and
 //! an AppImage replace themselves.
 //!
@@ -108,6 +109,8 @@ pub struct Limits<'a> {
     pub build: Mode,
     /// `RADIOTROPE_UPDATES` in the environment
     pub env: Option<&'a str>,
+    /// `--updates`, which clap has checked
+    pub arg: Option<Mode>,
     /// What the mode files say
     pub files: &'a [String],
     pub install: &'a InstallKind,
@@ -124,6 +127,9 @@ pub fn resolve(limits: &Limits) -> Mode {
     if let Some(env) = limits.env {
         mode = mode.min(Mode::limit(env));
     }
+    if let Some(arg) = limits.arg {
+        mode = mode.min(arg);
+    }
     for file in limits.files {
         mode = mode.min(Mode::limit(file));
     }
@@ -135,6 +141,16 @@ pub fn resolve(limits: &Limits) -> Mode {
 pub struct Policy {
     pub mode: Mode,
     pub install: InstallKind,
+}
+
+/// `--updates`, once given
+static FROM_ARGUMENT: OnceLock<Mode> = OnceLock::new();
+
+/// Lower the mode for this run (`--updates`). Call it before [`policy`]
+/// is first used: `false` if that was too late. Like every limit, it can
+/// only lower the mode.
+pub fn limit_this_run(mode: Mode) -> bool {
+    FROM_ARGUMENT.set(mode).is_ok()
 }
 
 /// This run's policy, worked out once
@@ -159,6 +175,7 @@ pub fn policy() -> &'static Policy {
         let mode = resolve(&Limits {
             build,
             env: env.as_deref(),
+            arg: FROM_ARGUMENT.get().copied(),
             files: &files,
             install: &install,
             key_set: verify::key_is_set(),
@@ -274,6 +291,7 @@ mod tests {
         Limits {
             build,
             env: None,
+            arg: None,
             files: &[],
             install,
             key_set: true,
@@ -327,6 +345,36 @@ mod tests {
             ..limits(Mode::Notify, &setup)
         };
         assert_eq!(resolve(&raised), Mode::Notify);
+    }
+
+    #[test]
+    fn the_argument_lowers_it_and_never_raises_it() {
+        let setup = InstallKind::WindowsSetup;
+        let arg = |build, mode| Limits {
+            arg: Some(mode),
+            ..limits(build, &setup)
+        };
+        assert_eq!(resolve(&arg(Mode::SelfUpdate, Mode::Off)), Mode::Off);
+        assert_eq!(resolve(&arg(Mode::SelfUpdate, Mode::Notify)), Mode::Notify);
+        assert_eq!(
+            resolve(&arg(Mode::SelfUpdate, Mode::SelfUpdate)),
+            Mode::SelfUpdate
+        );
+        // A notify build stays notify
+        assert_eq!(resolve(&arg(Mode::Notify, Mode::SelfUpdate)), Mode::Notify);
+        // A mode file's off beats the argument's self
+        let files = ["off".to_string()];
+        let with_file = Limits {
+            files: &files,
+            ..arg(Mode::SelfUpdate, Mode::SelfUpdate)
+        };
+        assert_eq!(resolve(&with_file), Mode::Off);
+        // And the environment's notify beats it too
+        let with_env = Limits {
+            env: Some("notify"),
+            ..arg(Mode::SelfUpdate, Mode::SelfUpdate)
+        };
+        assert_eq!(resolve(&with_env), Mode::Notify);
     }
 
     #[test]

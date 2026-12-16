@@ -28,6 +28,7 @@ Play it yourself, from your phone, or let your AI assistant drive it over the
 - [Station checker (radiotrope-probe)](#station-checker-radiotrope-probe)
 - [Raspberry Pi appliance (experimental)](#raspberry-pi-appliance-experimental)
 - [Supported streams and formats](#supported-streams-and-formats)
+- [Command line and environment](#command-line-and-environment)
 - [Project layout](#project-layout)
 - [Development](#development)
 - [License](#license)
@@ -245,9 +246,12 @@ why (`AAC: Media Foundation failed on 8 packets in a row: going on with
 libfdk-aac`), and the first time also which decoder that is:
 `AAC decoder, second choice: FDK (system), libfdk-aac decoder <version>` or
 `AAC decoder, second choice: built-in AAC-LC` and why. To compare the
-decoders, `RADIOTROPE_AAC_DECODER=audiotoolbox`, `=mediafoundation` (or
-`=mf`), `=fdk` or `=built-in` (or `=builtin`) picks one that the system has;
-if it doesn't have it, the log says so and the usual choice plays.
+decoders, start a program with `--aac-decoder=audiotoolbox`,
+`=mediafoundation` (or `=mf`), `=fdk` or `=built-in` (or `=builtin`), or set
+`RADIOTROPE_AAC_DECODER` to one of those names; the option wins over the
+variable. It picks one that the system has; if it doesn't have it, the log
+says so and the usual choice plays. A name the option doesn't know is an
+error; one the variable doesn't know is a warning in the log.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,
@@ -503,6 +507,10 @@ To turn updates down or off:
   or write that word into a file named `update-mode`: in
   `/etc/radiotrope/` or `<prefix>/share/radiotrope/` on Linux, next to
   `radiotrope.exe` on Windows.
+- For one start: `radiotrope --updates=off` (or `notify`), for example in a
+  shortcut.
+- The lowest of all these wins: `self` anywhere lowers nothing, and nothing
+  raises what another one holds back.
 - When building: `RADIOTROPE_UPDATES=off|notify|self make` (or `cargo build`)
   sets the most the build will ever do. Nothing at run time can raise it.
   Distribution packages should build with `off`.
@@ -513,7 +521,8 @@ Favorites, listening stats, settings, schedules and pairings are JSON files in
 the config folder: `~/.config/radiotrope/` on Linux,
 `~/Library/Application Support/radiotrope/` on macOS and
 `%APPDATA%\radiotrope\` on Windows (in [portable mode](#windows),
-`data\config\` next to the program). They are written atomically with a backup,
+`data\config\` next to the program; with
+[`--data-dir`](#command-line-and-environment), `config` in that folder). They are written atomically with a backup,
 and two open players see each other's favorite changes.
 
 On macOS the cache (station logos, directory answers) is in
@@ -521,8 +530,9 @@ On macOS the cache (station logos, directory answers) is in
 default. Choosing Desktop, Documents or Downloads as the recordings folder
 makes macOS ask once whether Radiotrope may use it.
 
-Logging goes through the standard `log` crate: set `RUST_LOG`, for example
-`RUST_LOG=radiotrope=debug`, to see more.
+Logging goes through the standard `log` crate: start with
+`--log-level=debug` (or set `RADIOTROPE_LOG_LEVEL=debug`) to see more, or
+set `RUST_LOG` for a detailed filter.
 
 ## AI agents (MCP)
 
@@ -732,6 +742,74 @@ amplifier, including WiFi settings and an on-screen keyboard. See
 
 Streams reconnect with backoff after network drops, and a stalled or silent
 stream is detected and reported.
+
+## Command line and environment
+
+Each start-up option has an environment variable with the same name:
+`--kebab-name` and `RADIOTROPE_KEBAB_NAME`. The option wins over the
+variable, and both over the settings. An option applies to that start only
+and is never saved. A bad option value is an error; a bad variable value is
+a warning in the log, and the default is used.
+
+| Option | Variable | Programs | What it does |
+|--------|----------|----------|--------------|
+| `--renderer=auto\|femtovg\|software` | `RADIOTROPE_RENDERER` | radiotrope | How the window is drawn. `software` needs no graphics driver: use it when the window doesn't open (a VM, a remote session). `auto` is Slint's choice, as before. The Raspberry Pi build takes `auto` and `software` |
+| `--data-dir=<DIR>` | `RADIOTROPE_DATA_DIR` | radiotrope, radiotrope-cli | Everything in one folder (made if missing): `config`, `cache` and `local` (the log). It runs as a player of its own, beside the usual one; `--quit` and agents' lines with the same option reach it |
+| `--aac-decoder=<NAME>` | `RADIOTROPE_AAC_DECODER` | all three | `audiotoolbox`, `mediafoundation` (`mf`), `fdk` or `built-in` (`builtin`): see [AAC+ stations](#aac-stations-he-aac) |
+| `--updates=off\|notify\|self` | `RADIOTROPE_UPDATES` | radiotrope | Lowers the update mode for this start; it never raises it. See [Updates](#updates). A variable value it can't read means `off` |
+| `--log-level=<LEVEL>` | `RADIOTROPE_LOG_LEVEL` | all three | `error`, `warn`, `info`, `debug` or `trace`: how much Radiotrope logs on stderr (and in the app's log file); other libraries log their errors only |
+
+Other variables:
+
+| Variable | What it does |
+|----------|--------------|
+| `RUST_LOG` | A detailed log filter (env_logger's), for example `RUST_LOG=radiotrope=debug,reqwest=info`. `--log-level` and `RADIOTROPE_LOG_LEVEL` win over it |
+| `SLINT_BACKEND` | Slint's own choice of backend and renderer, for example `winit-software`. Its renderer is used when `--renderer` is `auto` |
+| `NO_COLOR` | No colors in `radiotrope-cli` and `radiotrope-probe` |
+| `RADIOTROPE_UPDATES` at build time | The most the build will ever do about updates (see [Updates](#updates)) |
+
+Actions, which do something and exit, have no variable: `--mcp`
+(`--standalone`), `--quit`, and `--help` and `--version` everywhere.
+
+A second start while the player runs only brings its window forward: its
+start-up options are left out, and the player keeps its own. `radiotrope --mcp`
+with options starts the player with them when none runs.
+
+When the window can't open, or an option is wrong, the player says so on
+stderr and in its log file, and in a message box where nobody reads those:
+always on Windows, and on macOS and Linux when it wasn't started from a
+terminal. On Linux and the BSDs the box needs `zenity`; without it the
+message is on stderr and in the log only. `radiotrope --mcp` never shows a
+box: the agent's program reads its stderr.
+
+More about `--data-dir`:
+
+- A folder that can't be made is an error, from the option and from the
+  variable alike: the player doesn't fall back to the usual folders. In the
+  Flatpak and the Snap, pick a folder the sandbox can write to.
+- Each folder has its own player: `--quit`, a second start and agents reach
+  the player of the same folder. Two folders whose names differ only in
+  upper and lower case are two players on Linux and the BSDs, one on
+  Windows and macOS.
+- Start at Login is one entry per user (a file on Linux and macOS, the
+  `Radiotrope` Run value on Windows). Turned on in a player with a data
+  folder, the entry starts that player, with the option, and no longer the
+  usual one; every player's tick shows the one entry. A Windows portable
+  copy does the same with its own path.
+
+Examples:
+
+```sh
+radiotrope --renderer=software          # no usable OpenGL
+radiotrope --data-dir="$HOME/radio-test"   # a separate player and settings
+radiotrope --data-dir="$HOME/radio-test" --quit
+radiotrope-cli --aac-decoder=built-in jazz
+radiotrope --log-level=debug 2>log.txt
+```
+
+On Windows, add an option to a shortcut's Target, after the quotes:
+`"C:\...\radiotrope.exe" --renderer=software`. On macOS:
+`open -a Radiotrope --args --renderer=software`.
 
 ## Project layout
 

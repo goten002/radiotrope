@@ -784,6 +784,38 @@ fn only_local_addresses_count_as_the_local_network() {
 }
 
 #[tokio::test]
+async fn a_phone_saves_the_playing_station_by_url() {
+    use radiotrope_app::data::types::{Station, Stream};
+    let player = Player::start();
+    let token = player.pair("phone-1").await;
+    let url = "http://news.test/live";
+    let station = Station::new("News", url)
+        .with_provider("radiotrope", Some("news-id".into()))
+        .with_streams(vec![
+            Stream::new(url),
+            Stream::new("http://news.test/backup"),
+        ]);
+    {
+        let mut state = player.state.lock().unwrap();
+        state.station_url = Some(url.into());
+        state.station = Some(Arc::new(station.clone()));
+    }
+    let (status, added) = player
+        .request(
+            "POST",
+            "/v1/favorites",
+            Some(&token),
+            Some(json!({"url":url})),
+        )
+        .await;
+    assert_eq!(status, 201, "{added}");
+    assert_eq!(added["provider_id"], "news-id");
+    assert_eq!(added["name"], "News");
+    let favorites = FavoritesManager::load_from(&player.dir.join("favorites.json")).unwrap();
+    assert_eq!(favorites.get_by_url(url).unwrap().station, station);
+}
+
+#[tokio::test]
 async fn a_phone_edits_orders_and_removes_favorites() {
     let player = Player::start();
     let token = player.pair("phone-1").await;

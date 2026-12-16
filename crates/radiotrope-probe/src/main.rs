@@ -32,17 +32,22 @@ enum Output {
 
 /// Warnings and errors only: the report says what happened
 const DEFAULT_LOG: &str = "error,radiotrope=warn";
-/// The engine's messages, one line each on stderr. `RUST_LOG` changes how
-/// much (for example `RUST_LOG=radiotrope=debug`).
-fn init_logging() {
+/// The engine's messages, one line each on stderr. `--log-level` (`level`),
+/// `RADIOTROPE_LOG_LEVEL` or `RUST_LOG` change how much (for example
+/// `--log-level=debug`).
+fn init_logging(level: Option<&str>) {
     use std::io::Write;
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG))
+    let filter = radiotrope::log_level::filter_from_env(level, DEFAULT_LOG);
+    env_logger::Builder::new()
+        .parse_filters(&filter.filter)
         .format(|out, record| writeln!(out, "{}", record.args()))
         .init();
+    if let Some(warning) = filter.warning {
+        log::warn!("{warning}");
+    }
 }
 
 fn main() {
-    init_logging();
     let args = match Args::try_parse() {
         Ok(args) => args,
         Err(e) => {
@@ -55,6 +60,14 @@ fn main() {
             std::process::exit(code);
         }
     };
+    init_logging(args.log_level.as_deref());
+    if let Some(kind) = args
+        .aac_decoder
+        .as_deref()
+        .and_then(radiotrope::audio::AacDecoderKind::from_name)
+    {
+        radiotrope::audio::prefer_aac_decoder(kind);
+    }
     std::process::exit(run(args));
 }
 
@@ -341,4 +354,25 @@ fn show_progress() -> bool {
 /// the codes as text.
 fn terminal_codes() -> bool {
     !cfg!(windows) || std::env::var_os("WT_SESSION").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::builder::TypedValueParser;
+    use radiotrope::audio::AacDecoderKind;
+
+    #[test]
+    fn the_aac_decoder_names_are_the_engines() {
+        let values: Vec<_> = super::args::aac_decoders()
+            .possible_values()
+            .unwrap()
+            .collect();
+        let names: Vec<&str> = values.iter().map(|v| v.get_name()).collect();
+        assert_eq!(names, AacDecoderKind::NAMES);
+        for value in &values {
+            for name in value.get_name_and_aliases() {
+                assert!(AacDecoderKind::from_name(name).is_some(), "{name}");
+            }
+        }
+    }
 }

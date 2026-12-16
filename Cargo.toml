@@ -48,6 +48,9 @@ crossbeam-channel = "0.5"
 reqwest = { version = "0.13", default-features = false, features = [
     "blocking", "rustls", "http2", "form", "json", "gzip"
 ] }
+# Playlists that a CDN gzips although nobody asked (stream/hls.rs,
+# `read_playlist_body`). reqwest's gzip has it in the programs already.
+flate2 = "1.1"
 
 ### GUI
 slint = { version = "1.18", default-features = false, features = [

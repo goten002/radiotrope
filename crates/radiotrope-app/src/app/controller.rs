@@ -136,15 +136,16 @@ pub struct AppController {
     /// The backups that came with a Play or Step, until its station is
     /// made the current one
     new_backups: Option<Vec<String>>,
+    new_station: Option<Arc<radiotrope_app::data::types::Station>>,
     /// Asked for more streams when every one of a station's failed (see
     /// [`fresh_streams`])
     stream_finder: Option<fresh_streams::StreamFinder>,
     /// The `play_seq` of the station it was last asked about: it is asked
     /// once a start
     stream_finder_asked: Option<u64>,
-    /// The backups of a station started by its address alone (a scheduled
-    /// entry): see [`fallback::favorite_backups`]
-    backups_of: Option<fallback::BackupsOf>,
+    /// The station started by its address alone (a scheduled entry): see
+    /// [`fallback::favorite_station`]
+    station_of: Option<fallback::StationOf>,
     /// Told the state after every change the controller makes (see
     /// [`AppController::with_observer`])
     observer: Option<StateObserver>,
@@ -198,9 +199,10 @@ impl AppController {
             unreported: None,
             streams: fallback::StreamList::default(),
             new_backups: None,
+            new_station: None,
             stream_finder: None,
             stream_finder_asked: None,
-            backups_of: None,
+            station_of: None,
             observer: None,
         }
     }
@@ -360,6 +362,7 @@ impl AppController {
             AppCommand::Play {
                 url,
                 backups,
+                station,
                 name,
                 logo_url,
                 country,
@@ -368,6 +371,7 @@ impl AppController {
                 // The schedule's entry is over: the user picked a station
                 self.release_schedule();
                 self.new_backups = Some(backups);
+                self.new_station = station;
                 let seq = self.start_new(&url, name, logo_url, country);
                 if let Some(taken) = taken {
                     // An agent that stopped waiting has dropped its end
@@ -378,6 +382,7 @@ impl AppController {
             AppCommand::Step {
                 url,
                 backups,
+                station,
                 name,
                 logo_url,
                 country,
@@ -385,6 +390,7 @@ impl AppController {
                 // The schedule's entry is over: the user picked a station
                 self.release_schedule();
                 self.new_backups = Some(backups);
+                self.new_station = station;
                 self.count_start(&url);
                 self.step_to(&url, name, logo_url, country);
             }
@@ -620,19 +626,28 @@ impl AppController {
         }
     }
 
-    /// Find the backups of a station started by its address alone (see
-    /// [`fallback::favorite_backups`])
-    pub fn with_backups_of(mut self, backups_of: fallback::BackupsOf) -> Self {
-        self.backups_of = Some(backups_of);
+    /// Find the station started by its address alone (see
+    /// [`fallback::favorite_station`])
+    pub fn with_station_of(mut self, station_of: fallback::StationOf) -> Self {
+        self.station_of = Some(station_of);
         self
     }
 
-    /// The backups of the station at `url`, as far as is known
-    pub(super) fn backups_of(&self, url: &str) -> Vec<String> {
-        self.backups_of
+    /// The station at `url` with all its streams, as far as is known: the
+    /// favorite with that address, else the station the player last had
+    /// when it is the same one
+    pub(super) fn station_of(
+        &self,
+        url: &str,
+    ) -> Option<Arc<radiotrope_app::data::types::Station>> {
+        self.station_of
             .as_ref()
-            .map(|backups_of| backups_of(url))
-            .unwrap_or_default()
+            .and_then(|station_of| station_of(url))
+            .map(Arc::new)
+            .or_else(|| {
+                let state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.station.clone().filter(|station| station.url == url)
+            })
     }
 
     /// Ask `finder` for more streams when every one of a station's
@@ -822,6 +837,7 @@ impl AppController {
         // A station picked comes with its streams, and starts with its
         // default. One started again (a reconnect, a retry) keeps the
         // streams it has and starts with the one that last played.
+        let replace = self.new_backups.is_some() || !self.streams.is_station(url);
         match self.new_backups.take() {
             Some(backups) => self.streams = fallback::StreamList::new(url, backups),
             None if self.streams.is_station(url) => self.streams.restart(),
@@ -830,6 +846,9 @@ impl AppController {
 
         {
             let mut state = self.shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            if replace {
+                state.station = self.new_station.take();
+            }
             state.play_seq += 1;
             state.station_url = Some(url.to_string());
             fallback::show(&self.streams, &mut state);
@@ -1720,6 +1739,7 @@ mod tests {
             // The window starts one first: it asks for nothing back
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                station: None,
                 backups: Vec::new(),
                 name: None,
                 logo_url: None,
@@ -1729,6 +1749,7 @@ mod tests {
             let (taken, mut seq) = tokio::sync::oneshot::channel();
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                station: None,
                 backups: Vec::new(),
                 name: Some("Agent FM".into()),
                 logo_url: None,
@@ -1746,6 +1767,7 @@ mod tests {
             let (mut controller, state) = controller();
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                station: None,
                 backups: Vec::new(),
                 name: Some("Silent FM".into()),
                 logo_url: Some("http://silent.test/logo.png".into()),
@@ -1763,6 +1785,7 @@ mod tests {
             // The next station without one doesn't keep it
             controller.handle_command(AppCommand::Play {
                 url: silent_station(),
+                station: None,
                 backups: Vec::new(),
                 name: None,
                 logo_url: None,
@@ -1846,6 +1869,7 @@ mod tests {
         fn step(controller: &mut AppController, url: &str, name: &str) {
             controller.handle_command(AppCommand::Step {
                 url: url.into(),
+                station: None,
                 backups: Vec::new(),
                 name: Some(name.into()),
                 logo_url: None,
@@ -2177,6 +2201,15 @@ mod tests {
         fn play(controller: &mut AppController) {
             controller.handle_command(AppCommand::Play {
                 url: DEFAULT.into(),
+                station: Some(Arc::new({
+                    use radiotrope_app::data::types::{Station, Stream};
+                    Station::new("Three Streams FM", DEFAULT).with_streams(
+                        [DEFAULT, SECOND, THIRD]
+                            .into_iter()
+                            .map(Stream::new)
+                            .collect(),
+                    )
+                })),
                 backups: vec![SECOND.into(), THIRD.into()],
                 name: Some("Three Streams FM".into()),
                 logo_url: None,
@@ -2413,6 +2446,12 @@ mod tests {
             // A reconnect (an outage's retry, a recording that waits)
             controller.start_stream(DEFAULT, None, None, None);
             assert_eq!(tried(&state), (SECOND.into(), 1, 3, true, false));
+            {
+                let state = state.lock().unwrap();
+                let station = state.station_for(DEFAULT).unwrap();
+                assert_eq!(station.backups(), [SECOND, THIRD]);
+                assert!(state.station_for(SECOND).is_none());
+            }
             // And from there the others get their turn again
             resolve_fails(&mut controller);
             assert_eq!(tried(&state), (THIRD.into(), 2, 3, true, false));
@@ -2461,6 +2500,7 @@ mod tests {
             controller.fake_now = Some(std::time::Instant::now());
             controller.handle_command(AppCommand::Step {
                 url: DEFAULT.into(),
+                station: None,
                 backups: vec![SECOND.into()],
                 name: None,
                 logo_url: None,

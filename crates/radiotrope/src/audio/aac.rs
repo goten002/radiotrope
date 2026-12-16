@@ -20,9 +20,9 @@
 //! The order on macOS is AudioToolbox, then libfdk-aac if it loads (for a
 //! stream AudioToolbox turns down), then the built-in decoder. On Windows
 //! it is Media Foundation, then libfdk-aac (an `fdk-aac.dll` next to the
-//! program), then the built-in decoder. `RADIOTROPE_AAC_DECODER`
-//! (`audiotoolbox`, `mediafoundation`, `fdk` or `built-in`) picks one of
-//! those that the system has, to compare them.
+//! program), then the built-in decoder. `--aac-decoder` in each program,
+//! or `RADIOTROPE_AAC_DECODER` (`audiotoolbox`, `mediafoundation`, `fdk` or
+//! `built-in`), picks one of those that the system has, to compare them.
 //!
 //! Without the feature there is no FDK code in the program at all.
 
@@ -87,8 +87,13 @@ impl AacDecoderKind {
         self != Self::BuiltIn
     }
 
-    /// The decoder `RADIOTROPE_AAC_DECODER` names
-    fn from_name(name: &str) -> Option<Self> {
+    /// The names `--aac-decoder` and `RADIOTROPE_AAC_DECODER` take, in
+    /// any case. `mf` and `builtin` are also taken, for the second and the
+    /// last.
+    pub const NAMES: [&'static str; 4] = ["audiotoolbox", "mediafoundation", "fdk", "built-in"];
+
+    /// The decoder `--aac-decoder` or `RADIOTROPE_AAC_DECODER` names
+    pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "audiotoolbox" => Some(Self::AudioToolbox),
             "mediafoundation" | "mf" => Some(Self::MediaFoundation),
@@ -149,6 +154,31 @@ const DECODER_VARIABLE: &str = "RADIOTROPE_AAC_DECODER";
 /// The decoder chosen, once it is
 static CHOSEN: OnceLock<AacDecoderKind> = OnceLock::new();
 
+/// The decoder `--aac-decoder` asked for
+static PREFERRED: OnceLock<AacDecoderKind> = OnceLock::new();
+
+/// Ask for the decoder `kind` (the programs' `--aac-decoder`). It beats
+/// `RADIOTROPE_AAC_DECODER`, and like it, gives way to the usual choice
+/// when the system lacks it. Call it before AAC first plays: `false` when
+/// the decoder was chosen already, or one was asked for before.
+pub fn prefer_aac_decoder(kind: AacDecoderKind) -> bool {
+    CHOSEN.get().is_none() && PREFERRED.set(kind).is_ok()
+}
+
+/// The decoder asked for: by `--aac-decoder` (`preferred`), or else by
+/// the variable's value, which is only warned about when it names none
+fn wanted(preferred: Option<AacDecoderKind>, variable: Option<&str>) -> Option<AacDecoderKind> {
+    if preferred.is_some() {
+        return preferred;
+    }
+    let name = variable?;
+    let kind = AacDecoderKind::from_name(name);
+    if kind.is_none() {
+        log::warn!("{DECODER_VARIABLE}={name}: not audiotoolbox, mediafoundation, fdk or built-in");
+    }
+    kind
+}
+
 /// Whether the decoder is chosen already. libfdk-aac loaded after that is
 /// not the choice: it is for a stream the system's own decoder hands over,
 /// and its loader says so in the log.
@@ -165,15 +195,8 @@ fn is_chosen() -> bool {
 /// stays the same for as long as the program runs.
 pub fn aac_decoder() -> AacDecoderKind {
     *CHOSEN.get_or_init(|| {
-        let wanted = std::env::var(DECODER_VARIABLE).ok().and_then(|name| {
-            let kind = AacDecoderKind::from_name(&name);
-            if kind.is_none() {
-                log::warn!(
-                    "{DECODER_VARIABLE}={name}: not audiotoolbox, mediafoundation, fdk or built-in"
-                );
-            }
-            kind
-        });
+        let variable = std::env::var(DECODER_VARIABLE).ok();
+        let wanted = wanted(PREFERRED.get().copied(), variable.as_deref());
         let kind = AacDecoderKind::choose(wanted);
         match kind {
             // FDK's loader said so when it loaded
@@ -524,6 +547,24 @@ mod tests {
         ] {
             let chosen = AacDecoderKind::choose(Some(kind));
             assert_eq!(chosen, if kind.available() { kind } else { usual });
+        }
+    }
+
+    #[test]
+    fn the_argument_beats_the_variable() {
+        use AacDecoderKind::*;
+        assert_eq!(wanted(Some(BuiltIn), Some("fdk")), Some(BuiltIn));
+        assert_eq!(wanted(Some(FdkSystem), None), Some(FdkSystem));
+        assert_eq!(wanted(None, Some("fdk")), Some(FdkSystem));
+        assert_eq!(wanted(None, None), None);
+        // A bad variable warns and leaves the usual choice
+        assert_eq!(wanted(None, Some("ffmpeg")), None);
+    }
+
+    #[test]
+    fn every_name_is_taken() {
+        for name in AacDecoderKind::NAMES.into_iter().chain(["mf", "builtin"]) {
+            assert!(AacDecoderKind::from_name(name).is_some(), "{name}");
         }
     }
 
