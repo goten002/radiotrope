@@ -608,7 +608,7 @@ impl Control {
         Ok(removed)
     }
 
-    /// Change a favorite's name, stream, logo and country, as the window's
+    /// Change a favorite's name, streams, logo and country, as the window's
     /// Edit Favorite does; tells what it was and what it is now
     pub async fn edit_favorite(
         &self,
@@ -621,9 +621,15 @@ impl Control {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| Error::NoFavorite(id.clone()))?;
-                let mut update = FavoriteUpdate::new()
-                    .name(edit.name.clone())
-                    .url(edit.url.clone());
+                let mut update = FavoriteUpdate::new().name(edit.name.clone());
+                update = match &edit.streams {
+                    // As the window's Edit Favorite saves its list
+                    Some(urls) => update.streams(
+                        crate::stream_edit::edited_streams(&old.station, urls),
+                        edit.url.clone(),
+                    ),
+                    None => update.url(edit.url.clone()),
+                };
                 update.logo_url = Some(edit.logo_url.clone().filter(|l| !l.is_empty()));
                 update.country = Some(edit.country.clone().filter(|c| !c.is_empty()));
                 if let Err(e) = favorites.update(&id, update) {
@@ -1093,7 +1099,12 @@ pub(crate) static REPORT_PLAYS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex
 #[derive(Debug, Clone)]
 pub struct FavoriteEdit {
     pub name: String,
+    /// The default stream's address: a new one for it, or with `streams`
+    /// the one of them to play first
     pub url: String,
+    /// The streams it keeps, as URLs in their order, as Edit Favorite's
+    /// list has them; None leaves the list alone
+    pub streams: Option<Vec<String>>,
     /// None or empty: no logo
     pub logo_url: Option<String>,
     pub country: Option<String>,
