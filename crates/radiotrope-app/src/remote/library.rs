@@ -30,13 +30,38 @@ const DEFAULT_CATEGORY_LIMIT: usize = 100;
 /// The most a category list sends
 const MAX_CATEGORY_LIMIT: usize = 1000;
 
+/// One of a station's streams
+#[derive(Serialize)]
+struct StreamItem {
+    url: String,
+    codec: Option<String>,
+    bitrate_kbps: Option<u32>,
+}
+
+/// A station's streams, in their order, the default among them
+fn stream_items(station: &Station) -> Vec<StreamItem> {
+    station
+        .streams
+        .iter()
+        .map(|s| StreamItem {
+            url: s.url.clone(),
+            codec: s.codec.clone(),
+            bitrate_kbps: s.bitrate.filter(|b| *b > 0),
+        })
+        .collect()
+}
+
 /// A station from the directory
 #[derive(Serialize)]
 struct FoundStation {
     /// Its directory id, to play it or save it as a favorite
     id: Option<String>,
     name: String,
+    /// The default stream
     url: String,
+    /// Every stream, the default among them; playing the station tries
+    /// the others in this order when the default doesn't connect
+    streams: Vec<StreamItem>,
     country: Option<String>,
     language: Option<String>,
     genres: Vec<String>,
@@ -57,9 +82,16 @@ struct SearchResult {
     stations: Vec<FoundStation>,
     /// More may follow at offset + the stations sent
     has_more: bool,
+    /// How many stations the directory has for the search, on all pages;
+    /// null when it can't tell, and with codec or min_bitrate, which are
+    /// checked page by page and so not counted
+    total: Option<u64>,
 }
 
-/// `GET /v1/search?q=&genre=&country=&language=&codec=&min_bitrate=&order=&limit=&offset=`
+/// The highest RDS programme type code
+const MAX_PROGRAMME_TYPE: u32 = 31;
+
+/// `GET /v1/search?q=&genre=&country=&language=&codec=&min_bitrate=&category=&order=&limit=&offset=`
 pub(super) async fn search(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
     let query = query_params(request);
     let text = |key: &str| {
@@ -74,14 +106,20 @@ pub(super) async fn search(shared: &Shared, request: &Request<Incoming>) -> Resp
         // still offer them get the most played
         None | Some("popular" | "votes" | "trending" | "bitrate") => SearchOrder::Popular,
         Some("name") => SearchOrder::Name,
+        // Most played first, also while a name is typed
+        Some("most_played") => SearchOrder::MostPlayed,
         Some(_) => {
             return error(
                 StatusCode::BAD_REQUEST,
                 "bad_request",
-                "order must be popular, votes, trending, bitrate or name",
+                "order must be popular, votes, trending, bitrate, name or most_played",
             )
         }
     };
+    let category = text("category");
+    if let Some(Err(text)) = category.as_deref().map(check_category) {
+        return error(StatusCode::BAD_REQUEST, "bad_request", &text);
+    }
     let filter = StationFilter {
         name: text("q"),
         genre: text("genre"),
@@ -89,19 +127,22 @@ pub(super) async fn search(shared: &Shared, request: &Request<Incoming>) -> Resp
         language: text("language"),
         codec: text("codec"),
         min_bitrate: number("min_bitrate").map(|b| b as u32),
-        category: None,
+        category,
         order,
     };
     let limit = number("limit")
         .map(|l| l.clamp(1, SEARCH_PAGE_SIZE))
         .unwrap_or(DEFAULT_SEARCH_LIMIT.min(SEARCH_PAGE_SIZE));
     let offset = number("offset").unwrap_or(0);
+    // The directory's count leaves out what is checked on each page
+    let counted = filter.codec.is_none() && filter.min_bitrate.is_none();
     match shared.control.search(filter, limit, offset).await {
         Ok(page) => json(
             StatusCode::OK,
             &SearchResult {
                 stations: page.stations.into_iter().map(found_station).collect(),
                 has_more: page.has_more,
+                total: page.total.filter(|_| counted).map(|t| t as u64),
             },
         ),
         Err(e) => control_error(e),
@@ -117,6 +158,7 @@ fn found_station(
     FoundStation {
         id: station.provider_id.clone().filter(|id| !id.is_empty()),
         genres: sorted_genres(&station.genres),
+        streams: stream_items(&station),
         name: station.name,
         url: station.url,
         country: station.country,
@@ -136,9 +178,10 @@ fn found_station(
 
 #[derive(Serialize)]
 struct CategoryItem {
-    /// Pass this as genre, country or language to a search
+    /// Pass this as genre, country, language or category to a search
     name: String,
-    /// Two-letter country code, for countries
+    /// Two-letter country code, for countries; the RDS code ("24"), for
+    /// programme types
     code: Option<String>,
     stations: Option<usize>,
 }
@@ -148,8 +191,8 @@ struct CategoryList {
     categories: Vec<CategoryItem>,
 }
 
-/// `GET /v1/categories/{genre|country|language}?filter=&limit=`, largest
-/// first
+/// `GET /v1/categories/{genre|country|language|programme}?filter=&limit=`,
+/// largest first
 pub(super) async fn categories(
     shared: &Shared,
     kind: &str,
@@ -159,11 +202,13 @@ pub(super) async fn categories(
         "genre" => CategoryType::Genre,
         "country" => CategoryType::Country,
         "language" => CategoryType::Language,
+        // RDS programme types ("Jazz music"), for a search's category
+        "programme" => CategoryType::ProgrammeType,
         _ => {
             return error(
                 StatusCode::NOT_FOUND,
                 "not_found",
-                "Categories are genre, country or language",
+                "Categories are genre, country, language or programme",
             )
         }
     };
@@ -181,8 +226,13 @@ pub(super) async fn categories(
                 categories: found
                     .into_iter()
                     .map(|c| CategoryItem {
+                        code: match wanted {
+                            // A programme type's id is its code
+                            CategoryType::ProgrammeType => Some(c.id),
+                            _ => c.code,
+                        }
+                        .filter(|code| !code.is_empty()),
                         name: c.name,
-                        code: c.code.filter(|code| !code.is_empty()),
                         stations: c.station_count,
                     })
                     .collect(),
@@ -192,13 +242,31 @@ pub(super) async fn categories(
     }
 }
 
+/// A programme type given to a search: its code (1 to 31) or its name
+fn check_category(category: &str) -> Result<(), String> {
+    if category.chars().all(|c| c.is_ascii_digit()) {
+        match category.parse::<u32>() {
+            Ok(1..=MAX_PROGRAMME_TYPE) => Ok(()),
+            _ => Err(format!(
+                "category must be a programme type code from 1 to {MAX_PROGRAMME_TYPE}, or its name"
+            )),
+        }
+    } else {
+        check_length("category", category, MAX_NAME_CHARS)
+    }
+}
+
 /// A favorite as phones see it
 #[derive(Serialize)]
 pub(super) struct FavoriteItem {
-    /// Stays the same while its stream URL does
+    /// Stays the same while its default stream URL does
     id: String,
     name: String,
+    /// The default stream
     url: String,
+    /// Every stream, the default among them; playing the favorite tries
+    /// the others in this order when the default doesn't connect
+    streams: Vec<StreamItem>,
     /// Where to get its logo from this player, e.g. "/v1/logos/1a2b..."
     logo: Option<String>,
     /// Where the logo comes from, as the Edit Favorite dialog shows it
@@ -230,6 +298,7 @@ impl FavoriteItem {
             id,
             name: s.name.clone(),
             url: s.url.clone(),
+            streams: stream_items(s),
             logo_url: s.logo_url.clone(),
             country: s.country.clone(),
             language: s.language.clone(),
@@ -341,16 +410,93 @@ pub(super) async fn add_favorite(shared: &Shared, request: Request<Incoming>) ->
 struct EditFavoriteBody {
     #[serde(default)]
     name: Option<String>,
+    /// A new address for the default stream
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
     logo_url: Option<String>,
     #[serde(default)]
     country: Option<String>,
+    /// The stream to play first: one of its streams
+    #[serde(default)]
+    default_url: Option<String>,
+    /// Its streams in a new order, or some left out; none can be added
+    #[serde(default)]
+    streams: Option<Vec<StreamRef>>,
+}
+
+/// A stream in an edit: its URL, or a stream as `GET /v1/favorites` gives
+/// it (only its `url` counts)
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StreamRef {
+    Url(String),
+    Stream { url: String },
+}
+
+impl StreamRef {
+    fn url(&self) -> &str {
+        match self {
+            StreamRef::Url(url) | StreamRef::Stream { url } => url.trim(),
+        }
+    }
+}
+
+/// The streams a favorite keeps after an edit gave `streams` and
+/// `default_url`, as URLs in their order, and its default; None when the
+/// edit leaves them alone
+fn edited_streams(
+    station: &Station,
+    streams: Option<&[StreamRef]>,
+    default_url: Option<&str>,
+) -> Result<Option<(Vec<String>, String)>, String> {
+    if streams.is_none() && default_url.is_none() {
+        return Ok(None);
+    }
+    let has = |url: &str| station.streams.iter().any(|s| s.url == url);
+    // The answers below name the address they refuse: not an endless one
+    let given = streams.unwrap_or_default().iter().map(StreamRef::url);
+    for url in given.chain(default_url.map(str::trim)) {
+        check_length("a stream's url", url, MAX_URL_CHARS)?;
+    }
+    let urls: Vec<String> = match streams {
+        Some(list) => {
+            let mut urls: Vec<String> = Vec::with_capacity(list.len());
+            for url in list.iter().map(StreamRef::url) {
+                if !has(url) {
+                    return Err(format!(
+                        "streams can only reorder or leave out the favorite's own streams: {url} is not one"
+                    ));
+                }
+                if urls.iter().any(|u| u == url) {
+                    return Err(format!("streams has {url} twice"));
+                }
+                urls.push(url.to_string());
+            }
+            if urls.is_empty() {
+                return Err("streams must keep at least one stream".into());
+            }
+            urls
+        }
+        None => station.streams.iter().map(|s| s.url.clone()).collect(),
+    };
+    let default = match default_url.map(str::trim) {
+        Some(url) if urls.iter().any(|u| u == url) => url.to_string(),
+        Some(url) => {
+            return Err(format!(
+                "default_url must be one of the favorite's streams: {url} is not one"
+            ))
+        }
+        // The default stays, when it is still listed; else the first
+        None if urls.contains(&station.url) => station.url.clone(),
+        None => urls[0].clone(),
+    };
+    Ok(Some((urls, default)))
 }
 
 /// `PATCH /v1/favorites/{id}`; answers with the favorite as it is now
-/// (its id changes with its stream URL)
+/// (its id changes with its default stream's URL: a new `url` or
+/// `default_url`, or `streams` leaving out the default)
 pub(super) async fn edit_favorite(
     shared: &Shared,
     id: &str,
@@ -369,9 +515,28 @@ pub(super) async fn edit_favorite(
     };
     let s = &current.station;
     let trimmed = |v: Option<String>| v.map(|v| v.trim().to_string());
+    // A form that sends every field sends the default's address as it
+    // is: that changes nothing. A new one can't go with a pick from the list.
+    let picks = body.streams.is_some() || body.default_url.is_some();
+    if picks && body.url.as_deref().is_some_and(|url| url.trim() != s.url) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Give a new url, or streams and default_url, not both",
+        );
+    }
+    let streams = match edited_streams(s, body.streams.as_deref(), body.default_url.as_deref()) {
+        Ok(streams) => streams,
+        Err(text) => return error(StatusCode::BAD_REQUEST, "bad_request", &text),
+    };
+    let (url, streams) = match streams {
+        Some((urls, default)) => (default, Some(urls)),
+        None => (trimmed(body.url).unwrap_or_else(|| s.url.clone()), None),
+    };
     let edit = FavoriteEdit {
         name: trimmed(body.name).unwrap_or_else(|| s.name.clone()),
-        url: trimmed(body.url).unwrap_or_else(|| s.url.clone()),
+        url,
+        streams,
         logo_url: trimmed(body.logo_url).or_else(|| s.logo_url.clone()),
         country: trimmed(body.country).or_else(|| s.country.clone()),
     };

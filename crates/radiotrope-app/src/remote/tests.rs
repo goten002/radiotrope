@@ -13,8 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use radiotrope_app::data::favorites::FavoritesManager;
 use radiotrope_app::data::remote::RemoteStore;
 use radiotrope_app::data::remote_cert::{self, PlayerCert};
-use radiotrope_app::data::types::{url_to_id, Favorite};
-use radiotrope_app::providers::ProviderRegistry;
+use radiotrope_app::data::types::{url_to_id, Favorite, Station, Stream};
+use radiotrope_app::providers::{
+    Category, CategoryType, ProviderRegistry, SearchResults, StationFilter, StationProvider,
+};
 
 use super::pairing::Pairing;
 use super::server::{self, is_local, Shared};
@@ -22,6 +24,7 @@ use super::WindowHooks;
 use crate::app::state::RecordingSettingsChange;
 use crate::app::state::{AppCommand, AppSnapshot};
 use crate::control::Control;
+use radiotrope_app::providers::SearchOrder;
 
 struct Player {
     shared: Shared,
@@ -31,6 +34,11 @@ struct Player {
     edits: Arc<Mutex<Vec<(String, String)>>>,
     /// Recording settings the window was told to save
     recording_changes: Arc<Mutex<Vec<RecordingSettingsChange>>>,
+    /// The other streams of each station started, tried when its default
+    /// doesn't connect
+    backups: Arc<Mutex<Vec<Vec<String>>>>,
+    /// The last filter the directory was searched with
+    searched: Arc<Mutex<Option<StationFilter>>>,
     port: u16,
     _server: server::Server,
     state: Arc<Mutex<AppSnapshot>>,
@@ -135,8 +143,147 @@ impl Drop for Player {
     }
 }
 
+/// Swing FM's streams: the default first, then two backups
+const SWING: [&str; 3] = [
+    "http://swing.test/hq",
+    "http://swing.test/lq",
+    "http://swing.test/hls",
+];
+
+/// A directory with one station of three streams and one of a single
+/// stream; it keeps the last filter it was searched with
+struct FakeDirectory {
+    searched: Arc<Mutex<Option<StationFilter>>>,
+}
+
+fn swing_fm() -> Station {
+    Station::new("Swing FM", SWING[0])
+        .with_provider("fake", Some("swing-id".to_string()))
+        .with_streams(vec![
+            Stream::new(SWING[0]).with_audio_info(Some("AAC".into()), Some(128)),
+            Stream::new(SWING[1]).with_audio_info(Some("MP3".into()), Some(64)),
+            Stream::new(SWING[2]),
+        ])
+}
+
+impl StationProvider for FakeDirectory {
+    fn name(&self) -> &'static str {
+        "Fake"
+    }
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+    fn search(&self, _: &str, _: usize, _: usize) -> radiotrope_app::error::Result<SearchResults> {
+        Ok(SearchResults::empty())
+    }
+    fn search_filtered(
+        &self,
+        filter: &StationFilter,
+        limit: usize,
+        _: usize,
+    ) -> radiotrope_app::error::Result<SearchResults> {
+        *self.searched.lock().unwrap() = Some(filter.clone());
+        let news = Station::new("News 24", "http://news.test/stream")
+            .with_provider("fake", Some("news-id".to_string()));
+        let stations: Vec<Station> = [swing_fm(), news].into_iter().take(limit).collect();
+        Ok(SearchResults {
+            stations,
+            total: Some(1234),
+            has_more: true,
+        })
+    }
+    fn browse_categories(&self) -> radiotrope_app::error::Result<Vec<Category>> {
+        Ok(vec![
+            Category::new("jazz", "jazz", CategoryType::Genre).with_station_count(900),
+            Category::new("24", "Jazz music", CategoryType::ProgrammeType).with_station_count(18),
+            Category::new("1", "News", CategoryType::ProgrammeType).with_station_count(40),
+        ])
+    }
+    fn browse_category(
+        &self,
+        _: &Category,
+        _: usize,
+        _: usize,
+    ) -> radiotrope_app::error::Result<SearchResults> {
+        Ok(SearchResults::empty())
+    }
+    fn get_popular(&self, _: usize) -> radiotrope_app::error::Result<Vec<Station>> {
+        Ok(vec![])
+    }
+    fn get_station(&self, id: &str) -> radiotrope_app::error::Result<Option<Station>> {
+        Ok((id == "swing-id").then(swing_fm))
+    }
+}
+
+/// A directory that can't be reached
+struct DownDirectory;
+
+impl StationProvider for DownDirectory {
+    fn name(&self) -> &'static str {
+        "Down"
+    }
+    fn id(&self) -> &'static str {
+        "down"
+    }
+    fn search(&self, _: &str, _: usize, _: usize) -> radiotrope_app::error::Result<SearchResults> {
+        Err(radiotrope_app::error::AppError::Config("down".into()))
+    }
+    fn search_filtered(
+        &self,
+        _: &StationFilter,
+        _: usize,
+        _: usize,
+    ) -> radiotrope_app::error::Result<SearchResults> {
+        Err(radiotrope_app::error::AppError::Config("down".into()))
+    }
+    fn browse_categories(&self) -> radiotrope_app::error::Result<Vec<Category>> {
+        Ok(vec![])
+    }
+    fn browse_category(
+        &self,
+        _: &Category,
+        _: usize,
+        _: usize,
+    ) -> radiotrope_app::error::Result<SearchResults> {
+        Ok(SearchResults::empty())
+    }
+    fn get_popular(&self, _: usize) -> radiotrope_app::error::Result<Vec<Station>> {
+        Ok(vec![])
+    }
+    fn get_station(&self, _: &str) -> radiotrope_app::error::Result<Option<Station>> {
+        Ok(None)
+    }
+}
+
 impl Player {
     fn start() -> Self {
+        Self::start_with(ProviderRegistry::new(), Default::default())
+    }
+
+    /// A player with [`FakeDirectory`] and one that can't be reached
+    fn with_a_directory_down() -> Self {
+        let mut providers = ProviderRegistry::new();
+        providers.register(Box::new(FakeDirectory {
+            searched: Default::default(),
+        }));
+        providers.register(Box::new(DownDirectory));
+        Self::start_with(providers, Default::default())
+    }
+
+    /// A player whose directory is [`FakeDirectory`]
+    fn with_directory() -> Self {
+        let searched: Arc<Mutex<Option<StationFilter>>> = Default::default();
+        let mut providers = ProviderRegistry::new();
+        providers.register(Box::new(FakeDirectory {
+            searched: searched.clone(),
+        }));
+        Self::start_with(providers, searched)
+    }
+
+    fn start_with(
+        providers: ProviderRegistry,
+        searched: Arc<Mutex<Option<StationFilter>>>,
+    ) -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir =
@@ -151,8 +298,9 @@ impl Player {
         favs.save_to(&dir.join("favorites.json")).unwrap();
         let favorites = Arc::new(Mutex::new(favs));
         let control = Control::new(cmd_tx, state.clone(), favorites)
-            .with_test_setup(ProviderRegistry::new(), dir.join("favorites.json"));
-        fake_controller(commands, state.clone());
+            .with_test_setup(providers, dir.join("favorites.json"));
+        let backups: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+        fake_controller(commands, state.clone(), backups.clone());
         let store_path = dir.join("remote.json");
         let store = RemoteStore::load_or_create_at(&store_path).unwrap();
         let cert = PlayerCert::load_or_create_at(&dir.join("remote-cert.pem")).unwrap();
@@ -195,6 +343,8 @@ impl Player {
             accents,
             edits,
             recording_changes,
+            backups,
+            searched,
             _server: server,
             state,
             dir,
@@ -367,13 +517,22 @@ fn header_value(head: &str, name: &str) -> Option<String> {
 }
 
 /// Plays what it's told: starts, then plays 150 ms later
-fn fake_controller(commands: Receiver<AppCommand>, state: Arc<Mutex<AppSnapshot>>) {
+fn fake_controller(
+    commands: Receiver<AppCommand>,
+    state: Arc<Mutex<AppSnapshot>>,
+    played_backups: Arc<Mutex<Vec<Vec<String>>>>,
+) {
     std::thread::spawn(move || {
         while let Ok(cmd) = commands.recv() {
             match cmd {
                 AppCommand::Play {
-                    url, name, taken, ..
+                    url,
+                    name,
+                    taken,
+                    backups,
+                    ..
                 } => {
+                    played_backups.lock().unwrap().push(backups);
                     {
                         let mut st = state.lock().unwrap();
                         st.play_seq += 1;
@@ -475,6 +634,30 @@ async fn anyone_on_the_network_sees_who_the_player_is() {
     assert_eq!(info["api"], 2);
     assert_eq!(info["paired"], false);
     assert_eq!(info["id"].as_str().unwrap().len(), 32);
+}
+
+#[tokio::test]
+async fn info_lists_the_features_beyond_the_base_api() {
+    let player = Player::start();
+    let (status, info) = player.request("GET", "/v1/info", None, None).await;
+    assert_eq!(status, 200);
+    // The additions keep the API at 2; phones tell this desktop by its features
+    assert_eq!(info["api"], 2);
+    assert_eq!(
+        info["features"],
+        json!([
+            "streams",
+            "favorite_streams_edit",
+            "order_most_played",
+            "search_total",
+            "category_filter",
+            "programme_categories",
+        ])
+    );
+    // The same list for a paired phone
+    let token = player.pair("phone-1").await;
+    let (_, paired) = player.request("GET", "/v1/info", Some(&token), None).await;
+    assert_eq!(paired["features"], info["features"]);
 }
 
 #[tokio::test]
@@ -2348,4 +2531,480 @@ async fn stats_are_blank_with_nothing_playing() {
 
     let (status, _) = player.request("GET", "/v1/stats", None, None).await;
     assert_eq!(status, 401);
+}
+
+/// The names of an object's fields, sorted
+fn fields(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+    names.sort();
+    names
+}
+
+fn sorted(names: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    names.sort();
+    names
+}
+
+/// A found station's fields: those from before, and streams
+const STATION_FIELDS: [&str; 13] = [
+    "id",
+    "name",
+    "url",
+    "country",
+    "language",
+    "genres",
+    "codec",
+    "bitrate_kbps",
+    "homepage",
+    "logo_url",
+    "logo",
+    "favorite_id",
+    // New
+    "streams",
+];
+
+#[tokio::test]
+async fn a_search_lists_every_stream_and_the_total() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+
+    // A request as old phones send it: the same fields, plus the new ones
+    let (status, body) = player
+        .request("GET", "/v1/search?q=swing&order=popular", t, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fields(&body), sorted(&["stations", "has_more", "total"]));
+    assert_eq!(body["has_more"], true);
+    assert_eq!(body["total"], 1234);
+    let swing = &body["stations"][0];
+    assert_eq!(fields(swing), sorted(&STATION_FIELDS));
+    assert_eq!(swing["url"], SWING[0]);
+    assert_eq!(swing["codec"], "AAC");
+    assert_eq!(
+        swing["streams"],
+        json!([
+            {"url": SWING[0], "codec": "AAC", "bitrate_kbps": 128},
+            {"url": SWING[1], "codec": "MP3", "bitrate_kbps": 64},
+            {"url": SWING[2], "codec": null, "bitrate_kbps": null},
+        ])
+    );
+    // A station of one stream lists that one
+    assert_eq!(
+        body["stations"][1]["streams"],
+        json!([{"url": "http://news.test/stream", "codec": null, "bitrate_kbps": null}])
+    );
+    let searched = player.searched.lock().unwrap().clone().unwrap();
+    assert_eq!(searched.order, SearchOrder::Popular);
+    assert_eq!(searched.category, None);
+}
+
+#[tokio::test]
+async fn a_search_orders_by_plays_and_filters_by_programme_type() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+    let searched = || player.searched.lock().unwrap().take().unwrap();
+
+    let (status, body) = player
+        .request("GET", "/v1/search?q=jaz&order=most_played", t, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(searched().order, SearchOrder::MostPlayed);
+    // Old orders still mean what they meant
+    for (order, wanted) in [
+        ("name", SearchOrder::Name),
+        ("votes", SearchOrder::Popular),
+        ("trending", SearchOrder::Popular),
+        ("bitrate", SearchOrder::Popular),
+    ] {
+        let (status, _) = player
+            .request("GET", &format!("/v1/search?order={order}"), t, None)
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(searched().order, wanted, "{order}");
+    }
+    let (status, body) = player
+        .request("GET", "/v1/search?order=loud", t, None)
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        body["message"],
+        "order must be popular, votes, trending, bitrate, name or most_played"
+    );
+
+    // By code or by name
+    let (status, _) = player
+        .request("GET", "/v1/search?category=24", t, None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(searched().category.as_deref(), Some("24"));
+    let (status, _) = player
+        .request("GET", "/v1/search?category=Jazz+music&q=fm", t, None)
+        .await;
+    assert_eq!(status, 200);
+    let filter = searched();
+    assert_eq!(filter.category.as_deref(), Some("Jazz music"));
+    assert_eq!(filter.name.as_deref(), Some("fm"));
+    // Empty is no filter
+    let (status, _) = player.request("GET", "/v1/search?category=", t, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(searched().category, None);
+    for bad in ["0", "32", "999999999999"] {
+        let (status, body) = player
+            .request("GET", &format!("/v1/search?category={bad}"), t, None)
+            .await;
+        assert_eq!(status, 400, "{bad}");
+        assert_eq!(
+            body["message"],
+            "category must be a programme type code from 1 to 31, or its name"
+        );
+    }
+    let long = "x".repeat(600);
+    let (status, body) = player
+        .request("GET", &format!("/v1/search?category={long}"), t, None)
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().starts_with("category"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn programme_types_are_listed_with_their_codes() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+
+    let (status, body) = player
+        .request("GET", "/v1/categories/programme", t, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["categories"],
+        json!([
+            {"name": "News", "code": "1", "stations": 40},
+            {"name": "Jazz music", "code": "24", "stations": 18},
+        ])
+    );
+    // Genres are as before: no code
+    let (_, body) = player.request("GET", "/v1/categories/genre", t, None).await;
+    assert_eq!(
+        body["categories"],
+        json!([{"name": "jazz", "code": null, "stations": 900}])
+    );
+    let (status, body) = player.request("GET", "/v1/categories/mood", t, None).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        body["message"],
+        "Categories are genre, country, language or programme"
+    );
+}
+
+#[tokio::test]
+async fn a_station_or_favorite_played_from_a_phone_keeps_its_other_streams() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+
+    let (status, body) = player
+        .request(
+            "POST",
+            "/v1/play",
+            t,
+            Some(json!({"station_id": "swing-id"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, added) = player
+        .request(
+            "POST",
+            "/v1/favorites",
+            t,
+            Some(json!({"station_id": "swing-id"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{added}");
+    let (status, body) = player
+        .request(
+            "POST",
+            "/v1/play",
+            t,
+            Some(json!({"favorite_id": added["id"]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        player.backups.lock().unwrap().clone(),
+        [vec![SWING[1], SWING[2]], vec![SWING[1], SWING[2]]]
+    );
+}
+
+#[tokio::test]
+async fn a_phone_picks_a_favorite_s_default_stream_and_orders_its_streams() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+    let (status, added) = player
+        .request(
+            "POST",
+            "/v1/favorites",
+            t,
+            Some(json!({"station_id": "swing-id"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{added}");
+    let swing = url_to_id(SWING[0]);
+    let urls = |item: &Value| -> Vec<String> {
+        item["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["url"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // The list as old phones see it, plus streams
+    let (_, list) = player.request("GET", "/v1/favorites", t, None).await;
+    let item = list["favorites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == swing.as_str())
+        .unwrap()
+        .clone();
+    let mut old_fields = vec![
+        "id",
+        "name",
+        "url",
+        "logo",
+        "logo_url",
+        "country",
+        "language",
+        "genres",
+        "codec",
+        "bitrate_kbps",
+        "homepage",
+        "provider",
+        "provider_id",
+        "play_count",
+        "listen_seconds",
+        "added_at",
+        "last_played",
+    ];
+    old_fields.push("streams");
+    assert_eq!(fields(&item), sorted(&old_fields));
+    assert_eq!(urls(&item), SWING);
+    assert_eq!(item["streams"][0]["codec"], "AAC");
+
+    // Bad edits change nothing
+    let path = format!("/v1/favorites/{swing}");
+    for (body, message) in [
+        (
+            json!({"default_url": "http://elsewhere.test/a"}),
+            "default_url must be one of the favorite's streams: http://elsewhere.test/a is not one",
+        ),
+        (
+            json!({"streams": []}),
+            "streams must keep at least one stream",
+        ),
+        (
+            json!({"streams": [SWING[0], "http://elsewhere.test/a"]}),
+            "streams can only reorder or leave out the favorite's own streams: http://elsewhere.test/a is not one",
+        ),
+        (
+            json!({"streams": [SWING[0], SWING[0]]}),
+            "streams has http://swing.test/hq twice",
+        ),
+        (
+            json!({"streams": [SWING[1]], "default_url": SWING[0]}),
+            "default_url must be one of the favorite's streams: http://swing.test/hq is not one",
+        ),
+        (
+            json!({"url": "http://swing.test/new", "default_url": SWING[1]}),
+            "Give a new url, or streams and default_url, not both",
+        ),
+    ] {
+        let (status, answer) = player.request("PATCH", &path, t, Some(body.clone())).await;
+        assert_eq!(status, 400, "{body}: {answer}");
+        assert_eq!(answer["message"], message, "{body}");
+    }
+    let (_, list) = player.request("GET", "/v1/favorites", t, None).await;
+    assert!(list["favorites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == swing.as_str() && urls(f) == SWING));
+
+    // Reordered, the default kept: the id stays; streams can be sent as
+    // GET gives them, or as URLs
+    let (status, edited) = player
+        .request(
+            "PATCH",
+            &path,
+            t,
+            Some(json!({"streams": [
+                SWING[2],
+                {"url": SWING[0], "codec": "AAC", "bitrate_kbps": 128},
+            ]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["id"], swing.as_str());
+    assert_eq!(edited["url"], SWING[0]);
+    assert_eq!(urls(&edited), [SWING[2], SWING[0]]);
+    // What was known of a stream stays with it
+    assert_eq!(edited["streams"][1]["bitrate_kbps"], 128);
+
+    // A new default: a new id, as with a new url
+    let (status, edited) = player
+        .request("PATCH", &path, t, Some(json!({"default_url": SWING[2]})))
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    let hls = url_to_id(SWING[2]);
+    assert_eq!(edited["id"], hls.as_str());
+    assert_eq!(edited["url"], SWING[2]);
+    assert_eq!(urls(&edited), [SWING[2], SWING[0]]);
+    // The window heard of both edits
+    assert_eq!(player.edits.lock().unwrap().len(), 2);
+
+    // Leaving out the default: the first left becomes it
+    let (status, edited) = player
+        .request(
+            "PATCH",
+            &format!("/v1/favorites/{hls}"),
+            t,
+            Some(json!({"streams": [SWING[0]]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["id"], swing.as_str());
+    assert_eq!(urls(&edited), [SWING[0]]);
+}
+
+#[tokio::test]
+async fn a_search_gives_no_total_it_can_t_stand_by() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+
+    // Codec and bitrate are checked page by page: the directory's count
+    // would be of stations they leave out too
+    for query in [
+        "codec=AAC",
+        "min_bitrate=96",
+        "q=swing&codec=aac&min_bitrate=1",
+    ] {
+        let (status, body) = player
+            .request("GET", &format!("/v1/search?{query}"), t, None)
+            .await;
+        assert_eq!(status, 200, "{query}: {body}");
+        assert_eq!(fields(&body), sorted(&["stations", "has_more", "total"]));
+        assert_eq!(body["total"], Value::Null, "{query}");
+    }
+    // Given empty they filter nothing, and the count holds
+    let (_, body) = player
+        .request("GET", "/v1/search?codec=&min_bitrate=", t, None)
+        .await;
+    assert_eq!(body["total"], 1234);
+
+    // A directory that didn't answer isn't counted
+    let player = Player::with_a_directory_down();
+    let token = player.pair("phone-1").await;
+    let (status, body) = player
+        .request("GET", "/v1/search?q=swing", Some(token.as_str()), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["stations"].as_array().unwrap().len(), 2);
+    assert_eq!(body["total"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_old_phone_s_edits_of_a_favorite_with_several_streams_work_as_before() {
+    let player = Player::with_directory();
+    let token = player.pair("phone-1").await;
+    let t = Some(token.as_str());
+    let (status, added) = player
+        .request(
+            "POST",
+            "/v1/favorites",
+            t,
+            Some(json!({"station_id": "swing-id"})),
+        )
+        .await;
+    assert_eq!(status, 201, "{added}");
+    let swing = url_to_id(SWING[0]);
+    let urls = |item: &Value| -> Vec<String> {
+        item["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["url"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A new name, the fields it knows sent back as they are: the same id,
+    // the streams untouched
+    let (status, edited) = player
+        .request(
+            "PATCH",
+            &format!("/v1/favorites/{swing}"),
+            t,
+            Some(json!({"name": "Swing", "url": SWING[0], "logo_url": "", "country": ""})),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["id"], swing.as_str());
+    assert_eq!(edited["name"], "Swing");
+    assert_eq!(urls(&edited), SWING);
+    assert_eq!(edited["streams"][0]["bitrate_kbps"], 128);
+
+    // A new url: the default stream moves to it where it is, the others
+    // stay, and the id is the new url's, as it always was
+    let (status, edited) = player
+        .request(
+            "PATCH",
+            &format!("/v1/favorites/{swing}"),
+            t,
+            Some(json!({"url": "http://swing.test/new"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    let new = url_to_id("http://swing.test/new");
+    assert_eq!(edited["id"], new.as_str());
+    assert_eq!(edited["url"], "http://swing.test/new");
+    assert_eq!(urls(&edited), ["http://swing.test/new", SWING[1], SWING[2]]);
+
+    // A form that sends the url as it is with a pick from the list
+    let (status, edited) = player
+        .request(
+            "PATCH",
+            &format!("/v1/favorites/{new}"),
+            t,
+            Some(json!({"name": "Swing", "url": "http://swing.test/new", "default_url": SWING[1]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["id"], url_to_id(SWING[1]).as_str());
+    assert_eq!(edited["url"], SWING[1]);
+    assert_eq!(edited["codec"], "MP3");
+    assert_eq!(urls(&edited), ["http://swing.test/new", SWING[1], SWING[2]]);
+
+    // An address too long to name in the answer
+    let long = format!("http://swing.test/{}", "x".repeat(3000));
+    let (status, answer) = player
+        .request(
+            "PATCH",
+            &format!("/v1/favorites/{}", url_to_id(SWING[1])),
+            t,
+            Some(json!({"default_url": long})),
+        )
+        .await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(
+        answer["message"],
+        "a stream's url is too long (at most 2048 characters)"
+    );
 }

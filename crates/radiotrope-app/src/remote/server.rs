@@ -471,7 +471,20 @@ struct Info {
     version: &'static str,
     /// The request carried a paired phone's token
     paired: bool,
+    /// What this desktop supports beyond the base v2 API (`api` stays 2)
+    features: &'static [&'static str],
 }
+
+/// Names for `features` in `GET /v1/info`: stable lowercase snake_case, only
+/// ever added to. A phone checks for a name before using what it stands for.
+const FEATURES: &[&str] = &[
+    "streams",
+    "favorite_streams_edit",
+    "order_most_played",
+    "search_total",
+    "category_filter",
+    "programme_categories",
+];
 
 fn info(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
     let paired = request
@@ -488,6 +501,7 @@ fn info(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
             api: API_VERSION,
             version: env!("CARGO_PKG_VERSION"),
             paired,
+            features: FEATURES,
         },
     )
 }
