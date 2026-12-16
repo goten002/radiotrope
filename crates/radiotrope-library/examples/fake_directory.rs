@@ -1,6 +1,9 @@
 //! A station directory on a local port, for trying Search Stations' full-size
-//! list by hand while the real directory has no `offset` yet. Development
-//! only: made-up stations, no logos, streams that don't play.
+//! list by hand against a directory that can be changed (a new snapshot
+//! mid-list, no `offset`, slow answers). Development only: made-up
+//! stations, no logos, streams that don't play. The player takes
+//! `RADIOTROPE_DEV_API_URL` only for an address on this machine, and says
+//! on stderr when it does.
 //!
 //! ```sh
 //! cargo run -p radiotrope-library --example fake_directory -- [options]
@@ -12,8 +15,8 @@
 //! - `--stations N` (12216): the default list's length; a name searched
 //!   finds the stations whose name has it
 //! - `--delay-ms N` (40): how long each answer takes
-//! - `--no-offset`: answer as the directory does today (`offset` ignored,
-//!   not said back): the app falls back to its list that grows
+//! - `--no-offset`: answer as the directory did before it knew `offset`
+//!   (ignored, not said back): the app falls back to its list that grows
 //! - `--new-snapshot-every N` (0, never): a new snapshot every N seconds,
 //!   in which the list's order moves by one station (to see pages asked
 //!   about with their ETag and changed in place)

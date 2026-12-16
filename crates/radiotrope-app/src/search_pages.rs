@@ -391,10 +391,13 @@ impl Pages {
                     page: k,
                     limit: PAGE,
                 }),
-                Some(p) if k == 0 && p.limit < PAGE && full_first => asks.push(Ask::Load {
-                    page: 0,
-                    limit: PAGE,
-                }),
+                // Not a short page that is the whole list already
+                Some(p) if k == 0 && p.limit < PAGE && full_first && p.rows.len() < self.total => {
+                    asks.push(Ask::Load {
+                        page: 0,
+                        limit: PAGE,
+                    })
+                }
                 Some(_) => {}
             }
         }
@@ -1017,6 +1020,10 @@ mod tests {
         );
         // The list ends where the directory says, not at a short preview
         assert_eq!(pages.total(), 298);
+        // A short page that is the whole list is all there is to ask for
+        let mut few = Pages::new(12);
+        few.land(0, 20, rows(0, 12), Some(1), Some(12), Came::Network, T0);
+        assert_eq!(few.plan(&[0], true, T0), vec![], "nothing more to get");
     }
 
     #[test]

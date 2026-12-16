@@ -989,11 +989,15 @@ struct Pace {
     tokens: f32,
     filled: Option<std::time::Instant>,
     busy_until: Option<std::time::Instant>,
-    /// The request the directory was busy for, and how many times in a
-    /// row
-    busy_for: Option<RequestId>,
-    busy_tries: u32,
+    /// The requests the directory was busy for, each with how many times
+    /// in a row. The two search threads can each have one, and they take
+    /// turns: one count for the last request alone would start again with
+    /// every turn and never reach [`SEARCH_BUSY_TRIES`].
+    busy_tries: Vec<(RequestId, u32)>,
 }
+
+/// The most requests whose busy answers are counted (the oldest goes)
+const BUSY_COUNTED: usize = 8;
 
 impl Pace {
     /// Take the right to send `request` now, or say how long to wait
@@ -1025,12 +1029,23 @@ impl Pace {
     fn busy(&mut self, request: &PageRequest, retry_after: Option<std::time::Duration>) -> bool {
         self.rest(retry_after);
         let this = request.id();
-        if self.busy_for != Some(this) {
-            self.busy_for = Some(this);
-            self.busy_tries = 0;
+        let at = match self.busy_tries.iter().position(|(id, _)| *id == this) {
+            Some(at) => at,
+            None => {
+                if self.busy_tries.len() >= BUSY_COUNTED {
+                    self.busy_tries.remove(0);
+                }
+                self.busy_tries.push((this, 0));
+                self.busy_tries.len() - 1
+            }
+        };
+        self.busy_tries[at].1 += 1;
+        if self.busy_tries[at].1 < SEARCH_BUSY_TRIES {
+            return true;
         }
-        self.busy_tries += 1;
-        self.busy_tries < SEARCH_BUSY_TRIES
+        // Said to the user: Try Again starts its count anew
+        self.busy_tries.remove(at);
+        false
     }
 
     /// The directory said it is busy: nothing is sent for as long as it
@@ -1044,8 +1059,7 @@ impl Pace {
 
     fn not_busy(&mut self) {
         self.busy_until = None;
-        self.busy_for = None;
-        self.busy_tries = 0;
+        self.busy_tries.clear();
     }
 }
 
@@ -1153,7 +1167,13 @@ fn show_answer(
     // A first page by its place that the directory said back: the list is
     // as long as the directory says (VIRT). Otherwise it grows by cursor.
     let answer = answer.map(|answer| match answer {
-        Answer::Page(page) if page.by_offset && request.kind == Kind::First => Ok(page),
+        // (A list is full-size by the directory's count: without one it
+        // would end with its first page.)
+        Answer::Page(page)
+            if page.by_offset && page.total.is_some() && request.kind == Kind::First =>
+        {
+            Ok(page)
+        }
         other => Err(other.into_results()),
     });
     let rows_now = ui.get_search_results().row_count();
@@ -1326,7 +1346,10 @@ fn land_page(
                 pages.update(|p| p.defer(page_no, now + RECHECK_AFTER_FAILURE));
             } else {
                 pages.update(|p| p.fail(page_no, true));
-                if open {
+                // Said once for the pages that fail together (the two
+                // under the view): each would lengthen the wait before
+                // they are tried again
+                if open && ui.get_search_error().is_empty() {
                     show_browse_error(ui, &e);
                 }
             }
@@ -2031,6 +2054,31 @@ mod tests {
             asked,
             kind: Kind::Load { cache_only: false },
         }
+    }
+
+    /// The two search threads can each have a request the directory is
+    /// busy for, turn about: each is still given up after its own tries
+    /// (one count for the last request alone would never get there), and
+    /// Try Again starts anew
+    #[test]
+    fn two_requests_busy_in_turn_are_each_given_up_after_their_tries() {
+        let mut pace = Pace::default();
+        let (a, b) = (page(1, 100), page(1, 200));
+        for round in 1..SEARCH_BUSY_TRIES {
+            assert!(pace.busy(&a, None), "round {round}");
+            assert!(pace.busy(&b, None), "round {round}");
+        }
+        assert!(!pace.busy(&a, None), "given up");
+        assert!(!pace.busy(&b, None), "given up");
+        assert!(pace.busy(&a, None), "Try Again counts anew");
+        // An answer that was not busy ends every count
+        pace.not_busy();
+        assert!(pace.busy_tries.is_empty());
+        // However many requests are busy, few counts are held
+        for offset in 0..50 {
+            pace.busy(&page(2, offset * 100), None);
+        }
+        assert!(pace.busy_tries.len() <= BUSY_COUNTED);
     }
 
     /// After a quiet moment three requests go at once (the pages at a

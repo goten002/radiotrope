@@ -41,6 +41,29 @@ pub const PROVIDER_ID: &str = "radiotrope";
 /// development (see [`RadiotropeProvider::new`])
 pub const DEV_API_URL_VAR: &str = "RADIOTROPE_DEV_API_URL";
 
+/// The development directory is said once, however many providers are made
+static DEV_URL_SAID: std::sync::Once = std::sync::Once::new();
+
+/// The directory `RADIOTROPE_DEV_API_URL` names, if it may be used: an
+/// http(s) address on this machine (127.0.0.1, localhost, [::1]). The
+/// variable is for trying the player against a local test server; set to
+/// anything else it is not used, so it can't send a user's searches,
+/// station lookups and play counts to another host.
+pub fn dev_api_url(set: &str) -> Option<String> {
+    let set = set.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(set).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    local.then(|| set.to_string())
+}
+
 /// Largest page the directory gives
 const MAX_PAGE: usize = 200;
 
@@ -125,6 +148,15 @@ struct ApiPage {
     /// that doesn't ignores it and answers with the list's start.
     #[serde(default)]
     offset: Option<usize>,
+}
+
+impl ApiPage {
+    /// Its rows are the list's from row `offset` on: the directory said
+    /// the offset back, or the page is the list's first (which an answer
+    /// without the offset is too)
+    fn is_at(&self, offset: usize) -> bool {
+        offset == 0 || self.offset == Some(offset)
+    }
 }
 
 /// How [`RadiotropeProvider::station_page`] may get a page
@@ -333,13 +365,29 @@ impl RadiotropeProvider {
     /// connections are shared with every other provider instance.
     ///
     /// For development, `RADIOTROPE_DEV_API_URL` names another directory
-    /// to ask (a local test server, say `http://127.0.0.1:8099/v1`).
+    /// to ask: a test server on this machine only, say
+    /// `http://127.0.0.1:8099/v1` (see [`dev_api_url`]).
     pub fn new() -> Result<Self> {
-        let base_url = std::env::var(DEV_API_URL_VAR)
-            .ok()
-            .map(|url| url.trim().trim_end_matches('/').to_string())
-            .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
-            .unwrap_or_else(|| RADIOTROPE_API_URL.to_string());
+        let base_url = match std::env::var(DEV_API_URL_VAR) {
+            Ok(set) => match dev_api_url(&set) {
+                Some(url) => {
+                    DEV_URL_SAID.call_once(|| {
+                        eprintln!("{DEV_API_URL_VAR} is set: the station directory is {url}");
+                    });
+                    url
+                }
+                None => {
+                    DEV_URL_SAID.call_once(|| {
+                        eprintln!(
+                            "{DEV_API_URL_VAR} is not used: it must be an http(s) address on \
+                             this machine (127.0.0.1, localhost or [::1])"
+                        );
+                    });
+                    RADIOTROPE_API_URL.to_string()
+                }
+            },
+            Err(_) => RADIOTROPE_API_URL.to_string(),
+        };
         Ok(Self {
             client: HttpClient::shared()?.with_cache(ApiCache::open_default()),
             base_url,
@@ -592,14 +640,15 @@ impl RadiotropeProvider {
                         serde_json::from_slice::<ApiPage>(&body)
                             .ok()
                             .map(|p| (p, fresh))
-                    });
+                    })
+                    .filter(|(page, _)| page.is_at(offset));
                 let Some((page, fresh)) = stored else {
                     CACHE_MISSED.set(true);
                     return Err(AppError::NotFound("Not in the response cache".into()));
                 };
                 (page, PageSource::Cache { fresh }, None)
             }
-            PageAsk::Network => self.ask_page(&key, url)?,
+            PageAsk::Network => self.ask_page(&key, url, offset)?,
         };
         let by_offset = page.offset == Some(offset);
         // The cursor after this page, for a caller that pages on by cursor
@@ -628,13 +677,26 @@ impl RadiotropeProvider {
     /// when one is stored. A 304 serves the stored answer; a failure
     /// serves it too, when there is one (and a busy directory is told, as
     /// in [`get_cached`](Self::get_cached)).
-    fn ask_page(&self, key: &str, url: reqwest::Url) -> Result<(ApiPage, PageSource, Option<u64>)> {
+    ///
+    /// An answer whose rows are not at `offset` (an older directory server:
+    /// the list's first rows, whatever was asked) is not kept, and one kept
+    /// before is not used: under this page's key it would be shown as the
+    /// page from then on.
+    fn ask_page(
+        &self,
+        key: &str,
+        url: reqwest::Url,
+        offset: usize,
+    ) -> Result<(ApiPage, PageSource, Option<u64>)> {
         let cache = self.client.cache();
-        let stored = cache.and_then(|cache| cache.get_any(key)).and_then(|body| {
-            serde_json::from_slice::<ApiPage>(&body)
-                .ok()
-                .map(|page| (page, body))
-        });
+        let stored = cache
+            .and_then(|cache| cache.get_any(key))
+            .and_then(|body| {
+                serde_json::from_slice::<ApiPage>(&body)
+                    .ok()
+                    .map(|page| (page, body))
+            })
+            .filter(|(page, _)| page.is_at(offset));
         let etag = stored
             .as_ref()
             .zip(cache)
@@ -650,7 +712,7 @@ impl RadiotropeProvider {
         }
         match fetched {
             Ok(Fetched::New { data, body, etag }) => {
-                if let Some(cache) = cache {
+                if let Some(cache) = cache.filter(|_| data.is_at(offset)) {
                     cache.put_with_etag(key, &body, etag.as_deref());
                 }
                 Ok((data, PageSource::Network, snapshot))
@@ -1478,6 +1540,75 @@ mod tests {
         assert_eq!(down.source, PageSource::Stored);
         assert_eq!(names(&down)[0], "t100");
         let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// An older directory server's answer to a page far down is the
+    /// list's start. It is not kept under the page's key (it would be the
+    /// page from then on, with no request to put it right), and one kept
+    /// before is not used: not from the cache, not for a 304, not when
+    /// the directory fails.
+    #[test]
+    fn a_page_not_at_its_place_is_not_kept() {
+        let (base, seen, state) = serve_offsets(250, false);
+        let cache = temp_cache("misplaced");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask);
+        let wrong = page(PageAsk::Network).unwrap();
+        assert!(!wrong.by_offset);
+        assert!(page(PageAsk::CacheAny).is_err(), "not kept");
+
+        // One kept before (by a build that did keep it)
+        let url = provider
+            .url(
+                "/stations",
+                &[("limit", "100".to_string()), ("offset", "100".to_string())],
+            )
+            .unwrap();
+        let body = br#"{"stations":[{"id":"st_0","name":"s0","streams":[{"url":"https://s0.example/"}]}],"total":250,"next_cursor":"100","snapshot":7}"#;
+        cache.put_with_etag(&format!("GET {url}"), body, Some("W/\"old\""));
+        assert!(page(PageAsk::CacheAny).is_err(), "not used");
+        state.lock().unwrap().0 = 0;
+        assert!(
+            page(PageAsk::Network).is_err(),
+            "not in the directory's place"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // The list's first page is its start either way: kept as before
+        state.lock().unwrap().0 = 7;
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        assert!(!first.by_offset);
+        let kept = provider
+            .station_page(&filter, 0, 100, PageAsk::CacheFresh)
+            .unwrap();
+        assert_eq!(names(&kept)[0], "s0");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The development variable names a directory on this machine only
+    #[test]
+    fn the_dev_directory_is_on_this_machine_only() {
+        for (set, used) in [
+            ("http://127.0.0.1:8099/v1", Some("http://127.0.0.1:8099/v1")),
+            (
+                " http://localhost:8099/v1/ ",
+                Some("http://localhost:8099/v1"),
+            ),
+            ("http://[::1]:8099/v1", Some("http://[::1]:8099/v1")),
+            ("https://127.0.0.1/v1", Some("https://127.0.0.1/v1")),
+            ("http://192.168.1.5:8099/v1", None),
+            ("https://example.com/v1", None),
+            ("http://localhost.example.com/v1", None),
+            ("http://127.0.0.1.example.com/v1", None),
+            ("ftp://127.0.0.1/v1", None),
+            ("127.0.0.1:8099", None),
+            ("", None),
+        ] {
+            assert_eq!(dev_api_url(set).as_deref(), used, "{set:?}");
+        }
     }
 
     /// The live directory pages by offset (two requests):

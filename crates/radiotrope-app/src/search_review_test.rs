@@ -2535,6 +2535,18 @@ impl Search {
     fn lists_asked(&self) -> usize {
         self.directory.asked("/v1/stations")
     }
+
+    /// Frames until `lists` station lists have been asked for
+    fn until_lists_asked(&mut self, lists: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.lists_asked() < lists {
+            assert!(
+                Instant::now() < deadline,
+                "list {lists} was never asked for"
+            );
+            self.frames_for(Duration::from_millis(5));
+        }
+    }
 }
 
 /// The list is as long as the directory says from its first answer; rows
@@ -2726,6 +2738,8 @@ fn a_cached_list_is_asked_about_once_per_opening() {
     search.edge(|edge| edge.snapshot = 2);
     let asked = search.lists_asked();
     search.search("");
+    // (Waited for, however slow the machine; then time for one too many)
+    search.until_lists_asked(asked + 1);
     search.frames_for(Duration::from_millis(150));
     assert_eq!(
         search.lists_asked(),
@@ -2747,8 +2761,75 @@ fn a_cached_list_is_asked_about_once_per_opening() {
     // Opened again: one more check
     search.close();
     search.reopen();
+    search.until_lists_asked(asked + 2);
     search.frames_for(Duration::from_millis(150));
     assert_eq!(search.lists_asked(), asked + 2);
+}
+
+/// A page that fails stays placeholders and says so once, with a
+/// countdown; it is not asked for again until then (no requests in a
+/// loop), and Try Again fills it in
+#[test]
+fn a_page_that_fails_says_so_and_try_again_fills_it_in() {
+    let mut search = Search::open_paged(false);
+    search.directory.failing.store(true, Ordering::Relaxed);
+    let asked = search.lists_asked();
+    // Over a page's edge: two pages fail together
+    search.scroll_to_row(995);
+    search.frames_until("the failure", |ui| !ui.get_search_error().is_empty());
+    search.until_lists_asked(asked + 2);
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.lists_asked(), asked + 2, "each asked for once");
+    assert!(search.row(995).placeholder && search.row(1005).placeholder);
+    assert_eq!(
+        search.ui.get_search_retry_in(),
+        5,
+        "one failure counted for the two pages"
+    );
+    assert_eq!(search.rows(), 2500, "the list keeps its length");
+    // Scrolling within the failed pages asks nothing more
+    search.scroll_to_row(996);
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(search.lists_asked(), asked + 2);
+
+    search.directory.failing.store(false, Ordering::Relaxed);
+    search.ui.invoke_retry_browse();
+    search.until_row(996);
+    search.until_row(1005);
+    assert_eq!(search.row(1005).name, "Station 1006");
+    assert_eq!(search.ui.get_search_error(), "");
+    assert_eq!(search.lists_asked(), asked + 4);
+}
+
+/// A name typed that finds a few stations has them all in its short first
+/// page: moving through them asks for nothing more
+#[test]
+fn a_short_typed_list_is_whole_and_asks_for_nothing_more() {
+    let mut search = Search::open_paged(false);
+    search.directory.stations.store(12, Ordering::Relaxed);
+    search
+        .ui
+        .invoke_search_typed("jazz".into(), "".into(), "".into(), "popular".into());
+    search.frames_until("the typed page", |ui| !ui.get_search_loading());
+    assert!(search.ui.get_browse_virtual());
+    assert_eq!(search.rows(), 12);
+    let asked = search.lists_asked();
+    search.scroll_to_row(3);
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    press(&search.ui, Key::End);
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.ui.get_browse_active_row(), 11);
+    assert_eq!(
+        search.lists_asked(),
+        asked,
+        "{:?}",
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    );
 }
 
 /// A directory server that stops saying the offset back mid-list (one behind
