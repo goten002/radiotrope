@@ -369,7 +369,11 @@ impl Control {
                         total = total.zip(r.total).map(|(sum, t)| sum + t);
                         stations.extend(r.stations);
                     }
-                    Err(e) => failed = Some(e),
+                    Err(e) => {
+                        // Its stations aren't counted: no total
+                        total = None;
+                        failed = Some(e);
+                    }
                 }
             }
             if let Some(e) = failed.filter(|_| stations.is_empty()) {

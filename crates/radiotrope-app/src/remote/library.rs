@@ -82,8 +82,9 @@ struct SearchResult {
     stations: Vec<FoundStation>,
     /// More may follow at offset + the stations sent
     has_more: bool,
-    /// How many stations the directory has for the search; null when it
-    /// can't tell (codec and min_bitrate aren't counted in)
+    /// How many stations the directory has for the search, on all pages;
+    /// null when it can't tell, and with codec or min_bitrate, which are
+    /// checked page by page and so not counted
     total: Option<u64>,
 }
 
@@ -133,13 +134,15 @@ pub(super) async fn search(shared: &Shared, request: &Request<Incoming>) -> Resp
         .map(|l| l.clamp(1, SEARCH_PAGE_SIZE))
         .unwrap_or(DEFAULT_SEARCH_LIMIT.min(SEARCH_PAGE_SIZE));
     let offset = number("offset").unwrap_or(0);
+    // The directory's count leaves out what is checked on each page
+    let counted = filter.codec.is_none() && filter.min_bitrate.is_none();
     match shared.control.search(filter, limit, offset).await {
         Ok(page) => json(
             StatusCode::OK,
             &SearchResult {
                 stations: page.stations.into_iter().map(found_station).collect(),
                 has_more: page.has_more,
-                total: page.total.map(|t| t as u64),
+                total: page.total.filter(|_| counted).map(|t| t as u64),
             },
         ),
         Err(e) => control_error(e),
@@ -451,6 +454,11 @@ fn edited_streams(
         return Ok(None);
     }
     let has = |url: &str| station.streams.iter().any(|s| s.url == url);
+    // The answers below name the address they refuse: not an endless one
+    let given = streams.unwrap_or_default().iter().map(StreamRef::url);
+    for url in given.chain(default_url.map(str::trim)) {
+        check_length("a stream's url", url, MAX_URL_CHARS)?;
+    }
     let urls: Vec<String> = match streams {
         Some(list) => {
             let mut urls: Vec<String> = Vec::with_capacity(list.len());
@@ -507,11 +515,14 @@ pub(super) async fn edit_favorite(
     };
     let s = &current.station;
     let trimmed = |v: Option<String>| v.map(|v| v.trim().to_string());
-    if body.url.is_some() && (body.streams.is_some() || body.default_url.is_some()) {
+    // A form that sends every field sends the default's address as it
+    // is: that changes nothing. A new one can't go with a pick from the list.
+    let picks = body.streams.is_some() || body.default_url.is_some();
+    if picks && body.url.as_deref().is_some_and(|url| url.trim() != s.url) {
         return error(
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "Give url, or streams and default_url, not both",
+            "Give a new url, or streams and default_url, not both",
         );
     }
     let streams = match edited_streams(s, body.streams.as_deref(), body.default_url.as_deref()) {
