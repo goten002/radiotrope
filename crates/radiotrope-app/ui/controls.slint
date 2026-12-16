@@ -350,10 +350,13 @@ export component Controls inherits Rectangle {
                     : play-touch.has-hover ? Theme.accent-fill-hover
                     : Theme.accent-fill;
                 animate background { duration: Theme.fast; }
-                // Glow while playing or hovered
-                drop-shadow-blur: can-interact && (self.shows-stop || play-touch.has-hover) ? 16px : 0px;
-                drop-shadow-color: Theme.accent-fill.with-alpha(0.45);
-                animate drop-shadow-blur { duration: Theme.normal; }
+                // Glow while playing or hovered. With no glow the colour
+                // fades out too: a shadow with no blur still shows as a
+                // thin accent ring round the edge (the disabled button).
+                property <bool> glows: can-interact && (self.shows-stop || play-touch.has-hover);
+                drop-shadow-blur: self.glows ? 16px : 0px;
+                drop-shadow-color: Theme.accent-fill.with-alpha(self.glows ? 0.45 : 0);
+                animate drop-shadow-blur, drop-shadow-color { duration: Theme.normal; }
 
                 accessible-role: button;
                 accessible-label: self.shows-stop ? "Stop" : "Play";
