@@ -128,6 +128,315 @@ export component FilterRow inherits Rectangle {
     }
 }
 
+// The inside of a filter's list: a text box that narrows the list as you
+// type, then the rows (Any first while nothing is typed), or the loading,
+// error and no-match states in their place. The dropdown's popup holds
+// one; so does an open section of Search Stations' side panel.
+//
+// Typing narrows it and Enter picks the first match; Down goes into the
+// rows (the arrows, Page Up / Page Down, Home / End, then Enter or Space),
+// Up on the first row back to the text box. Only the rows in view exist,
+// however long the list: the pool is `max-rows` and a few more, or as
+// many as the list's own height holds when `max-rows` is 0. What a pick
+// and Esc do is up to the holder (`picked`, `escaped`).
+export component FilterListBody inherits FocusScope {
+    // "Any country" for the row that clears the filter
+    in property <string> any-label;
+    // "countries": "Loading countries…"
+    in property <string> plural;
+    // The list's name for screen readers: "Countries"
+    in property <string> list-label;
+    // The code of the entry in force (empty: none)
+    in property <string> selected-code;
+    // Rows have a flag slot
+    in property <bool> show-flags;
+    // The rows that match the typed text
+    in property <[FilterEntry]> entries;
+    in property <bool> loading;
+    in property <string> error;
+    in-out property <string> filter-text;
+    in property <length> row-height: Theme.control-button;
+    // The text box
+    in property <length> box-height: Theme.control-field;
+    // Room around the text box and the list, and between them
+    in property <length> inset: Theme.space-6;
+    // The most rows the list shows (the popup's rule); 0: as many as fit
+    in property <int> max-rows: 0;
+    // The text box takes the focus when the list is made
+    in property <bool> focus-on-open: true;
+    // On the panel's `surface` (see FilterRow's `pick`)
+    in property <bool> on-surface: false;
+    // A letter typed in the rows goes to the text box (type-to-find)
+    in property <bool> type-to-find: false;
+    // Finger-sized: a tap on the text box asks for the on-screen keyboard
+    in property <bool> touch: false;
+    // The on-screen keyboard is up: each key typed puts the caret back at
+    // the end of the text
+    in property <bool> typing: false;
+    // The text box or the rows have the keyboard focus
+    out property <bool> has-keys: filter-input.has-focus || self.list-focused;
+    property <bool> list-focused;
+
+    // Show only the entries that match the text
+    callback filter-entries(string);
+    // Ask for the entries again after a failure
+    callback retry();
+    // An entry was picked (empty code: Any)
+    callback picked(FilterEntry);
+    // Esc, in the text box or the rows
+    callback escaped();
+    // The text box was tapped (`touch`)
+    callback tapped();
+
+    public function focus-input() {
+        filter-input.focus-input();
+    }
+
+    // "Any" leads the list while nothing is typed
+    property <bool> any-row: root.filter-text == "";
+    property <int> row-count: root.entries.length + (root.any-row ? 1 : 0);
+    property <bool> failed: root.error != "" && !root.loading;
+    property <bool> listing: !root.loading && root.error == "" && root.row-count > 0;
+    // Something is typed and matches: Enter in the text box picks the
+    // first row, which shows as the keyboard's
+    property <bool> first-match: root.listing && root.filter-text != "";
+    // The keyboard's row in the list (-1: none yet), and requests to give
+    // the list the focus
+    property <int> active-row: -1;
+    property <int> focus-list-request;
+    // The typed text or the list changed: the rows are other ones now
+    changed filter-text => { root.active-row = -1; }
+    changed row-count => { root.active-row = -1; }
+
+    function pick-row(row: int) {
+        if root.any-row && row == 0 {
+            root.picked({ name: "", code: "", station-count: 0 });
+        } else {
+            root.picked(root.entries[row - (root.any-row ? 1 : 0)]);
+        }
+    }
+
+    focus-on-tab-navigation: false;
+    focus-on-click: false;
+
+    // Down from the text box goes into the list
+    capture-key-pressed(event) => {
+        FocusMode.key-pressed(event);
+        if event.text == Key.DownArrow && filter-input.has-focus && root.listing
+            && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+            root.focus-list-request += 1;
+            return accept;
+        }
+        return reject;
+    }
+    key-pressed(event) => {
+        if event.text == Key.Escape {
+            root.escaped();
+            return accept;
+        }
+        return reject;
+    }
+
+    VerticalLayout {
+        padding: root.inset;
+        spacing: root.inset;
+
+        filter-input := StyledLineEdit {
+            height: root.box-height;
+            label: "Filter \{root.plural}";
+            placeholder-text: "Type to filter";
+            clearable: true;
+            tap-to-type: root.touch;
+            tapped => { root.tapped(); }
+            init => {
+                if root.focus-on-open {
+                    self.focus-input();
+                }
+            }
+            text <=> root.filter-text;
+            edited(text) => { root.filter-entries(text); }
+            cleared => { root.filter-entries(""); }
+            accepted(text) => {
+                if root.first-match {
+                    root.picked(root.entries[0]);
+                }
+            }
+            // Each key typed on the on-screen keyboard: the caret goes
+            // back to the end
+            property <string> typed: root.filter-text;
+            changed typed => {
+                if root.typing {
+                    self.focus-input();
+                }
+            }
+        }
+
+        list-area := Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            if root.loading: StatusPanel {
+                width: parent.width;
+                height: parent.height;
+                busy: true;
+                title: "Loading \{root.plural}…";
+            }
+
+            // Error state, with a way to ask again
+            if root.failed: StatusPanel {
+                width: parent.width;
+                height: parent.height;
+                variant: ChipVariant.danger;
+                title: "Can't load \{root.plural}";
+                message: root.error;
+                action-label: "Try Again";
+                action => {
+                    // The button goes away while it loads: the text box
+                    // takes the focus, so Esc still does what it did
+                    filter-input.focus-input();
+                    root.retry();
+                }
+            }
+
+            // No match for the text
+            if !root.loading && root.error == "" && root.row-count == 0: StatusPanel {
+                width: parent.width;
+                height: parent.height;
+                icon: @image-url("icons/magnifying-glass.svg");
+                title: "No \{root.plural} match \"\{root.filter-text}\"";
+            }
+
+            // The list, with Any first while nothing is typed: one Tab
+            // stop. Up on the first row goes back to the text box.
+            if root.listing: Rectangle {
+                accessible-role: AccessibleRole.list;
+                accessible-label: root.list-label;
+
+                property <int> focus-request: root.focus-list-request;
+                changed focus-request => { cursor.focus(); }
+
+                entry-flick := Flickable {
+                    width: parent.width;
+                    content-width: self.width;
+                    content-height: root.row-count * root.row-height + 2 * Theme.space-4;
+                    // Other rows now: they start at the top, where the best
+                    // match is
+                    property <string> typed: root.filter-text;
+                    changed typed => { self.content-y = 0; }
+
+                    // Scroll just far enough to show the row
+                    function reveal(row: int) {
+                        let top = row * root.row-height;
+                        let shown = -self.content-y;
+                        let target = top < shown ? top
+                            : top + root.row-height + 2 * Theme.space-4 > shown + self.height
+                                ? top + root.row-height + 2 * Theme.space-4 - self.height
+                            : shown;
+                        self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
+                    }
+
+                    // Only the rows in view (and one either side) exist,
+                    // however long the list: all the genres would cost
+                    // every key typed a few hundred rows to make
+                    entry-rows := Rectangle {
+                        width: entry-flick.width;
+                        height: entry-flick.content-height;
+                        // More rows than show: the list scrolls, and
+                        // leaves room for its bar
+                        property <bool> scrolls: entry-flick.content-height > entry-flick.height;
+                        property <length> row-width: self.width - Theme.space-4
+                            - (self.scrolls ? Theme.space-12 : Theme.space-4);
+                        property <int> first: max(0, floor(-entry-flick.content-y / root.row-height) - 1);
+                        property <int> pool: (root.max-rows > 0 ? root.max-rows
+                            : ceil(entry-flick.height / root.row-height)) + 3;
+
+                        for k in entry-rows.pool: FilterRow {
+                            // Each row keeps its entry while it stays in
+                            // view, so hover doesn't hop between rows as
+                            // the list scrolls or gets shorter (a spare row
+                            // is hidden)
+                            property <int> list-row: entry-rows.first
+                                + mod(k - mod(entry-rows.first, entry-rows.pool) + entry-rows.pool, entry-rows.pool);
+                            visible: self.list-row < root.row-count;
+                            property <bool> is-any: root.any-row && self.list-row == 0;
+                            property <int> index: self.list-row - (root.any-row ? 1 : 0);
+                            property <FilterEntry> entry: root.entries[self.index];
+                            x: Theme.space-4;
+                            y: Theme.space-4 + self.list-row * root.row-height;
+                            width: entry-rows.row-width;
+                            height: root.row-height;
+                            name: self.is-any ? root.any-label : self.entry.name;
+                            station-count: self.is-any ? 0 : self.entry.station-count;
+                            flag: self.entry.flag;
+                            show-flag: root.show-flags;
+                            pick: root.on-surface;
+                            selected: self.is-any ? root.selected-code == ""
+                                : self.entry.code == root.selected-code;
+                            key-active: cursor.has-focus ? root.active-row == self.list-row
+                                : root.first-match && self.index == 0;
+                            row-index: self.list-row;
+                            row-count: root.row-count;
+                            clicked => { root.pick-row(self.list-row); }
+                        }
+                    }
+
+                    // The list's one Tab stop, over the active row
+                    cursor := KeyListCursor {
+                        property <bool> on-any: root.any-row && root.active-row == 0;
+                        property <FilterEntry> entry: root.entries[root.active-row - (root.any-row ? 1 : 0)];
+                        x: Theme.space-4;
+                        y: Theme.space-4 + max(0, root.active-row) * root.row-height;
+                        width: entry-rows.row-width;
+                        height: root.row-height;
+                        count: root.row-count;
+                        active: root.active-row;
+                        // Come in on the first row in view; the first match
+                        // is the text box's already, so Down goes on to the
+                        // second
+                        start: root.first-match ? min(1, root.row-count - 1)
+                            : ceil(-entry-flick.content-y / root.row-height);
+                        page: max(1, floor(entry-flick.height / root.row-height) - 1);
+                        item-label: self.on-any ? root.any-label : self.entry.name;
+                        item-description: self.on-any ? ""
+                            : self.entry.station-count == 1 ? "1 station"
+                            : self.entry.station-count > 0 ? "\{self.entry.station-count} stations" : "";
+                        item-selected: self.on-any ? root.selected-code == ""
+                            : self.entry.code == root.selected-code;
+                        changed has-focus => { root.list-focused = self.has-focus; }
+                        move-to(row) => {
+                            root.active-row = row;
+                            entry-flick.reveal(row);
+                        }
+                        activated(row) => { root.pick-row(row); }
+                        left-at-top => { filter-input.focus-input(); }
+                        key(event) => {
+                            // A letter goes to the text box, typed there
+                            if root.type-to-find && !event.modifiers.control && !event.modifiers.alt
+                                && !event.modifiers.meta && event.text != ""
+                                && event.text.to-lowercase() != event.text.to-uppercase() {
+                                root.filter-text += event.text;
+                                root.filter-entries(root.filter-text);
+                                filter-input.focus-input();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                }
+
+                scroll := ScrollBar {
+                    x: parent.width - self.width - Theme.space-2;
+                    y: Theme.space-4;
+                    height: parent.height - 2 * Theme.space-4;
+                    viewport-height: entry-flick.height;
+                    content-height: entry-flick.content-height;
+                    content-y <=> entry-flick.content-y;
+                }
+            }
+        }
+    }
+}
+
 // The field: "Any country" or the one chosen, with a ✕ to clear it. Enter,
 // Space, an arrow or a click opens the list under it. `compact` makes it a
 // pill as wide as its text, for a row of filters: tinted while a filter is
@@ -205,16 +514,9 @@ export component FilterDropdown inherits Rectangle {
     property <int> row-count: root.entries.length + (root.any-row ? 1 : 0);
     property <bool> failed: root.error != "" && !root.loading;
     property <bool> listing: !root.loading && root.error == "" && root.row-count > 0;
-    // Something is typed and matches: Enter in the text box picks the
-    // first row, which shows as the keyboard's
+    // Something is typed and matches: Done on the on-screen keyboard picks
+    // the first row, as Enter in the text box does
     property <bool> first-match: root.listing && root.filter-text != "";
-    // The keyboard's row in the list (-1: none yet), and requests to give
-    // the list the focus
-    property <int> active-row: -1;
-    property <int> focus-list-request;
-    // The typed text or the list changed: the rows are other ones now
-    changed filter-text => { root.active-row = -1; }
-    changed row-count => { root.active-row = -1; }
 
     changed show-popup => {
         if root.show-popup {
@@ -229,7 +531,6 @@ export component FilterDropdown inherits Rectangle {
 
     function open-list() {
         if !root.open {
-            root.active-row = -1;
             root.typing = false;
             root.opening();
             keys.focus();
@@ -248,7 +549,6 @@ export component FilterDropdown inherits Rectangle {
         if root.typing != on {
             popup.close();
             root.typing = on;
-            root.active-row = -1;
             popup.show();
         }
     }
@@ -256,14 +556,6 @@ export component FilterDropdown inherits Rectangle {
     function pick(entry: FilterEntry) {
         popup.close();
         root.picked(entry);
-    }
-
-    function pick-row(row: int) {
-        if root.any-row && row == 0 {
-            root.pick({ name: "", code: "", station-count: 0 });
-        } else {
-            root.pick(root.entries[row - (root.any-row ? 1 : 0)]);
-        }
     }
 
     height: root.touch ? Theme.control-touch : root.as-row ? Theme.row-menu
@@ -426,8 +718,6 @@ export component FilterDropdown inherits Rectangle {
     property <length> window-end: root.window-limits
         ? root.popup-bounds.window-bottom + Theme.viewport-inset : root.popup-bounds.bottom;
     property <length> keyboard-top: root.window-end - KeyboardSize.height;
-    // More rows than show: the list scrolls, and leaves room for its bar
-    property <bool> scrolls: root.row-count > root.max-rows;
     property <length> body-height: root.listing
             ? min(root.row-count, root.max-rows) * root.row-height + 2 * Theme.space-4
         : root.failed ? 176px : 112px;
@@ -457,208 +747,28 @@ export component FilterDropdown inherits Rectangle {
             y: 0;
             height: root.chrome + root.body-height;
 
-            FocusScope {
-                focus-on-tab-navigation: false;
-                focus-on-click: false;
-
-                // Down from the text box goes into the list
-                capture-key-pressed(event) => {
-                    FocusMode.key-pressed(event);
-                    if event.text == Key.DownArrow && filter-input.has-focus && root.listing
-                        && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-                        root.focus-list-request += 1;
-                        return accept;
-                    }
-                    return reject;
-                }
+            body := FilterListBody {
+                height: parent.height;
+                any-label: root.any-label;
+                plural: root.plural;
+                list-label: root.list-label;
+                selected-code: root.selected-code;
+                show-flags: root.show-flags;
+                entries: root.entries;
+                loading: root.loading;
+                error: root.error;
+                filter-text <=> root.filter-text;
+                row-height: root.row-height;
+                box-height: root.box-height;
+                max-rows: root.max-rows;
+                touch: root.touch;
+                typing: root.typing;
+                tapped => { root.show-typing(true); }
+                filter-entries(text) => { root.filter-entries(text); }
+                retry => { root.retry(); }
+                picked(entry) => { root.pick(entry); }
                 // Esc closes the list only: the dialog stays
-                key-pressed(event) => {
-                    if event.text == Key.Escape {
-                        popup.close();
-                        return accept;
-                    }
-                    return reject;
-                }
-
-                VerticalLayout {
-                    padding: Theme.space-6;
-                    spacing: Theme.space-6;
-
-                    filter-input := StyledLineEdit {
-                        height: root.box-height;
-                        label: "Filter \{root.plural}";
-                        placeholder-text: "Type to filter";
-                        clearable: true;
-                        tap-to-type: root.touch;
-                        tapped => { root.show-typing(true); }
-                        init => { self.focus-input(); }
-                        text <=> root.filter-text;
-                        edited(text) => { root.filter-entries(text); }
-                        cleared => { root.filter-entries(""); }
-                        accepted(text) => {
-                            if root.first-match {
-                                root.pick(root.entries[0]);
-                            }
-                        }
-                        // Each key typed on the on-screen keyboard: the
-                        // caret goes back to the end
-                        property <string> typed: root.filter-text;
-                        changed typed => {
-                            if root.typing {
-                                self.focus-input();
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        height: root.body-height;
-                        clip: true;
-
-                        if root.loading: StatusPanel {
-                            width: parent.width;
-                            height: parent.height;
-                            busy: true;
-                            title: "Loading \{root.plural}…";
-                        }
-
-                        // Error state, with a way to ask again
-                        if root.failed: StatusPanel {
-                            width: parent.width;
-                            height: parent.height;
-                            variant: ChipVariant.danger;
-                            title: "Can't load \{root.plural}";
-                            message: root.error;
-                            action-label: "Try Again";
-                            action => {
-                                // The button goes away while it loads: the
-                                // text box takes the focus, so Esc still
-                                // closes the list
-                                filter-input.focus-input();
-                                root.retry();
-                            }
-                        }
-
-                        // No match for the text
-                        if !root.loading && root.error == "" && root.row-count == 0: StatusPanel {
-                            width: parent.width;
-                            height: parent.height;
-                            icon: @image-url("icons/magnifying-glass.svg");
-                            title: "No \{root.plural} match \"\{root.filter-text}\"";
-                        }
-
-                        // The list, with Any first while nothing is typed:
-                        // one Tab stop. Up on the first row goes back to
-                        // the text box.
-                        if root.listing: Rectangle {
-                            accessible-role: AccessibleRole.list;
-                            accessible-label: root.list-label;
-
-                            property <int> focus-request: root.focus-list-request;
-                            changed focus-request => { cursor.focus(); }
-
-                            entry-flick := Flickable {
-                                width: parent.width;
-                                content-width: self.width;
-                                content-height: root.row-count * root.row-height + 2 * Theme.space-4;
-                                // Other rows now: they start at the top,
-                                // where the best match is
-                                property <string> typed: root.filter-text;
-                                changed typed => { self.content-y = 0; }
-
-                                // Scroll just far enough to show the row
-                                function reveal(row: int) {
-                                    let top = row * root.row-height;
-                                    let shown = -self.content-y;
-                                    let target = top < shown ? top
-                                        : top + root.row-height + 2 * Theme.space-4 > shown + self.height
-                                            ? top + root.row-height + 2 * Theme.space-4 - self.height
-                                        : shown;
-                                    self.content-y = -clamp(target, 0px, max(0px, self.content-height - self.height));
-                                }
-
-                                // Only the rows in view (and one either
-                                // side) exist, however long the list: all
-                                // the genres would cost every key typed a
-                                // few hundred rows to make
-                                entry-rows := Rectangle {
-                                    width: entry-flick.width;
-                                    height: entry-flick.content-height;
-                                    property <length> row-width: self.width - Theme.space-4
-                                        - (root.scrolls ? Theme.space-12 : Theme.space-4);
-                                    property <int> first: max(0, floor(-entry-flick.content-y / root.row-height) - 1);
-                                    property <int> pool: root.max-rows + 3;
-
-                                    for k in entry-rows.pool: FilterRow {
-                                        // Each row keeps its entry while it
-                                        // stays in view, so hover doesn't hop
-                                        // between rows as the list scrolls or
-                                        // gets shorter (a spare row is hidden)
-                                        property <int> list-row: entry-rows.first
-                                            + mod(k - mod(entry-rows.first, entry-rows.pool) + entry-rows.pool, entry-rows.pool);
-                                        visible: self.list-row < root.row-count;
-                                        property <bool> is-any: root.any-row && self.list-row == 0;
-                                        property <int> index: self.list-row - (root.any-row ? 1 : 0);
-                                        property <FilterEntry> entry: root.entries[self.index];
-                                        x: Theme.space-4;
-                                        y: Theme.space-4 + self.list-row * root.row-height;
-                                        width: entry-rows.row-width;
-                                        height: root.row-height;
-                                        name: self.is-any ? root.any-label : self.entry.name;
-                                        station-count: self.is-any ? 0 : self.entry.station-count;
-                                        flag: self.entry.flag;
-                                        show-flag: root.show-flags;
-                                        selected: self.is-any ? root.selected-code == ""
-                                            : self.entry.code == root.selected-code;
-                                        key-active: cursor.has-focus ? root.active-row == self.list-row
-                                            : root.first-match && self.index == 0;
-                                        row-index: self.list-row;
-                                        row-count: root.row-count;
-                                        clicked => { root.pick-row(self.list-row); }
-                                    }
-                                }
-
-                                // The list's one Tab stop, over the active row
-                                cursor := KeyListCursor {
-                                    property <bool> on-any: root.any-row && root.active-row == 0;
-                                    property <FilterEntry> entry: root.entries[root.active-row - (root.any-row ? 1 : 0)];
-                                    x: Theme.space-4;
-                                    y: Theme.space-4 + max(0, root.active-row) * root.row-height;
-                                    width: entry-rows.row-width;
-                                    height: root.row-height;
-                                    count: root.row-count;
-                                    active: root.active-row;
-                                    // Come in on the first row in view; the
-                                    // first match is the text box's already,
-                                    // so Down goes on to the second
-                                    start: root.first-match ? min(1, root.row-count - 1)
-                                        : ceil(-entry-flick.content-y / root.row-height);
-                                    page: max(1, floor(entry-flick.height / root.row-height) - 1);
-                                    item-label: self.on-any ? root.any-label : self.entry.name;
-                                    item-description: self.on-any ? ""
-                                        : self.entry.station-count == 1 ? "1 station"
-                                        : self.entry.station-count > 0 ? "\{self.entry.station-count} stations" : "";
-                                    item-selected: self.on-any ? root.selected-code == ""
-                                        : self.entry.code == root.selected-code;
-                                    move-to(row) => {
-                                        root.active-row = row;
-                                        entry-flick.reveal(row);
-                                    }
-                                    activated(row) => { root.pick-row(row); }
-                                    left-at-top => { filter-input.focus-input(); }
-                                }
-                            }
-
-                            scroll := ScrollBar {
-                                x: parent.width - self.width - Theme.space-2;
-                                y: Theme.space-4;
-                                height: parent.height - 2 * Theme.space-4;
-                                viewport-height: entry-flick.height;
-                                content-height: entry-flick.content-height;
-                                content-y <=> entry-flick.content-y;
-                            }
-                        }
-                    }
-                }
+                escaped => { popup.close(); }
             }
         }
 
