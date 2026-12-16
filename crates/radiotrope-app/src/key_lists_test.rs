@@ -64,6 +64,7 @@ fn results(range: std::ops::Range<usize>) -> Vec<BrowseStation> {
             codec: "MP3".into(),
             bitrate: 128,
             is_favorite: false,
+            placeholder: false,
         })
         .collect()
 }

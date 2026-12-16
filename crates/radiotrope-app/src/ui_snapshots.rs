@@ -2686,6 +2686,7 @@ fn set_results(ui: &App) {
             // The first, and a few more, have several streams to pick from
             streams: fixture_streams(stream_index(index, logo_index), index % 5 == 0),
             is_favorite: index < 2 || index == 7,
+            placeholder: false,
         },
     )));
     ui.set_browse_logos(model(results.iter().map(|result| logo(result.1))));

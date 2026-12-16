@@ -29,6 +29,9 @@ export struct BrowseStation {
     provider-id: string,
     // Already in favorites (set from Rust, kept up to date)
     is-favorite: bool,
+    // A place in the list whose page has not come yet (a list sized by
+    // the directory's count): drawn as a quiet skeleton, does nothing
+    placeholder: bool,
 }
 
 // One search result, built from the same parts as a favorites row. Not a
@@ -61,6 +64,10 @@ component StationRow inherits Rectangle {
     in property <bool> streams-open;
     // Finger-sized actions: the star and the streams button
     in property <bool> touch;
+    // Its page has not come yet: a quiet skeleton (a logo's tile and two
+    // bars where the lines go), which does nothing. No shimmer: nothing
+    // moves while a page loads.
+    in property <bool> placeholder;
     callback clicked();
     callback favorite-clicked();
     callback streams-clicked();
@@ -70,7 +77,7 @@ component StationRow inherits Rectangle {
     height: Theme.row-media;
 
     accessible-role: list-item;
-    accessible-label: root.name;
+    accessible-label: root.placeholder ? "Loading" : root.name;
     accessible-description: root.description;
     accessible-item-index: root.row-index;
     accessible-item-count: root.row-count;
@@ -83,15 +90,47 @@ component StationRow inherits Rectangle {
     surface := StationRowSurface {
         current: root.state != StationState.none;
         failed: root.state == StationState.failed;
-        highlighted: touch.has-hover || root.key-active;
+        highlighted: (touch.has-hover && !root.placeholder) || root.key-active;
     }
 
     touch := TouchArea {
+        enabled: !root.placeholder;
         clicked => { root.clicked(); }
-        mouse-cursor: pointer;
+        mouse-cursor: root.placeholder ? default : pointer;
     }
 
-    HorizontalLayout {
+    if root.placeholder: Rectangle {
+        Rectangle {
+            x: Theme.space-12;
+            y: (parent.height - self.height) / 2;
+            width: 40px;
+            height: 40px;
+            background: Theme.logo-tile;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.hairline;
+        }
+
+        Rectangle {
+            x: Theme.space-12 + 40px + Theme.space-8;
+            y: parent.height / 2 - self.height - Theme.space-4;
+            width: min(180px, parent.width / 3);
+            height: Theme.space-8;
+            border-radius: self.height / 2;
+            background: Theme.viz-track;
+        }
+
+        Rectangle {
+            x: Theme.space-12 + 40px + Theme.space-8;
+            y: parent.height / 2 + Theme.space-4;
+            width: min(120px, parent.width / 4);
+            height: Theme.space-8;
+            border-radius: self.height / 2;
+            background: Theme.viz-track;
+        }
+    }
+
+    if !root.placeholder: HorizontalLayout {
         padding-left: Theme.space-12;
         padding-right: Theme.space-12;
         spacing: Theme.space-8;
@@ -407,6 +446,9 @@ export component StationBrowserDialog inherits Rectangle {
     in-out property <[BrowseStation]> search-results: [];
     in-out property <[image]> browse-logos: [];
     in-out property <bool> has-more: false;
+    // The list is as long as the directory says (VIRT): its rows fill in
+    // by pages, placeholders until then. Not a list that grows.
+    in-out property <bool> virtual-list: false;
     // The filters in force, each a name to show and the code the directory
     // is asked for (empty: any)
     in-out property <string> country-name: "";
@@ -772,10 +814,26 @@ export component StationBrowserDialog inherits Rectangle {
     // The station the player has now (the row picked here, or before any
     // pick the one whose URL is loaded)
     pure function is-current(station: BrowseStation) -> bool {
-        return root.picked != "" ? root.picked == root.key-of(station) : station.url == root.playing-url;
+        return station.placeholder || station.url == "" ? false
+            : root.picked != "" ? root.picked == root.key-of(station) : station.url == root.playing-url;
+    }
+
+    // A row that can be played and starred: not a placeholder, nor a
+    // station listed without a stream
+    pure function playable(station: BrowseStation) -> bool {
+        return !station.placeholder && station.url != "";
+    }
+
+    function star(station: BrowseStation) {
+        if root.playable(station) {
+            root.favorite-toggled(station);
+        }
     }
 
     function pick(station: BrowseStation) {
+        if !root.playable(station) {
+            return;
+        }
         // While recording, a first pick of another station only arms its
         // row; the same pick again in time switches (and ends the recording)
         if root.recording && !root.is-current(station) && root.armed != root.key-of(station) {
@@ -875,7 +933,7 @@ export component StationBrowserDialog inherits Rectangle {
     // A result in one sentence for screen readers: its status or country,
     // the genres, the codec, the bitrate, and whether it is a favorite
     pure function describe(station: BrowseStation, state: StationState) -> string {
-        return root.join(root.join(root.join(root.join(root.join(root.join(
+        return station.placeholder ? "Loading" : root.join(root.join(root.join(root.join(root.join(root.join(
             root.armed != "" && root.armed == root.key-of(station) ? RecordingGuard.spoken : "",
             (state == StationState.loading || state == StationState.failed) && root.play-status != ""
                 ? root.play-status
@@ -1717,6 +1775,7 @@ export component StationBrowserDialog inherits Rectangle {
                                 y: Theme.space-4 + self.idx * rows.row-height;
                                 width: rows.width - 2 * Theme.space-4;
                                 touch: root.touch;
+                                placeholder: station.placeholder;
                                 name: station.name;
                                 detail: root.dot(station.country, station.genres);
                                 codec: station.codec;
@@ -1735,7 +1794,7 @@ export component StationBrowserDialog inherits Rectangle {
                                 row-count: root.search-results.length;
                                 has-streams: station.streams.length > 1 && !root.recording;
                                 streams-open: root.streams-row == self.idx;
-                                favorite-clicked => { root.favorite-toggled(station); }
+                                favorite-clicked => { root.star(station); }
                                 streams-clicked => { root.open-streams(self.idx); }
                                 clicked => {
                                     root.active-row = self.idx;
@@ -1793,7 +1852,9 @@ export component StationBrowserDialog inherits Rectangle {
                                 // Come in on the first row in view
                                 start: ceil(-root.list-scroll / rows.row-height);
                                 page: max(1, floor(results-flick.height / rows.row-height) - 1);
-                                item-label: self.station.name;
+                                item-label: self.station.placeholder
+                                    ? "Loading, row \{root.active-row + 1} of \{root.search-results.length}"
+                                    : self.station.name;
                                 item-description: root.describe(self.station, root.state-of(self.station));
                                 item-selected: root.state-of(self.station) != StationState.none;
                                 ring-radius: Theme.radius-md;
@@ -1818,7 +1879,7 @@ export component StationBrowserDialog inherits Rectangle {
                                             || (DesktopShortcuts.enabled
                                                 && DesktopShortcuts.match-key(event) == ShortcutAction.toggle-favorite)) {
                                         if !event.repeat {
-                                            root.favorite-toggled(self.station);
+                                            root.star(self.station);
                                         }
                                         return accept;
                                     }
@@ -1868,6 +1929,31 @@ export component StationBrowserDialog inherits Rectangle {
                     changed thumb-height => { self.tell(); }
                     property <Point> at: self.absolute-position;
                     changed at => { self.tell(); }
+                }
+
+                // While the thumb of a full-size list is dragged: where it
+                // is, beside it ("Station 8300 of 12216")
+                if root.virtual-list && Defaults.search-thumb-label && results-bar.dragging: Rectangle {
+                    property <int> at: min(root.search-results.length,
+                        floor(-root.list-scroll / Theme.row-media) + 1);
+                    x: results-bar.x - self.width - Theme.space-8;
+                    y: clamp(results-bar.y + results-bar.thumb-y + (results-bar.thumb-height - self.height) / 2,
+                        0px, max(0px, parent.height - self.height));
+                    width: label.preferred-width + 2 * Theme.space-8;
+                    height: label.preferred-height + 2 * Theme.space-4;
+                    border-radius: Theme.radius-sm;
+                    background: Theme.elevated;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+
+                    label := Text {
+                        text: "Station \{parent.at} of \{root.search-results.length}";
+                        color: Theme.text-primary;
+                        font-size: Theme.font-sm;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
                 }
 
                 // While the on-screen keyboard is up, a tap on the results only

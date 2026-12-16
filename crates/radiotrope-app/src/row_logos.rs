@@ -186,6 +186,33 @@ impl RowLogos {
         ready.notify_all();
     }
 
+    /// Forget the logos of `rows`: they show other stations now (a page
+    /// replaced in place), or none (a page let go). The next
+    /// [`refresh`](Self::refresh) loads what they need.
+    pub fn forget_rows(&self, ui: &App, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        let model = ui.get_browse_logos();
+        let gen = self.gen.load(Ordering::Relaxed);
+        SHOWN.with(|shown| {
+            let mut shown = shown.borrow_mut();
+            if shown.0 != gen {
+                return;
+            }
+            for row in rows {
+                if shown.1.remove(row) && *row < model.row_count() {
+                    model.set_row_data(*row, slint::Image::default());
+                }
+            }
+        });
+        let (lock, _) = &*self.queue;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .retain(|(row, _)| !rows.contains(row));
+    }
+
     /// Let go of every logo in the list (the browser closed, or the list is
     /// being put aside), and stop loading
     pub fn release(&self, ui: &App) {

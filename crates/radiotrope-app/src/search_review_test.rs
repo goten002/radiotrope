@@ -50,6 +50,30 @@ struct Directory {
     retry_after: Arc<AtomicUsize>,
     /// When each station list was asked for, with its request
     lists: Arc<Mutex<Vec<(Instant, String)>>>,
+    /// How the directory pages, and which snapshot it is on
+    edge: Arc<Mutex<Edge>>,
+}
+
+/// How the test directory answers lists
+#[derive(Clone)]
+struct Edge {
+    /// It knows `offset` (and says it back); otherwise it pages by
+    /// cursor only, as the directory does today
+    by_offset: bool,
+    /// The snapshot it is on, in the body and the headers
+    snapshot: u64,
+    /// Added to every station's name (the stations changed)
+    renamed: String,
+}
+
+impl Default for Edge {
+    fn default() -> Self {
+        Self {
+            by_offset: false,
+            snapshot: 1,
+            renamed: String::new(),
+        }
+    }
 }
 
 /// ISO codes the directory lists stations for
@@ -76,6 +100,7 @@ impl Directory {
             busy: Default::default(),
             retry_after: Arc::new(AtomicUsize::new(1)),
             lists: Default::default(),
+            edge: Default::default(),
         };
         let (requests, delays, held, failing, stations) = (
             directory.requests.clone(),
@@ -85,6 +110,7 @@ impl Directory {
             directory.stations.clone(),
         );
         let (busy, lists) = (directory.busy.clone(), directory.lists.clone());
+        let edge = directory.edge.clone();
         let retry_after = directory.retry_after.clone();
         let logo = Arc::new(logo_png());
         std::thread::spawn(move || {
@@ -92,6 +118,7 @@ impl Directory {
                 let Ok(mut stream) = stream else { continue };
                 let (busy, lists) = (busy.clone(), lists.clone());
                 let retry_after = retry_after.clone();
+                let edge = edge.clone();
                 let (requests, delays, held, failing, stations, origin, logo) = (
                     requests.clone(),
                     delays.clone(),
@@ -169,13 +196,15 @@ impl Directory {
                     {
                         std::thread::sleep(Duration::from_millis(2));
                     }
+                    let snapshot = edge.lock().unwrap_or_else(|e| e.into_inner()).snapshot;
                     let (status, kind, body) = if failing.load(Ordering::Relaxed) {
                         (503, "application/json", b"{}".to_vec())
                     } else if target.starts_with("/logo/") {
                         (200, "image/png", logo.to_vec())
                     } else {
                         let total = stations.load(Ordering::Relaxed);
-                        let (status, body) = answer(&origin, &target, total);
+                        let edge = edge.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let (status, body) = answer_on(&origin, &target, total, &edge);
                         (status, "application/json", body.into_bytes())
                     };
                     // A station list carries an ETag, as the directory's
@@ -183,20 +212,22 @@ impl Directory {
                     let etag = (list && status == 200).then(|| {
                         use std::hash::{Hash, Hasher};
                         let mut hash = std::collections::hash_map::DefaultHasher::new();
-                        body.hash(&mut hash);
+                        // Of the content: not of the snapshot's number
+                        let text = String::from_utf8_lossy(&body);
+                        text.split(",\"snapshot\"").next().hash(&mut hash);
                         format!("W/\"{:016x}\"", hash.finish())
                     });
                     if etag.is_some() && etag == if_none_match {
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\n\
+                            "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nRadiotrope-Snapshot: {snapshot}\r\n\
                              Content-Length: 0\r\nConnection: close\r\n\r\n",
                             etag.unwrap_or_default()
                         );
                         return;
                     }
                     let tag = etag
-                        .map(|tag| format!("ETag: {tag}\r\n"))
+                        .map(|tag| format!("ETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n"))
                         .unwrap_or_default();
                     let _ = write!(
                         stream,
@@ -274,6 +305,11 @@ fn logo_png() -> Vec<u8> {
 
 /// The directory's answer to a request: (status, JSON)
 fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
+    answer_on(origin, target, total, &Edge::default())
+}
+
+/// The same, as `edge` answers
+fn answer_on(origin: &str, target: &str, total: usize, edge: &Edge) -> (u16, String) {
     let url = reqwest::Url::parse(&format!("http://x{target}")).expect("a request target");
     let get = |key: &str| {
         url.query_pairs()
@@ -289,7 +325,13 @@ fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
                 _ => total,
             };
             let limit: usize = get("limit").and_then(|l| l.parse().ok()).unwrap_or(100);
-            let start: usize = get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+            let offset: Option<usize> = get("offset")
+                .and_then(|o| o.parse().ok())
+                .filter(|_| edge.by_offset);
+            let start: usize = offset
+                .or_else(|| get("cursor").and_then(|c| c.parse().ok()))
+                .unwrap_or(0)
+                .min(total);
             let end = (start + limit).min(total);
             let label = match name.as_str() {
                 "" => "Station".to_string(),
@@ -299,6 +341,7 @@ fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
                     .to_string(),
                 _ => name.clone(),
             };
+            let label = format!("{label}{}", edge.renamed);
             let stations: Vec<String> = (start..end)
                 .map(|i| station_json(origin, &label, i))
                 .collect();
@@ -307,11 +350,15 @@ fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
             } else {
                 "null".into()
             };
+            let echo = offset
+                .map(|o| format!(r#","offset":{o}"#))
+                .unwrap_or_default();
             (
                 200,
                 format!(
-                    r#"{{"stations":[{}],"total":{total},"next_cursor":{next},"snapshot":1}}"#,
-                    stations.join(",")
+                    r#"{{"stations":[{}],"total":{total},"next_cursor":{next}{echo},"snapshot":{}}}"#,
+                    stations.join(","),
+                    edge.snapshot
                 ),
             )
         }
@@ -467,6 +514,7 @@ impl Search {
         crate::browse_ui::use_directory(
             RadiotropeProvider::with_base_url(&directory.base).expect("a directory client"),
         );
+        crate::browse_ui::use_clock(time.clone());
         let jobs = crate::ui_thread::testing::hold();
         let folder = std::env::temp_dir().join(format!(
             "radiotrope_search_review_{}_{}",
@@ -2424,4 +2472,546 @@ fn pictures_of_search_as_you_type() {
             .expect("the pictures");
         }
     }
+}
+
+// =============================================================================
+// The full-size list (VIRT): a directory that pages by offset
+// =============================================================================
+
+impl Search {
+    /// The default window on a directory that pages by offset, with the
+    /// dialog's first page there
+    fn open_paged(keep_buffer: bool) -> Self {
+        let mut search = Self::open("search-popular", Options::default(), keep_buffer);
+        search.edge(|edge| edge.by_offset = true);
+        search.search("");
+        search
+    }
+
+    fn edge(&self, change: impl FnOnce(&mut Edge)) {
+        change(
+            &mut self
+                .directory
+                .edge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    /// Row `row` of the list
+    fn row(&self, row: usize) -> BrowseStation {
+        self.ui
+            .get_search_results()
+            .row_data(row)
+            .expect("a row of the list")
+    }
+
+    /// Put the list's top at row `row`, and draw a frame
+    fn scroll_to_row(&mut self, row: usize) {
+        self.ui.set_browse_scroll(-(row as f32 * 56.0));
+        self.frame();
+    }
+
+    /// Frames until row `row` has its station
+    fn until_row(&mut self, row: usize) {
+        self.frames_until("the row's page", |ui| {
+            ui.get_search_results()
+                .row_data(row)
+                .is_some_and(|station| !station.placeholder)
+        });
+    }
+
+    /// Pages of the list held in memory
+    fn pages_held(&self) -> usize {
+        let model = self.ui.get_search_results();
+        model
+            .as_any()
+            .downcast_ref::<crate::search_pages::StationPages>()
+            .expect("a full-size list")
+            .with(|pages| pages.held().count())
+    }
+
+    /// Station lists asked for
+    fn lists_asked(&self) -> usize {
+        self.directory.asked("/v1/stations")
+    }
+}
+
+/// The list is as long as the directory says from its first answer; rows
+/// whose page has not come are placeholders
+#[test]
+fn a_full_size_list_is_as_long_as_the_directory_says() {
+    let search = Search::open_paged(false);
+    assert!(search.ui.get_browse_virtual());
+    assert_eq!(search.rows(), 2500);
+    assert!(!search.ui.get_has_more(), "no list that grows");
+    assert_eq!(search.ui.get_browse_count(), "2500 stations");
+    assert_eq!(search.first_name(), "Station 1");
+    assert_eq!(search.row(99).name, "Station 100");
+    assert!(search.row(100).placeholder);
+    assert!(search.row(2499).placeholder);
+    assert_eq!(search.directory.asked("limit=100&offset=0"), 1);
+    assert_eq!(search.directory.asked("cursor="), 0);
+}
+
+/// A directory that doesn't say the offset back (the directory today) gets
+/// the list that grows as it is scrolled, by cursor
+#[test]
+fn a_directory_without_offset_gets_the_list_that_grows() {
+    let mut search = Search::open_default();
+    assert!(!search.ui.get_browse_virtual());
+    assert_eq!(search.rows(), 100);
+    assert!(search.ui.get_has_more());
+    search.next_page();
+    assert_eq!(search.directory.asked("cursor=100"), 1);
+    assert_eq!(search.rows(), 200);
+}
+
+/// The end of the list is one request away, with no walk through the pages
+/// before it
+#[test]
+fn the_end_of_the_list_is_one_request_away() {
+    let mut search = Search::open_paged(false);
+    let asked = search.lists_asked();
+    search.scroll_to_row(2490);
+    search.until_row(2499);
+    assert_eq!(search.row(2499).name, "Station 2500");
+    assert_eq!(search.directory.asked("offset=2400"), 1);
+    assert_eq!(search.lists_asked(), asked + 1, "one request");
+    // The list didn't move or change its length
+    assert_eq!(search.rows(), 2500);
+    assert_eq!(search.ui.get_browse_scroll(), -(2490.0 * 56.0));
+}
+
+/// A fast drag asks the directory for nothing while it moves, and for the
+/// page under it once it rests
+#[test]
+fn a_fast_drag_asks_only_where_it_rests() {
+    let mut search = Search::open_paged(false);
+    let asked = search.lists_asked();
+    // 40 rows a frame, down to row 1200: far faster than a page a second
+    for step in 1..=30 {
+        search.scroll_to_row(step * 40);
+    }
+    assert_eq!(search.lists_asked(), asked, "nothing while it moves");
+    // It rests: the page under it
+    search.until_row(1205);
+    assert_eq!(
+        search.directory.asked("offset=1200"),
+        1,
+        "{:?}",
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    );
+    assert!(
+        search.lists_asked() <= asked + 2,
+        "the page under it (and one ahead): {:?}",
+        search
+            .directory
+            .lists_since(Instant::now() - Duration::from_secs(60))
+    );
+    // (The rows kept either side of the view reach into page 11)
+    assert!(search.directory.asked("offset=1100") <= 1);
+    for offset in [100, 500, 1000] {
+        assert_eq!(
+            search.directory.asked(&format!("offset={offset}")),
+            0,
+            "{offset}"
+        );
+    }
+}
+
+/// A slow scroll asks for the next page before the view gets to it
+#[test]
+fn a_slow_scroll_asks_for_the_next_page_ahead() {
+    let mut search = Search::open_paged(false);
+    let mut row = 0;
+    while search.directory.asked("offset=100") == 0 {
+        row += 2;
+        assert!(row < 100, "asked for before its rows are in view");
+        search.scroll_to_row(row);
+    }
+    let last_in_view = search.ui.get_browse_visible_first() + search.ui.get_browse_visible_count();
+    assert!(last_in_view < 100, "asked with the view at {last_in_view}");
+}
+
+/// A name typed keeps its short first page until the list is scrolled;
+/// then page 0 (100 rows) replaces it, the list as long all along
+#[test]
+fn a_name_typed_keeps_its_short_page_until_scrolled() {
+    let mut search = Search::open_paged(false);
+    search
+        .ui
+        .invoke_search_typed("jazz".into(), "".into(), "".into(), "popular".into());
+    search.frames_until("the typed page", |ui| !ui.get_search_loading());
+    assert_eq!(search.directory.asked("q=jazz&limit=20&offset=0"), 1);
+    assert_eq!(search.rows(), 2500);
+    assert!(search.row(20).placeholder);
+    search.frames_for(Duration::from_millis(50));
+    assert_eq!(
+        search.directory.asked("q=jazz&limit=100"),
+        0,
+        "not scrolled"
+    );
+    search.scroll_to_row(5);
+    search.until_row(30);
+    assert_eq!(search.directory.asked("q=jazz&limit=100&offset=0"), 1);
+    assert_eq!(search.row(30).name, "jazz 31");
+}
+
+/// Pages from the disk cache of another snapshot show at once and are asked
+/// about with their ETag; changed, their rows are replaced in place
+#[test]
+fn cached_pages_of_another_snapshot_show_and_are_replaced_in_place() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    search.edge(|edge| edge.by_offset = true);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    search.scroll_to_row(120);
+    search.until_row(120);
+    search.scroll_to_row(0);
+
+    // A new session; the directory has a new snapshot, its stations renamed
+    crate::browse_ui::use_directory(provider());
+    search.edge(|edge| {
+        edge.snapshot = 2;
+        edge.renamed = "-new".into();
+    });
+    let asked = search.lists_asked();
+    search.search("");
+    assert_eq!(search.first_name(), "Station 1", "the cached page at once");
+    // Asked about once (this opening), and replaced in place
+    search.frames_until("the new rows", |ui| {
+        ui.get_search_results()
+            .row_data(0)
+            .is_some_and(|s| s.name == "Station-new 1")
+    });
+    assert_eq!(search.lists_asked(), asked + 1);
+    assert_eq!(search.ui.get_browse_scroll(), 0.0, "nothing moved");
+    // Page 1 from the cache is of the old snapshot: shown, then asked about
+    search.scroll_to_row(120);
+    search.until_row(120);
+    assert_eq!(search.row(120).name, "Station 121", "the cached rows first");
+    search.frames_until("page 1 renewed", |ui| {
+        ui.get_search_results()
+            .row_data(120)
+            .is_some_and(|s| s.name == "Station-new 121")
+    });
+    assert_eq!(search.lists_asked(), asked + 2);
+}
+
+/// A list all from the cache is asked about once per opening of the dialog:
+/// one conditional request, a 304 when nothing changed
+#[test]
+fn a_cached_list_is_asked_about_once_per_opening() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    search.edge(|edge| edge.by_offset = true);
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    crate::browse_ui::use_directory(provider());
+    // A newer snapshot, the stations the same: the check is a 304
+    search.edge(|edge| edge.snapshot = 2);
+    let asked = search.lists_asked();
+    search.search("");
+    search.frames_for(Duration::from_millis(150));
+    assert_eq!(
+        search.lists_asked(),
+        asked + 1,
+        "one check: {:?}",
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    );
+    assert_eq!(search.first_name(), "Station 1");
+    // Scrolling within the page asks nothing more
+    for row in [10, 20, 30, 0] {
+        search.scroll_to_row(row);
+    }
+    search.frames_for(Duration::from_millis(100));
+    assert_eq!(search.lists_asked(), asked + 1);
+    // Opened again: one more check
+    search.close();
+    search.reopen();
+    search.frames_for(Duration::from_millis(150));
+    assert_eq!(search.lists_asked(), asked + 2);
+}
+
+/// A directory server that stops saying the offset back mid-list (one behind
+/// the others while they are updated): the list starts again as one that
+/// grows, by cursor
+#[test]
+fn a_page_without_its_offset_said_back_falls_back_to_the_list_that_grows() {
+    let mut search = Search::open_paged(false);
+    search.edge(|edge| edge.by_offset = false);
+    search.scroll_to_row(500);
+    search.frames_until("the list that grows", |ui| {
+        !ui.get_browse_virtual() && !ui.get_search_loading()
+    });
+    assert_eq!(search.rows(), 100);
+    assert!(search.ui.get_has_more());
+    assert_eq!(search.first_name(), "Station 1");
+}
+
+/// A placeholder plays nothing and stars nothing; the keyboard can stand on
+/// it, and once its page comes the row is the station
+#[test]
+fn a_placeholder_does_nothing_until_its_page_comes() {
+    let mut search = Search::open_paged(false);
+    let played = Rc::new(Cell::new(0));
+    let count = played.clone();
+    search
+        .ui
+        .on_play_station(move |_| count.set(count.get() + 1));
+    search.directory.hold("offset=2400");
+    // Into the list, then End: the last row, its page on its way
+    press(&search.ui, Key::DownArrow);
+    search.frame();
+    press(&search.ui, Key::End);
+    search.frame();
+    assert_eq!(search.ui.get_browse_active_row(), 2499);
+    assert!(search.row(2499).placeholder);
+    search.until_asked("offset=2400");
+    press(&search.ui, Key::Return);
+    search.frame();
+    assert_eq!(played.get(), 0, "a placeholder plays nothing");
+    search.directory.let_go("offset=2400");
+    search.until_row(2499);
+    press(&search.ui, Key::Return);
+    search.frame();
+    assert_eq!(played.get(), 1);
+}
+
+/// However far the list is jumped through, at most eight pages are held
+#[test]
+fn memory_holds_eight_pages_at_most() {
+    let mut search = Search::open_paged(false);
+    for page in [3, 7, 11, 15, 19, 23, 5, 9, 13, 17, 21, 1] {
+        search.frames_for(Duration::from_millis(20));
+        // A jump after a rest is asked for at once
+        for _ in 0..10 {
+            search.frame();
+        }
+        search.scroll_to_row(page * 100 + 10);
+        search.until_row(page * 100 + 10);
+        assert!(search.pages_held() <= 8, "{} pages", search.pages_held());
+    }
+    // Page 0 is kept: the top is there at once
+    assert!(!search.row(0).placeholder);
+}
+
+/// A page that lands draws its rows in one frame and nothing after; the
+/// list doesn't move (the software renderer, drawing only what changed)
+#[test]
+fn a_page_landing_draws_one_frame() {
+    let mut search = Search::open_paged(true);
+    search.directory.hold("/logo/");
+    search.directory.hold("offset=1000");
+    search.scroll_to_row(1010);
+    search.until_asked("offset=1000");
+    let mut quiet = 0;
+    for _ in 0..200 {
+        search.frame();
+        quiet = if search.drawn.is_none() { quiet + 1 } else { 0 };
+        if quiet == 5 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 5, "nothing drawn while the page loads");
+    let scroll = search.ui.get_browse_scroll();
+    search.directory.let_go("offset=1000");
+    let frames = {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            search.jobs.run_next(Duration::from_millis(5));
+            search.frame();
+            if !search.row(1010).placeholder {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the page never came");
+        }
+        let mut drawn_after = 0;
+        for _ in 0..5 {
+            search.frame();
+            // (The search field's caret may blink above the list)
+            if search.drawn.is_some_and(|d| d.y + d.height as i32 > 140) {
+                drawn_after += 1;
+            }
+        }
+        drawn_after
+    };
+    assert_eq!(frames, 0, "nothing drawn after the landing frame");
+    assert_eq!(
+        search.ui.get_browse_scroll(),
+        scroll,
+        "the list didn't move"
+    );
+    search.directory.let_go("/logo/");
+}
+
+/// The full-size list measured (VIRT), in real time on a 60 ms link, with
+/// the software renderer: whole frames (desktop) and only what changed
+/// (kiosk). Not run with the tests:
+///
+/// ```sh
+/// cargo test --release -p radiotrope-app --bin radiotrope measure_virtual -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement"]
+fn measure_virtual() {
+    for (setup, keep_buffer) in [("desktop", false), ("kiosk (only what changed)", true)] {
+        let out = std::thread::spawn(move || virtual_run(keep_buffer))
+            .join()
+            .expect("the run");
+        println!("{setup}: {out}");
+    }
+}
+
+fn virtual_run(keep_buffer: bool) -> serde_json::Value {
+    let ms = |d: Duration| (d.as_secs_f64() * 1e5).round() / 100.0;
+    let middle = |mut v: Vec<Duration>| {
+        v.sort();
+        v.get(v.len() / 2).copied().unwrap_or_default()
+    };
+    let mut search = Search::open("search-popular", Options::default(), keep_buffer);
+    search.directory.stations.store(12216, Ordering::Relaxed);
+    search
+        .directory
+        .delay("/v1/stations", Duration::from_millis(60));
+    search.edge(|edge| edge.by_offset = true);
+    let started = Instant::now();
+    search.search("");
+    let first_page = started.elapsed();
+    let rss_open = resident_kb_now();
+    // A frame every 16 ms of the wall clock (the window's clock moves 16)
+    let real_frame = |search: &mut Search| {
+        let start = Instant::now();
+        search.jobs.run_next(Duration::ZERO);
+        let frame = search.frame();
+        let spent = start.elapsed();
+        if spent < Duration::from_millis(16) {
+            std::thread::sleep(Duration::from_millis(16) - spent);
+        }
+        frame
+    };
+    let placeholders_in_view = |search: &Search| {
+        let first = search.ui.get_browse_visible_first().max(0) as usize + 2;
+        let rows = (search.ui.get_browse_visible_count() - 4).max(1) as usize;
+        (first..first + rows)
+            .filter(|row| search.row(*row.min(&12215)).placeholder)
+            .count()
+    };
+    let mut runs = serde_json::Map::new();
+    for px_per_sec in [2000.0_f32, 5000.0, 20000.0] {
+        search.scroll_to_row(0);
+        for _ in 0..20 {
+            real_frame(&mut search);
+        }
+        let asked = search.lists_asked();
+        let since = Instant::now();
+        let mut frames = Vec::new();
+        let mut placeholder_frames = 0;
+        let mut y = 0.0_f32;
+        let end = 3000.0 * 56.0_f32;
+        let per_frame = px_per_sec * 0.016;
+        while y < end && since.elapsed() < Duration::from_secs(8) {
+            y += per_frame;
+            search.ui.set_browse_scroll(-y);
+            frames.push(real_frame(&mut search).total());
+            if placeholders_in_view(&search) > 0 {
+                placeholder_frames += 1;
+            }
+        }
+        let moving = since.elapsed();
+        let requests = search.lists_asked() - asked;
+        runs.insert(
+            format!("wheel {px_per_sec} px/s"),
+            serde_json::json!({
+                "rows_passed": (y / 56.0) as usize,
+                "requests": requests,
+                "requests_per_s": (requests as f64 / moving.as_secs_f64() * 10.0).round() / 10.0,
+                "frames_with_placeholders_in_view": placeholder_frames,
+                "frames": frames.len(),
+                "frame_p50_ms": ms(middle(frames.clone())),
+                "frame_max_ms": ms(frames.iter().copied().max().unwrap_or_default()),
+            }),
+        );
+    }
+    // The thumb dragged from the top to the end in one second, then let go
+    search.scroll_to_row(0);
+    for _ in 0..30 {
+        real_frame(&mut search);
+    }
+    let asked = search.lists_asked();
+    let end_y = 12216.0 * 56.0 + 8.0 - 450.0;
+    for step in 1..=60 {
+        search.ui.set_browse_scroll(-(end_y * step as f32 / 60.0));
+        real_frame(&mut search);
+    }
+    let during_drag = search.lists_asked() - asked;
+    let rest = Instant::now();
+    while search.row(12200).placeholder && rest.elapsed() < PATIENCE {
+        real_frame(&mut search);
+    }
+    let drag_to_end_shown = rest.elapsed();
+    let after_drag = search.lists_asked() - asked;
+    // The End jump: a page far away, one request
+    search.scroll_to_row(0);
+    for _ in 0..30 {
+        real_frame(&mut search);
+    }
+    search.scroll_to_row(7000);
+    let jump = Instant::now();
+    let mut landing = Duration::ZERO;
+    while search.row(7005).placeholder && jump.elapsed() < PATIENCE {
+        let frame = real_frame(&mut search);
+        if !search.row(7005).placeholder {
+            landing = frame.total();
+        }
+    }
+    let jump_shown = jump.elapsed();
+    serde_json::json!({
+        "rows": search.rows(),
+        "first_page_ms": ms(first_page),
+        "rss_kb_open": rss_open,
+        "runs": runs,
+        "thumb_drag_to_end_1s": {
+            "requests_while_dragging": during_drag,
+            "requests_in_all": after_drag,
+            "end_shown_after_release_ms": ms(drag_to_end_shown),
+        },
+        "jump_to_row_7000": {
+            "shown_ms": ms(jump_shown),
+            "landing_frame_ms": ms(landing),
+        },
+        "pages_held": search.pages_held(),
+        "rss_kb_end": resident_kb_now(),
+    })
+}
+
+/// The process's resident memory, in KB (Linux; 0 elsewhere)
+fn resident_kb_now() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
 }

@@ -589,7 +589,9 @@ impl RadiotropeProvider {
                     .and_then(|cache| cache.get_aged(&key, STATION_CACHE_TTL))
                     .filter(|(_, fresh)| *fresh || ask == PageAsk::CacheAny)
                     .and_then(|(body, fresh)| {
-                        serde_json::from_slice::<ApiPage>(&body).ok().map(|p| (p, fresh))
+                        serde_json::from_slice::<ApiPage>(&body)
+                            .ok()
+                            .map(|p| (p, fresh))
                     });
                 let Some((page, fresh)) = stored else {
                     CACHE_MISSED.set(true);
@@ -626,19 +628,13 @@ impl RadiotropeProvider {
     /// when one is stored. A 304 serves the stored answer; a failure
     /// serves it too, when there is one (and a busy directory is told, as
     /// in [`get_cached`](Self::get_cached)).
-    fn ask_page(
-        &self,
-        key: &str,
-        url: reqwest::Url,
-    ) -> Result<(ApiPage, PageSource, Option<u64>)> {
+    fn ask_page(&self, key: &str, url: reqwest::Url) -> Result<(ApiPage, PageSource, Option<u64>)> {
         let cache = self.client.cache();
-        let stored = cache
-            .and_then(|cache| cache.get_any(key))
-            .and_then(|body| {
-                serde_json::from_slice::<ApiPage>(&body)
-                    .ok()
-                    .map(|page| (page, body))
-            });
+        let stored = cache.and_then(|cache| cache.get_any(key)).and_then(|body| {
+            serde_json::from_slice::<ApiPage>(&body)
+                .ok()
+                .map(|page| (page, body))
+        });
         let etag = stored
             .as_ref()
             .zip(cache)
@@ -1281,7 +1277,6 @@ mod tests {
         assert!(fresh.search("", 2, 9).unwrap().stations.is_empty());
     }
 
-
     /// A directory of `total` stations ("s0", "s1"…; "s3" has no stream)
     /// that knows `offset` when `by_offset`, says its snapshot in the
     /// body and on every answer's headers, and tags its pages. Returns the
@@ -1348,10 +1343,18 @@ mod tests {
                 } else {
                     "null".into()
                 };
-                let echo = asked.map(|o| format!(r#","offset":{o}"#)).unwrap_or_default();
+                let echo = asked
+                    .map(|o| format!(r#","offset":{o}"#))
+                    .unwrap_or_default();
                 // The content's tag, the snapshot's number not in it
-                let content = format!(r#""stations":[{}],"total":{total},"next_cursor":{next}{echo}"#, rows.join(","));
-                let tag = format!("W/\"{:032x}\"", crate::data::types::fnv1a(content.as_bytes()));
+                let content = format!(
+                    r#""stations":[{}],"total":{total},"next_cursor":{next}{echo}"#,
+                    rows.join(",")
+                );
+                let tag = format!(
+                    "W/\"{:032x}\"",
+                    crate::data::types::fnv1a(content.as_bytes())
+                );
                 if condition.as_deref() == Some(&tag) {
                     let _ = write!(
                         stream,

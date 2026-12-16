@@ -41,7 +41,8 @@ export component ScrollBar inherits Rectangle {
     property <length> track-range: max(0px, root.height - root.thumb-height);
     out property <length> thumb-y: root.extent > root.viewport-height
         ? root.track-range * min(1, root.scrolled / (root.extent - root.viewport-height)) : 0px;
-    property <bool> dragging: false;
+    // The thumb is held and dragged
+    out property <bool> dragging: false;
     // Where in the thumb it was taken hold of
     property <length> drag-start-thumb-y;
     property <bool> over-thumb: touch.has-hover

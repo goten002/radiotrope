@@ -110,3 +110,102 @@ fn measure_next_page_femtovg() {
     let file = std::path::Path::new(&folder).join(format!("{label}-femtovg.json"));
     std::fs::write(&file, serde_json::to_string_pretty(&out).expect("JSON")).expect("the file");
 }
+
+/// The same for the full-size list (VIRT): a list of 12,216 rows with
+/// only some pages held, scrolled over placeholders and rows, pages landing
+/// in view, and a jump to the end
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_virtual_femtovg() {
+    use crate::search_pages::{Came, PageLogos, Pages, StationPages, PAGE};
+    if let Err(error) = headless_femtovg::available() {
+        eprintln!("skipped: no FemtoVG without a display ({error})");
+        return;
+    }
+    let platform = FemtoPlatform::default();
+    let made = platform.window.clone();
+    slint::platform::set_platform(Box::new(platform)).expect("no other Slint platform yet");
+    let shot = SHOTS
+        .iter()
+        .find(|candidate| candidate.name == "search-popular")
+        .expect("the shot exists");
+    let options = Options {
+        size: Size::Exact(800.0, 600.0),
+        ..Options::default()
+    };
+    let staged = stage(&made, shot, "dark", &options).expect("the window opens");
+    let (ui, window) = (staged.ui, staged.window);
+    let total = 12216;
+    let pages = Rc::new(StationPages::new(Pages::new(total)));
+    let now = Duration::ZERO;
+    pages.land(
+        0,
+        PAGE,
+        rows(0, PAGE),
+        Some(1),
+        Some(total),
+        Came::Network,
+        now,
+    );
+    ui.set_browse_virtual(true);
+    ui.set_search_results(ModelRc::from(pages.clone()));
+    ui.set_browse_logos(ModelRc::new(PageLogos::new(total)));
+    ui.set_has_more(false);
+    ui.set_search_total(total as i32);
+    ui.set_search_loading(false);
+    let frame = || {
+        let start = Instant::now();
+        window.snapshot().expect("FemtoVG draws");
+        start.elapsed()
+    };
+    for _ in 0..10 {
+        frame();
+    }
+    let mut y = 0.0_f32;
+    let (mut over_rows, mut over_placeholders, mut landing) = (Vec::new(), Vec::new(), Vec::new());
+    for page in 1..=10 {
+        // Down through the page held, then into the next (placeholders)
+        let end = (page * PAGE) as f32 * 56.0;
+        while y < end + 600.0 {
+            y += 33.0;
+            ui.set_browse_scroll(-y);
+            if y < end - 600.0 {
+                over_rows.push(frame());
+            } else if y > end {
+                over_placeholders.push(frame());
+            } else {
+                frame();
+            }
+        }
+        // Its page lands under the view
+        let start = Instant::now();
+        pages.land(
+            page,
+            PAGE,
+            rows(page * PAGE, PAGE),
+            Some(1),
+            Some(total),
+            Came::Network,
+            now,
+        );
+        window.snapshot().expect("FemtoVG draws");
+        landing.push(start.elapsed());
+    }
+    // Straight to the end: one frame over placeholders
+    let start = Instant::now();
+    ui.set_browse_scroll(-(total as f32 * 56.0 + 8.0 - 500.0));
+    window.snapshot().expect("FemtoVG draws");
+    let jump = start.elapsed();
+    let out = serde_json::json!({
+        "renderer": "FemtoVG (snapshot: drawn and read back)",
+        "size": "800x600",
+        "rows": total,
+        "scroll_over_rows_p50_ms": middle(&mut over_rows),
+        "scroll_over_rows_max_ms": ms(over_rows.iter().copied().max().unwrap_or_default()),
+        "scroll_over_placeholders_p50_ms": middle(&mut over_placeholders),
+        "landing_frame_p50_ms": middle(&mut landing),
+        "landing_frame_max_ms": ms(landing.iter().copied().max().unwrap_or_default()),
+        "jump_to_end_frame_ms": ms(jump),
+    });
+    println!("{out}");
+}

@@ -76,8 +76,8 @@ impl ApiCache {
         let path = self.path(key);
         let modified = fs::metadata(&path).ok()?.modified().ok()?;
         let now = SystemTime::now();
-        let fresh = modified <= now + CLOCK_SLACK
-            && now.duration_since(modified).unwrap_or_default() < ttl;
+        let fresh =
+            modified <= now + CLOCK_SLACK && now.duration_since(modified).unwrap_or_default() < ttl;
         Some((fs::read(path).ok()?, fresh))
     }
 
@@ -268,7 +268,10 @@ mod tests {
         assert!(cache.get_aged("GET a", Duration::from_secs(60)).is_none());
         cache.put("GET a", b"[1]");
         let minute = Duration::from_secs(60);
-        assert_eq!(cache.get_aged("GET a", minute), Some((b"[1]".to_vec(), true)));
+        assert_eq!(
+            cache.get_aged("GET a", minute),
+            Some((b"[1]".to_vec(), true))
+        );
         assert_eq!(
             cache.get_aged("GET a", Duration::ZERO),
             Some((b"[1]".to_vec(), false))

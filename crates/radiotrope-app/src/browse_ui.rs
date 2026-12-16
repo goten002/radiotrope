@@ -8,19 +8,22 @@ use std::sync::{Arc, Condvar, Mutex};
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 
 use radiotrope_app::config::ui::{
-    SEARCH_BUSY_MAX_WAIT, SEARCH_BUSY_TRIES, SEARCH_BUSY_WAIT, SEARCH_MIN_GAP, SEARCH_PAGE_SIZE,
-    SEARCH_TYPED_PAGE_SIZE,
+    SEARCH_BURST, SEARCH_BUSY_MAX_WAIT, SEARCH_BUSY_TRIES, SEARCH_BUSY_WAIT, SEARCH_MIN_GAP,
+    SEARCH_PAGE_SIZE, SEARCH_SETTLE, SEARCH_TYPED_PAGE_SIZE,
 };
 use radiotrope_app::data::favorites::{FavoritesManager, PlayMetadata};
 use radiotrope_app::data::types::Station;
 use radiotrope_app::error::ServiceProblem;
 use radiotrope_app::network::browse_logos::BrowseLogos;
 use radiotrope_app::providers::types::{CategoryType, SearchOrder, SearchResults, StationFilter};
-use radiotrope_app::providers::{RadiotropeProvider, StationProvider};
+use radiotrope_app::providers::{
+    DirectoryPage, PageAsk, PageSource, RadiotropeProvider, StationProvider,
+};
 
 use crate::context::{lock, AppContext};
 use crate::favorites_list::refresh_favorites;
 use crate::player_ui::play_station_with_metadata;
+use crate::search_pages::{self, Ask, Came, PageLogos, Pages, Speed, StationPages, PAGE};
 use crate::{row_logos, App, BrowseStation, FilterEntry};
 
 /// When each step of a next page happened, with its offset: asked for,
@@ -62,6 +65,7 @@ pub(crate) fn setup(
         logo_service.clone(),
         list_gen.clone(),
     );
+    let worker = SearchWorker::default();
     let browse = Browse {
         ui: ui.as_weak(),
         state: Arc::new(Mutex::new(Listed {
@@ -72,22 +76,35 @@ pub(crate) fn setup(
         list: list_gen,
         row_logos: row_logos.clone(),
         favorites: favorites.clone(),
-    };
-    let worker = {
-        let browse = browse.clone();
-        SearchWorker::start(move |request, results| {
-            let browse = browse.clone();
-            crate::ui_thread::post(move || show_answer(&browse, &request, results));
-        })
+        worker: worker.clone(),
     };
     {
-        let row_logos = row_logos.clone();
-        let ctx = ctx.clone();
+        let browse = browse.clone();
+        worker.start(move |request, results| {
+            let browse = browse.clone();
+            crate::ui_thread::post(move || show_answer(&browse, &request, results));
+        });
+    }
+    {
+        let browse = browse.clone();
         ui.on_browse_rows_changed(move || {
+            let Some(ui) = browse.ui.upgrade() else {
+                return;
+            };
             // Not for a dialog that just closed (its list may change as
             // it goes): nothing shows logos then
-            if let Some(ui) = ctx.ui.upgrade().filter(|ui| ui.get_browse_open()) {
-                row_logos.refresh(&ui);
+            if !ui.get_browse_open() {
+                return;
+            }
+            browse.row_logos.refresh(&ui);
+            // A full-size list: the pages under the view
+            if pages_of(&ui).is_some() {
+                let first = ui.get_browse_visible_first().max(0) as usize;
+                let speed = lock(&browse.state).motion.moved(clock(), first);
+                want_pages(&browse, speed);
+                if speed == Speed::Fast {
+                    settle_later(&browse);
+                }
             }
         });
     }
@@ -96,7 +113,11 @@ pub(crate) fn setup(
         ui.on_browse_closed(move || {
             if let Some(ui) = browse.ui.upgrade() {
                 browse.row_logos.release(&ui);
-                shorten_closed_list(&ui, &browse);
+                if pages_of(&ui).is_some() {
+                    shorten_closed_pages(&ui, &browse);
+                } else {
+                    shorten_closed_list(&ui, &browse);
+                }
                 row_logos::return_freed_memory();
             }
         });
@@ -113,13 +134,20 @@ pub(crate) fn setup(
             // The logos of the rows it opens on (a list that came while
             // it was closed has none yet)
             browse.row_logos.refresh(&ui);
+            // A full-size list: the page in view is asked about once
+            if let Some(pages) = pages_of(&ui) {
+                pages.update(Pages::opened);
+                lock(&browse.state).motion.reset();
+                want_pages(&browse, Speed::Slow);
+                return;
+            }
             let old = list_age().is_some_and(|age| age >= LIST_FRESH);
             if old && ui.get_search_results().row_count() > 0 && !ui.get_search_loading() {
                 let (query, first) = {
                     let listed = lock(&browse.state);
                     (listed.query.clone(), listed.first)
                 };
-                ask_first_page(&browse, &worker, query, first, true);
+                ask_first_page(&browse, &worker, query, first, true, Kind::First);
             }
         });
     }
@@ -201,6 +229,7 @@ pub(crate) fn setup(
                 limit: SEARCH_PAGE_SIZE,
                 keep_place: false,
                 asked: browse.asked.load(Ordering::Relaxed),
+                kind: Kind::More,
             });
         });
     }
@@ -212,7 +241,8 @@ pub(crate) fn setup(
             let Some(ui) = browse.ui.upgrade() else {
                 return;
             };
-            if ui.get_search_loading() || ui.get_search_loading_more() {
+            if ui.get_search_loading() || (ui.get_search_loading_more() && pages_of(&ui).is_none())
+            {
                 return;
             }
             ui.set_search_error(Default::default());
@@ -222,6 +252,10 @@ pub(crate) fn setup(
             };
             if ui.get_search_results().row_count() == 0 || first_failed {
                 start_browse(&browse, &worker, query, first);
+            } else if let Some(pages) = pages_of(&ui) {
+                // The failed pages, if they are still wanted
+                pages.update(Pages::retry);
+                want_pages(&browse, Speed::Slow);
             } else {
                 ui.set_search_loading_more(true);
                 ui.invoke_load_more_stations();
@@ -581,11 +615,16 @@ struct Browse {
     list: Arc<AtomicU64>,
     row_logos: row_logos::RowLogos,
     favorites: Arc<Mutex<FavoritesManager>>,
+    worker: SearchWorker,
 }
 
 /// What the list is of, and how far it has paged
 #[derive(Default)]
 struct Listed {
+    /// How the list moves (a full-size list: which pages, and when)
+    motion: search_pages::Motion,
+    /// It moves fast: pages are asked from the directory once it rests
+    fast: bool,
     query: BrowseQuery,
     /// Where its next page starts (the rows it holds, once its pages came)
     next: usize,
@@ -597,7 +636,46 @@ struct Listed {
     first_failed: bool,
 }
 
+/// What a request is for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A list's first page, asked for by its place (`offset=0`): the
+    /// answer says whether the directory pages by offset (a full-size
+    /// list) or by cursor only (a list that grows as it is scrolled)
+    First,
+    /// A list's first page by cursor only (a directory server that
+    /// stopped saying the offset back, mid-list)
+    Cursor,
+    /// The next page of a list that grows by cursor
+    More,
+    /// A page of a full-size list: from the disk cache at once, else
+    /// from the directory, unless `cache_only` (the list is moving fast:
+    /// it is asked again once it rests)
+    Load { cache_only: bool },
+    /// Ask about a page of a full-size list with its ETag
+    Check,
+}
+
+impl Kind {
+    /// A page of a full-size list (not a list's first or next page)
+    fn is_page(self) -> bool {
+        matches!(self, Kind::Load { .. } | Kind::Check)
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Kind::First => 0,
+            Kind::Cursor => 1,
+            Kind::More => 2,
+            Kind::Load { cache_only: false } => 3,
+            Kind::Load { cache_only: true } => 4,
+            Kind::Check => 5,
+        }
+    }
+}
+
 /// A page of a list, to ask the directory for
+#[derive(Clone)]
 struct PageRequest {
     query: BrowseQuery,
     offset: usize,
@@ -608,160 +686,337 @@ struct PageRequest {
     keep_place: bool,
     /// The search it belongs to ([`Browse::asked`] when it was made)
     asked: u64,
+    kind: Kind,
 }
 
-/// The one thread that asks the directory for stations. When it is free it
-/// takes the newest request: one replaced while it waited is never sent.
-/// The HTTP client can't be stopped midway, so a directory that hangs
-/// holds this one thread until its timeout, not a thread for every filter
-/// changed meanwhile.
+/// A request as the search threads tell them apart
+type RequestId = (u64, u8, usize, usize);
+
+impl PageRequest {
+    fn id(&self) -> RequestId {
+        (self.asked, self.kind.code(), self.offset, self.limit)
+    }
+}
+
+/// What the directory answered
+enum Answer {
+    /// A page by cursor (the next page of a list that grows)
+    Results(SearchResults),
+    /// A page by its place
+    Page(DirectoryPage),
+}
+
+impl Answer {
+    /// The answer as a list's first page for a list that grows by cursor
+    fn into_results(self) -> SearchResults {
+        match self {
+            Answer::Results(results) => results,
+            Answer::Page(page) => page.into_results(),
+        }
+    }
+}
+
+/// What the search threads are asked for: the newest wanted list, in
+/// order (the first page of a search, or the pages under the view), and
+/// what they are on now
+#[derive(Default)]
+struct Queue {
+    wanted: std::collections::VecDeque<PageRequest>,
+    /// Bumped with every new wanted list
+    version: u64,
+    /// Requests being served now
+    busy: Vec<RequestId>,
+    /// Pages answered lately, with when: not asked for again while their
+    /// answer is on its way to the window
+    answered: Vec<(RequestId, std::time::Instant)>,
+}
+
+/// The longest an answered page is not asked for again (its answer should
+/// be in the list long before)
+const CHECK_ANSWERED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The threads that ask the directory for stations. When one is free it
+/// takes the first wanted request: one replaced while it waited is never
+/// sent. The HTTP client can't be stopped midway, so a directory that hangs
+/// holds a thread until its timeout, not a thread for every filter changed
+/// meanwhile. The second thread takes only pages of a full-size list, so a
+/// slow page already left behind doesn't hold up the page in view; both
+/// share one pace.
 #[derive(Clone, Default)]
 struct SearchWorker {
-    newest: Arc<(Mutex<Option<PageRequest>>, Condvar)>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    pace: Arc<Mutex<Pace>>,
 }
 
 impl SearchWorker {
-    /// Start the thread, which waits until there is a request. `answer`
-    /// runs on it with each request sent and what the directory said.
+    /// Start the threads, which wait until there is a request. `answer`
+    /// runs on them with each request served and what the directory said.
     fn start(
-        answer: impl Fn(PageRequest, radiotrope_app::error::Result<SearchResults>) + Send + 'static,
-    ) -> Self {
-        let this = Self::default();
-        let newest = this.newest.clone();
-        std::thread::Builder::new()
-            .name("station-browse".into())
-            .spawn(move || {
-                let (lock, ready) = &*newest;
-                let mut pace = Pace::default();
-                // The newest request, once there is one
-                let take = || {
-                    let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(request) = waiting.take() {
-                            return request;
-                        }
-                        waiting = ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                // A request made within `wait`, if one is. One made since
-                // the last was taken is there already: its wake-up came
-                // when nobody waited, so it is looked for first.
-                let newer_within = |wait| {
-                    let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if waiting.is_none() {
-                        waiting = ready
-                            .wait_timeout(waiting, wait)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
-                    }
-                    waiting.take()
-                };
-                'requests: loop {
-                    let mut request = take();
-                    mark("taken", request.offset);
-                    let directory = browse_directory();
-                    loop {
-                        // A page the disk cache has fresh is shown at once:
-                        // it sends nothing, so it waits for no pace
-                        let cached = directory.as_ref().ok().and_then(|directory| {
-                            directory.from_cache_only(|d| fetch_browse_page(d, &request))
-                        });
-                        if let Some(results) = cached {
-                            mark("cached", request.offset);
-                            answer(request, Ok(results));
-                            continue 'requests;
-                        }
-                        // Not sooner than the directory allows: a request
-                        // made meanwhile takes this one's place
-                        let Some(wait) = pace.wait(&request) else {
-                            break;
-                        };
-                        if let Some(newer) = newer_within(wait) {
-                            request = newer;
-                        }
-                    }
-                    mark("paced", request.offset);
-                    pace.sent(&request);
-                    let (results, rest) = match directory {
-                        Ok(directory) => {
-                            let results = fetch_browse_page(&directory, &request);
-                            mark("fetched", request.offset);
-                            (results, directory.take_busy())
-                        }
-                        Err(e) => (Err(e), None),
-                    };
-                    // Busy, but a list kept from before was there to
-                    // show: it is shown, and the directory is still left
-                    // alone for as long as it asked
-                    if let (Ok(_), Some(retry_after)) = (&results, rest) {
-                        pace.rest(retry_after);
-                        answer(request, results);
-                        continue;
-                    }
-                    // Busy: the same request again once the directory
-                    // allows it, unless a newer one came meanwhile. The
-                    // rows on screen stay until then.
-                    let busy = results.as_ref().err().and_then(|e| e.busy_for());
-                    if let Some(retry_after) = busy {
-                        if pace.busy(&request, retry_after) {
-                            let mut waiting = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            if waiting.is_none() {
-                                *waiting = Some(request);
-                            }
-                            continue;
-                        }
+        &self,
+        answer: impl Fn(PageRequest, radiotrope_app::error::Result<Answer>) + Send + Sync + 'static,
+    ) {
+        let answer = Arc::new(answer);
+        for primary in [true, false] {
+            let (this, answer) = (self.clone(), answer.clone());
+            std::thread::Builder::new()
+                .name(
+                    if primary {
+                        "station-browse"
                     } else {
-                        pace.not_busy();
+                        "station-pages"
                     }
-                    answer(request, results);
-                }
-            })
-            .ok();
-        this
+                    .into(),
+                )
+                .spawn(move || this.serve(primary, &*answer))
+                .ok();
+        }
     }
 
-    /// Ask for a page, in place of a request still waiting
+    /// The first wanted request this thread may take (the second thread:
+    /// pages only), once there is one
+    fn take(&self, primary: bool) -> (PageRequest, u64) {
+        let (lock, ready) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            q.answered.retain(|(_, at)| now - *at < CHECK_ANSWERED);
+            let Queue {
+                wanted,
+                busy,
+                answered,
+                ..
+            } = &mut *q;
+            wanted.retain(|r| !answered.iter().any(|(id, _)| *id == r.id()));
+            let pick = wanted
+                .iter()
+                .position(|r| (primary || r.kind.is_page()) && !busy.contains(&r.id()));
+            if let Some(pos) = pick {
+                let request = q.wanted.remove(pos).expect("in the list");
+                q.busy.push(request.id());
+                return (request, q.version);
+            }
+            q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// `request` is served: the same one still wanted is not served again.
+    /// `answered`: its answer is on its way to the window, and until it is
+    /// there ([`landed`](Self::landed)) a page is not asked for again.
+    fn done(&self, request: &PageRequest, answered: bool) {
+        let (lock, ready) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let id = request.id();
+        q.busy.retain(|busy| *busy != id);
+        q.wanted.retain(|r| r.id() != id);
+        if answered && request.kind.is_page() {
+            q.answered.push((id, std::time::Instant::now()));
+        }
+        ready.notify_all();
+    }
+
+    /// Wait up to `wait` for a wanted list newer than `version`; true if
+    /// one came
+    fn newer_within(&self, version: u64, wait: std::time::Duration) -> bool {
+        let (lock, ready) = &*self.queue;
+        let q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (q, _) = ready
+            .wait_timeout_while(q, wait, |q| q.version == version)
+            .unwrap_or_else(|e| e.into_inner());
+        q.version != version
+    }
+
+    fn serve(
+        &self,
+        primary: bool,
+        answer: &dyn Fn(PageRequest, radiotrope_app::error::Result<Answer>),
+    ) {
+        'requests: loop {
+            let (request, version) = self.take(primary);
+            mark("taken", request.offset);
+            let directory = browse_directory();
+            loop {
+                // A page the disk cache has is shown at once: it sends
+                // nothing, so it waits for no pace
+                let cached = directory
+                    .as_ref()
+                    .ok()
+                    .and_then(|directory| from_cache(directory, &request));
+                if let Some(results) = cached {
+                    mark("cached", request.offset);
+                    self.done(&request, true);
+                    answer(request, Ok(results));
+                    continue 'requests;
+                }
+                if request.kind == (Kind::Load { cache_only: true }) {
+                    self.done(&request, false);
+                    continue 'requests;
+                }
+                // Not sooner than the directory allows. A newer wanted
+                // list meanwhile: this one is weighed again with it (it
+                // goes if the new list has it no more).
+                let wait = match lock(&self.pace).try_take(&request) {
+                    Ok(()) => break,
+                    Err(wait) => wait,
+                };
+                if self.newer_within(version, wait) {
+                    let (lock, _) = &*self.queue;
+                    lock.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .busy
+                        .retain(|busy| *busy != request.id());
+                    continue 'requests;
+                }
+            }
+            mark("paced", request.offset);
+            let (results, rest) = match directory {
+                Ok(directory) => {
+                    let results = fetch(&directory, &request);
+                    mark("fetched", request.offset);
+                    (results, directory.take_busy())
+                }
+                Err(e) => (Err(e), None),
+            };
+            // Busy, but a list kept from before was there to show: it is
+            // shown, and the directory is still left alone for as long as
+            // it asked
+            if let (Ok(_), Some(retry_after)) = (&results, rest) {
+                lock(&self.pace).rest(retry_after);
+                self.done(&request, true);
+                answer(request, results);
+                continue;
+            }
+            // Busy: the same request again once the directory allows it,
+            // unless a newer list came meanwhile (then what is wanted
+            // then is asked). The rows on screen stay until then.
+            let busy = results.as_ref().err().and_then(|e| e.busy_for());
+            if let Some(retry_after) = busy {
+                if lock(&self.pace).busy(&request, retry_after) {
+                    let (lock, ready) = &*self.queue;
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    q.busy.retain(|busy| *busy != request.id());
+                    if q.version == version {
+                        q.wanted.push_front(request);
+                    }
+                    ready.notify_all();
+                    continue;
+                }
+            } else {
+                lock(&self.pace).not_busy();
+            }
+            self.done(&request, true);
+            answer(request, results);
+        }
+    }
+
+    /// The answer to `request` is in the list: the same page may be asked
+    /// for (or about) again from now on
+    fn landed(&self, request: &PageRequest) {
+        let (lock, _) = &*self.queue;
+        let id = request.id();
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.answered.retain(|(answered, _)| *answered != id);
+        // A list made before it landed may still have it
+        q.wanted.retain(|r| r.id() != id);
+    }
+
+    /// Ask for a page, in place of every request still waiting
     fn ask(&self, request: PageRequest) {
-        let (lock, ready) = &*self.newest;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
-        ready.notify_one();
+        self.want(vec![request]);
+    }
+
+    /// Ask for these pages, in this order, in place of every request
+    /// still waiting
+    fn want(&self, requests: Vec<PageRequest>) {
+        let (lock, ready) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let answered: Vec<RequestId> = q.answered.iter().map(|(id, _)| *id).collect();
+        q.wanted = requests
+            .into_iter()
+            .filter(|r| !answered.contains(&r.id()))
+            .collect();
+        q.version += 1;
+        ready.notify_all();
     }
 }
 
-/// When the search thread may send its next request: requests are
-/// [`SEARCH_MIN_GAP`] apart, and a directory that said it is busy (429) is
-/// left alone for as long as it asked. A list's second page may follow its
-/// first at once (the list asks for it early, as it is scrolled), once.
-/// A page the disk cache has sends nothing and is not paced.
+/// `request` answered from the disk cache alone, if it can be (nothing is
+/// sent): a list's first page stored within the day, a page of a
+/// full-size list however old (it is asked about behind it)
+fn from_cache(directory: &RadiotropeProvider, request: &PageRequest) -> Option<Answer> {
+    let filter = request.query.filter();
+    let page = |ask| {
+        directory
+            .station_page(&filter, request.offset, request.limit, ask)
+            .ok()
+            .map(Answer::Page)
+    };
+    match request.kind {
+        Kind::First => page(PageAsk::CacheFresh),
+        Kind::Load { .. } => page(PageAsk::CacheAny),
+        Kind::Cursor | Kind::More => directory
+            .from_cache_only(|d| fetch_browse_page(d, request))
+            .map(Answer::Results),
+        Kind::Check => None,
+    }
+}
+
+/// `request` asked of the directory
+fn fetch(
+    directory: &RadiotropeProvider,
+    request: &PageRequest,
+) -> radiotrope_app::error::Result<Answer> {
+    match request.kind {
+        Kind::Cursor | Kind::More => fetch_browse_page(directory, request).map(Answer::Results),
+        Kind::First | Kind::Load { .. } | Kind::Check => directory
+            .station_page(
+                &request.query.filter(),
+                request.offset,
+                request.limit,
+                PageAsk::Network,
+            )
+            .map(Answer::Page),
+    }
+}
+
+/// When the search threads may send their next request: after a quiet
+/// moment [`SEARCH_BURST`] may go at once, then they are
+/// [`SEARCH_MIN_GAP`] apart (4 a second over time); a directory that said
+/// it is busy (429) is left alone for as long as it asked. A page the disk
+/// cache has sends nothing and is not paced.
 #[derive(Default)]
 struct Pace {
-    last_sent: Option<std::time::Instant>,
-    /// The request sent last: its search and offset
-    last: Option<(u64, usize)>,
+    /// Requests that may go now (up to the burst), as of `filled`
+    tokens: f32,
+    filled: Option<std::time::Instant>,
     busy_until: Option<std::time::Instant>,
-    /// The request the directory was busy for (its search and offset),
-    /// and how many times in a row
-    busy_for: Option<(u64, usize)>,
+    /// The request the directory was busy for, and how many times in a
+    /// row
+    busy_for: Option<RequestId>,
     busy_tries: u32,
 }
 
 impl Pace {
-    /// How long to wait before `request` may go; `None`: now
-    fn wait(&self, request: &PageRequest) -> Option<std::time::Duration> {
+    /// Take the right to send `request` now, or say how long to wait
+    fn try_take(&mut self, _request: &PageRequest) -> Result<(), std::time::Duration> {
         let now = std::time::Instant::now();
-        // The next page right after its list's first: no gap
-        let follows_first = request.offset > 0 && self.last == Some((request.asked, 0));
-        let gap = self
-            .last_sent
-            .filter(|_| !follows_first)
-            .map(|sent| sent + SEARCH_MIN_GAP);
-        let until = gap.max(self.busy_until)?;
-        (until > now).then(|| until - now)
-    }
-
-    fn sent(&mut self, request: &PageRequest) {
-        self.last_sent = Some(std::time::Instant::now());
-        self.last = Some((request.asked, request.offset));
+        if let Some(until) = self.busy_until.filter(|until| *until > now) {
+            return Err(until - now);
+        }
+        let per_sec = 1.0 / SEARCH_MIN_GAP.as_secs_f32();
+        let burst = SEARCH_BURST as f32;
+        self.tokens = match self.filled {
+            None => burst,
+            Some(then) => (self.tokens + (now - then).as_secs_f32() * per_sec).min(burst),
+        };
+        self.filled = Some(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(std::time::Duration::from_secs_f32(
+                (1.0 - self.tokens) / per_sec,
+            ))
+        }
     }
 
     /// The directory was busy for `request`. True when it is to be sent
@@ -769,7 +1024,7 @@ impl Pace {
     /// [`SEARCH_BUSY_TRIES`] times, and the failure is to be shown.
     fn busy(&mut self, request: &PageRequest, retry_after: Option<std::time::Duration>) -> bool {
         self.rest(retry_after);
-        let this = (request.asked, request.offset);
+        let this = request.id();
         if self.busy_for != Some(this) {
             self.busy_for = Some(this);
             self.busy_tries = 0;
@@ -799,7 +1054,7 @@ impl Pace {
 /// until the answer comes. The answer to an older request that comes
 /// later is dropped.
 fn start_browse(browse: &Browse, worker: &SearchWorker, query: BrowseQuery, limit: usize) {
-    ask_first_page(browse, worker, query, limit, false);
+    ask_first_page(browse, worker, query, limit, false, Kind::First);
 }
 
 /// Ask for the first page of `query`, for a new list or (`keep_place`) to
@@ -810,6 +1065,7 @@ fn ask_first_page(
     query: BrowseQuery,
     limit: usize,
     keep_place: bool,
+    kind: Kind,
 ) {
     // The list on screen is still the one paged so far while it is only
     // brought up to date: its offset moves when the answer is shown
@@ -819,6 +1075,8 @@ fn ask_first_page(
             next: 0,
             first: limit,
             first_failed: false,
+            motion: Default::default(),
+            fast: false,
         };
     }
     let asked = browse.asked.fetch_add(1, Ordering::Relaxed) + 1;
@@ -834,6 +1092,7 @@ fn ask_first_page(
         limit,
         keep_place,
         asked,
+        kind,
     });
 }
 
@@ -842,7 +1101,7 @@ fn ask_first_page(
 fn show_answer(
     browse: &Browse,
     request: &PageRequest,
-    results: radiotrope_app::error::Result<SearchResults>,
+    answer: radiotrope_app::error::Result<Answer>,
 ) {
     let Some(ui) = browse.ui.upgrade() else {
         return;
@@ -850,9 +1109,13 @@ fn show_answer(
     if browse.asked.load(Ordering::Relaxed) != request.asked {
         return;
     }
-    if request.offset > 0 {
+    if request.kind.is_page() {
+        land_page(&ui, browse, request, answer);
+        return;
+    }
+    if request.kind == Kind::More {
         ui.set_search_loading_more(false);
-        match results {
+        match answer.map(Answer::into_results) {
             Ok(results) => {
                 lock(&browse.state).next = request.offset + request.limit;
                 show_browse_results(&ui, results, true, browse);
@@ -871,13 +1134,13 @@ fn show_answer(
     // The list on screen was only to be brought up to date and the
     // directory can't be reached: it stays as it is, and is asked for
     // again the next time the dialog opens
-    if request.keep_place && results.is_err() {
+    if request.keep_place && answer.is_err() {
         ui.set_search_loading(false);
         return;
     }
     // The directory stayed busy: the rows on screen stay too (they are the
     // search before), with what happened and when it is tried again
-    if let Err(e) = &results {
+    if let Err(e) = &answer {
         if e.busy_for().is_some() && ui.get_search_results().row_count() > 0 {
             lock(&browse.state).first_failed = true;
             ui.set_search_loading(false);
@@ -887,14 +1150,24 @@ fn show_answer(
     }
     // The list on screen until now goes, with the logos on their way to it
     browse.list.fetch_add(1, Ordering::Relaxed);
-    let as_long = results
-        .as_ref()
-        .is_ok_and(|results| results.stations.len() >= ui.get_search_results().row_count());
+    // A first page by its place that the directory said back: the list is
+    // as long as the directory says (VIRT). Otherwise it grows by cursor.
+    let answer = answer.map(|answer| match answer {
+        Answer::Page(page) if page.by_offset && request.kind == Kind::First => Ok(page),
+        other => Err(other.into_results()),
+    });
+    let rows_now = ui.get_search_results().row_count();
+    let as_long = match &answer {
+        Ok(Ok(page)) => page.total.unwrap_or(page.rows.len()) >= rows_now,
+        Ok(Err(results)) => results.stations.len() >= rows_now,
+        Err(_) => false,
+    };
     if !(request.keep_place && as_long) {
         ui.set_browse_scroll(0.0);
     }
-    match results {
-        Ok(results) => {
+    let mut full_size = false;
+    match answer {
+        Ok(found) => {
             {
                 let mut listed = lock(&browse.state);
                 listed.next = request.limit;
@@ -902,13 +1175,25 @@ fn show_answer(
                 // Also for a list only brought up to date: the rows are
                 // its own again
                 listed.first_failed = false;
+                listed.motion.reset();
+                listed.fast = false;
             }
             LIST_LOADED.set(Some(std::time::Instant::now()));
             #[cfg(test)]
             LIST_AGED.set(std::time::Duration::ZERO);
-            show_browse_results(&ui, results, false, browse)
+            match found {
+                Ok(page) => {
+                    show_pages(&ui, page, request, browse);
+                    full_size = true;
+                }
+                Err(results) => {
+                    ui.set_browse_virtual(false);
+                    show_browse_results(&ui, results, false, browse)
+                }
+            }
         }
         Err(e) => {
+            ui.set_browse_virtual(false);
             ui.set_search_results(ModelRc::default());
             ui.set_browse_logos(ModelRc::default());
             ui.set_has_more(false);
@@ -920,6 +1205,332 @@ fn show_answer(
     // The keyboard's row and the focus follow the new list (or go to the
     // search field when there is none)
     ui.invoke_browse_answered();
+    if full_size {
+        // A page from the disk cache is asked about once; a tall view
+        // wants more than a short first page
+        want_pages(browse, Speed::Slow);
+    }
+}
+
+/// The full-size list on screen, if it is one (VIRT): its pages
+struct PagesOnScreen(ModelRc<BrowseStation>);
+
+impl std::ops::Deref for PagesOnScreen {
+    type Target = StationPages;
+
+    fn deref(&self) -> &StationPages {
+        self.0
+            .as_any()
+            .downcast_ref::<StationPages>()
+            .expect("checked in pages_of")
+    }
+}
+
+/// The list on screen's pages, when it is a full-size list
+fn pages_of(ui: &App) -> Option<PagesOnScreen> {
+    let model = ui.get_search_results();
+    model
+        .as_any()
+        .downcast_ref::<StationPages>()
+        .is_some()
+        .then_some(PagesOnScreen(model))
+}
+
+/// Where a page came from, as the list counts it: the directory's word
+/// now (also a 304), or something stored
+fn came_of(source: PageSource) -> Came {
+    match source {
+        PageSource::Network | PageSource::Unchanged => Came::Network,
+        PageSource::Cache { .. } | PageSource::Stored => Came::Cache,
+    }
+}
+
+/// The rows of a page by place, starred as favorites are. A station
+/// without a stream keeps its place: a row that plays nothing.
+fn page_rows(rows: Vec<Option<Station>>, browse: &Browse) -> Vec<BrowseStation> {
+    let f = lock(&browse.favorites);
+    rows.into_iter()
+        .map(|station| match station {
+            Some(station) => {
+                let mut item = station_to_browse(&station);
+                item.is_favorite = browse_is_favorite(&f, &item);
+                if item.is_favorite {
+                    item = show_favorite_default(&f, item);
+                }
+                item
+            }
+            None => BrowseStation {
+                name: NO_STREAM.into(),
+                ..Default::default()
+            },
+        })
+        .collect()
+}
+
+/// What a row says for a station the directory lists without a stream
+const NO_STREAM: &str = "No stream to play";
+
+/// A closed dialog keeps this many pages of a full-size list, as it keeps
+/// [`CLOSED_LIST_ROWS`] of one that grows
+const CLOSED_PAGES: usize = CLOSED_LIST_ROWS / PAGE;
+
+/// A first page that the directory said back by its place: the list is as
+/// long as the directory says, its rows placeholders but for this page
+fn show_pages(ui: &App, page: DirectoryPage, request: &PageRequest, browse: &Browse) {
+    let total = page.total.unwrap_or(page.rows.len());
+    let pages = StationPages::new(Pages::new(total));
+    let came = came_of(page.source);
+    let rows = page_rows(page.rows, browse);
+    pages.land(
+        0,
+        request.limit,
+        rows,
+        page.snapshot,
+        page.total,
+        came,
+        clock(),
+    );
+    let total = pages.row_count();
+    ui.set_browse_virtual(true);
+    ui.set_search_results(ModelRc::new(pages));
+    ui.set_browse_logos(ModelRc::new(PageLogos::new(total)));
+    ui.set_has_more(false);
+    ui.set_search_loading_more(false);
+    ui.set_search_total(i32::try_from(total).unwrap_or(i32::MAX));
+    ui.set_search_error(Default::default());
+    BROWSE_FAILURES.set(0);
+    if ui.get_browse_open() {
+        browse.row_logos.refresh(ui);
+    }
+}
+
+/// A page of the full-size list came (or failed, or was asked about): its
+/// rows go in their places, and only the rows that changed are drawn
+fn land_page(
+    ui: &App,
+    browse: &Browse,
+    request: &PageRequest,
+    answer: radiotrope_app::error::Result<Answer>,
+) {
+    browse.worker.landed(request);
+    let Some(pages) = pages_of(ui) else { return };
+    let page_no = request.offset / PAGE;
+    let open = ui.get_browse_open();
+    let now = clock();
+    let page = match answer {
+        Ok(Answer::Page(page)) => page,
+        Ok(Answer::Results(_)) => return,
+        Err(e) => {
+            if request.kind == Kind::Check {
+                // Its rows stay; asked about again later
+                pages.update(|p| p.defer(page_no, now + RECHECK_AFTER_FAILURE));
+            } else {
+                pages.update(|p| p.fail(page_no, true));
+                if open {
+                    show_browse_error(ui, &e);
+                }
+            }
+            want_pages(browse, current_speed(browse));
+            return;
+        }
+    };
+    if !page.by_offset {
+        // A directory server that pages by cursor only answered (one behind
+        // the others while they are updated): the list starts again as one
+        // that grows as it is scrolled
+        let query = lock(&browse.state).query.clone();
+        ask_first_page(
+            browse,
+            &browse.worker,
+            query,
+            SEARCH_PAGE_SIZE,
+            true,
+            Kind::Cursor,
+        );
+        return;
+    }
+    // Closed: only the top pages are kept
+    if !open && page_no >= CLOSED_PAGES {
+        return;
+    }
+    let stored = page.source == PageSource::Stored;
+    let was_total = pages.row_count();
+    let rows = page_rows(page.rows, browse);
+    let changed = pages.land(
+        page_no,
+        request.limit,
+        rows,
+        page.snapshot,
+        page.total,
+        came_of(page.source),
+        now,
+    );
+    if stored {
+        // The directory failed and the stored page stands in: it is not
+        // asked about again for a while
+        pages.update(|p| {
+            p.fail(page_no, true);
+            p.defer(page_no, now + RECHECK_AFTER_FAILURE);
+        });
+    }
+    let total = pages.row_count();
+    if total != was_total {
+        if let Some(logos) = ui.get_browse_logos().as_any().downcast_ref::<PageLogos>() {
+            logos.resize(total);
+        }
+        ui.set_search_total(i32::try_from(total).unwrap_or(i32::MAX));
+    }
+    mark("shown", request.offset);
+    if !pages.with(Pages::has_failed) {
+        ui.set_search_error(Default::default());
+        BROWSE_FAILURES.set(0);
+    }
+    if !open {
+        return;
+    }
+    browse.row_logos.forget_rows(ui, &changed);
+    let first = ui.get_browse_visible_first().max(0) as usize;
+    let count = ui.get_browse_visible_count().max(0) as usize;
+    let near = first.saturating_sub(10)..first + count + 10;
+    if changed.iter().any(|row| near.contains(row)) {
+        browse.row_logos.refresh(ui);
+    }
+    want_pages(browse, current_speed(browse));
+}
+
+/// A check that failed is tried again no sooner than this
+const RECHECK_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How the list moves now: fast until it has settled
+fn current_speed(browse: &Browse) -> Speed {
+    if lock(&browse.state).fast {
+        Speed::Fast
+    } else {
+        Speed::Slow
+    }
+}
+
+/// Ask for the pages under the view of the full-size list (and one ahead),
+/// and about those of another snapshot, in place of what was asked before.
+/// Moving `Fast`, only what the disk cache has: the rest once it settles.
+/// Pages far from the view are let go.
+fn want_pages(browse: &Browse, speed: Speed) {
+    let Some(ui) = browse.ui.upgrade() else {
+        return;
+    };
+    // A new list is on its way (its request must not be replaced), or the
+    // dialog is closed (it asks when it opens)
+    if ui.get_search_loading() || !ui.get_browse_open() {
+        return;
+    }
+    let Some(pages) = pages_of(&ui) else { return };
+    let total = pages.row_count();
+    if total == 0 {
+        return;
+    }
+    let first = ui.get_browse_visible_first().max(0) as usize;
+    let count = ui.get_browse_visible_count().max(1) as usize;
+    let (query, down) = {
+        let mut listed = lock(&browse.state);
+        listed.fast = speed == Speed::Fast;
+        (listed.query.clone(), listed.motion.down())
+    };
+    let asked = browse.asked.load(Ordering::Relaxed);
+    let wanted = search_pages::wanted_pages(first, count, total, down);
+    let full_first = first > 0 || first + count > SEARCH_TYPED_PAGE_SIZE;
+    let asks = pages.with(|p| p.plan(&wanted, full_first, clock()));
+    let fast = speed == Speed::Fast;
+    let last = (first + count).min(total) - 1;
+    let in_view = first.min(last) / PAGE..=last / PAGE;
+    let mut loading = false;
+    let requests = asks
+        .into_iter()
+        .filter_map(|ask| {
+            let (kind, page, limit) = match ask {
+                Ask::Load { page, limit } => (Kind::Load { cache_only: fast }, page, limit),
+                // Asked about once the list rests
+                Ask::Check { .. } if fast => return None,
+                Ask::Check { page, limit } => (Kind::Check, page, limit),
+            };
+            if !fast && matches!(ask, Ask::Load { .. }) && in_view.contains(&page) {
+                loading = true;
+            }
+            mark("asked", page * PAGE);
+            Some(PageRequest {
+                query: query.clone(),
+                offset: page * PAGE,
+                limit,
+                keep_place: false,
+                asked,
+                kind,
+            })
+        })
+        .collect();
+    browse.worker.want(requests);
+    // The thin line, should a page under the view take a moment
+    ui.set_search_loading_more(loading);
+    let gone = pages.trim(&wanted, first / PAGE);
+    browse.row_logos.forget_rows(&ui, &gone);
+}
+
+thread_local! {
+    /// Asks for the pages under a fast-moving list once it rests
+    static SETTLE: slint::Timer = slint::Timer::default();
+}
+
+/// The list moves fast: ask for the pages under it once it has rested for
+/// [`SEARCH_SETTLE`] (each move starts the wait again)
+fn settle_later(browse: &Browse) {
+    let browse = browse.clone();
+    SETTLE.with(|timer| {
+        timer.start(slint::TimerMode::SingleShot, SEARCH_SETTLE, move || {
+            want_pages(&browse, Speed::Slow);
+        });
+    });
+}
+
+/// The dialog closed on a full-size list. As one that grows, it opens
+/// again with its first pages ([`CLOSED_PAGES`]): where it was left when
+/// that is among them, at its top otherwise.
+fn shorten_closed_pages(ui: &App, browse: &Browse) {
+    // Another list is on its way and replaces this one whole
+    if ui.get_search_loading() {
+        return;
+    }
+    // Pages still waiting are not wanted now
+    browse.worker.want(Vec::new());
+    ui.set_search_loading_more(false);
+    let Some(pages) = pages_of(ui) else { return };
+    pages.keep_first(CLOSED_PAGES);
+    let in_view = ui.get_browse_visible_first().max(0) + ui.get_browse_visible_count().max(0);
+    if in_view as usize > CLOSED_PAGES * PAGE {
+        ui.set_browse_scroll(0.0);
+    }
+}
+
+thread_local! {
+    /// When the window's clock started (the list's clock, for its speed
+    /// and its waits)
+    static STARTED: std::time::Instant = std::time::Instant::now();
+    /// A test's own clock
+    #[cfg(test)]
+    static TEST_CLOCK: std::cell::RefCell<Option<std::rc::Rc<std::cell::Cell<std::time::Duration>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The list's clock: how fast it moves, when a page may be asked about
+fn clock() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(time) = TEST_CLOCK.with_borrow(|c| c.as_ref().map(|c| c.get())) {
+        return time;
+    }
+    STARTED.with(|started| started.elapsed())
+}
+
+/// Read the list's clock from `time` (the test window's own)
+#[cfg(test)]
+pub(crate) fn use_clock(time: std::rc::Rc<std::cell::Cell<std::time::Duration>>) {
+    TEST_CLOCK.set(Some(time));
 }
 
 /// Show a page of browser results, appending to the list or replacing it,
@@ -1007,6 +1618,7 @@ fn station_to_browse(s: &Station) -> BrowseStation {
         streams: crate::stream_edit::rows_of(s),
         provider_id: s.provider_id.as_deref().unwrap_or("").into(),
         is_favorite: false,
+        placeholder: false,
     }
 }
 
@@ -1125,6 +1737,25 @@ fn browse_is_favorite(favs: &FavoritesManager, item: &BrowseStation) -> bool {
 /// Update the stars on the search results after favorites changed
 pub(crate) fn mark_browse_favorites(ui: &App, favs: &FavoritesManager) {
     let model = ui.get_search_results();
+    // A full-size list: the rows held only
+    if let Some(pages) = model.as_any().downcast_ref::<StationPages>() {
+        let changed: Vec<(usize, BrowseStation)> = pages.with(|p| {
+            p.rows()
+                .filter(|(_, item)| {
+                    !item.placeholder && browse_is_favorite(favs, item) != item.is_favorite
+                })
+                .map(|(row, item)| {
+                    let mut item = item.clone();
+                    item.is_favorite = !item.is_favorite;
+                    (row, item)
+                })
+                .collect()
+        });
+        for (row, item) in changed {
+            pages.set_row_data(row, item);
+        }
+        return;
+    }
     for i in 0..model.row_count() {
         let Some(mut item) = model.row_data(i) else {
             continue;
@@ -1398,31 +2029,34 @@ mod tests {
             limit: SEARCH_PAGE_SIZE,
             keep_place: false,
             asked,
+            kind: Kind::Load { cache_only: false },
         }
     }
 
-    /// A list's second page follows its first at once; any other request
-    /// keeps the gap after the one before (SNAP-1)
+    /// After a quiet moment three requests go at once (the pages at a
+    /// page's edge); the next waits for the gap, and a busy directory is
+    /// still left alone
     #[test]
-    fn the_second_page_follows_the_first_with_no_gap() {
+    fn three_requests_go_at_once_after_a_quiet_moment_then_four_a_second() {
         let mut pace = Pace::default();
-        assert_eq!(
-            pace.wait(&page(1, 0)),
-            None,
-            "the first request goes at once"
+        for offset in [0, 100, 200] {
+            assert_eq!(pace.try_take(&page(1, offset)), Ok(()), "{offset} at once");
+        }
+        let wait = pace.try_take(&page(1, 300)).expect_err("a wait");
+        assert!(
+            wait <= SEARCH_MIN_GAP && wait > SEARCH_MIN_GAP / 2,
+            "{wait:?}"
         );
-        pace.sent(&page(1, 0));
-        assert_eq!(pace.wait(&page(1, 100)), None, "its next page too");
-        // Another search, or another list's page, waits for the gap
-        assert!(pace.wait(&page(2, 0)).is_some());
-        assert!(pace.wait(&page(2, 100)).is_some());
-        // Once only: the page after waits
-        pace.sent(&page(1, 100));
-        assert!(pace.wait(&page(1, 200)).is_some());
-        // A busy directory is still left alone, also for a second page
-        pace.sent(&page(3, 0));
+        // A quiet moment fills the burst again
+        pace.filled = pace.filled.map(|t| t - std::time::Duration::from_secs(2));
+        for offset in [300, 400, 500] {
+            assert_eq!(pace.try_take(&page(1, offset)), Ok(()));
+        }
+        assert!(pace.try_take(&page(1, 600)).is_err());
+        // Busy: nothing for as long as it asked
+        pace.filled = pace.filled.map(|t| t - std::time::Duration::from_secs(2));
         pace.rest(Some(std::time::Duration::from_secs(5)));
-        let wait = pace.wait(&page(3, 100)).expect("a wait");
+        let wait = pace.try_take(&page(2, 0)).expect_err("busy");
         assert!(wait > std::time::Duration::from_secs(4));
     }
 
