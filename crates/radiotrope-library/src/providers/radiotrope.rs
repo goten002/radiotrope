@@ -1480,6 +1480,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(cache.dir());
     }
 
+    /// The live directory pages by offset (two requests):
+    /// `cargo test -p radiotrope-library live_pages_by_offset -- --ignored`
+    #[test]
+    #[ignore = "asks the live directory"]
+    fn live_pages_by_offset() {
+        let provider = RadiotropeProvider::with_base_url(RADIOTROPE_API_URL).unwrap();
+        let filter = StationFilter::default();
+        let first = provider
+            .station_page(&filter, 0, 100, PageAsk::Network)
+            .unwrap();
+        let total = first.total.expect("a total");
+        let last = (total - 1) / 100 * 100;
+        let end = provider
+            .station_page(&filter, last, 100, PageAsk::Network)
+            .unwrap();
+        eprintln!(
+            "total {total}, snapshots {:?}/{:?}, last page {} rows",
+            first.snapshot,
+            end.snapshot,
+            end.rows.len()
+        );
+        assert!(first.by_offset && end.by_offset);
+        assert_eq!(last + end.rows.len(), total);
+    }
+
     #[test]
     fn filters_become_directory_parameters() {
         let (base, seen) = serve(|target| {
