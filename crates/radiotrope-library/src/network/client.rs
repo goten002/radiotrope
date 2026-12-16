@@ -315,6 +315,54 @@ pub fn retry_after_of(response: &reqwest::blocking::Response) -> Option<Duration
     Some(Duration::from_secs(secs))
 }
 
+/// What an answer's `Cache-Control` (and `Age`) say to a cache that is one
+/// user's own, as the response cache is
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CachePolicy {
+    /// `no-store`: the answer is not to be kept
+    pub no_store: bool,
+    /// How long the answer may be used without asking again: `max-age`
+    /// less its `Age`. `None` when there is no `max-age`, with `no-cache`
+    /// (ask before each use) and with `no-store`. `s-maxage` is for shared
+    /// caches (the directory's own servers) and is not read.
+    pub fresh_for: Option<Duration>,
+}
+
+/// The [`CachePolicy`] in `headers`
+pub fn cache_policy(headers: &reqwest::header::HeaderMap) -> CachePolicy {
+    let mut policy = CachePolicy::default();
+    let mut no_cache = false;
+    let mut max_age = None;
+    for value in headers.get_all(reqwest::header::CACHE_CONTROL) {
+        let Ok(value) = value.to_str() else { continue };
+        for directive in value.split(',') {
+            let directive = directive.trim().to_ascii_lowercase();
+            let (name, arg) = match directive.split_once('=') {
+                Some((name, arg)) => (name.trim(), Some(arg.trim().trim_matches('"'))),
+                None => (directive.as_str(), None),
+            };
+            match name {
+                "no-store" => policy.no_store = true,
+                // With or without field names: asked about before use
+                "no-cache" => no_cache = true,
+                "max-age" => max_age = arg.and_then(|secs| secs.parse::<u64>().ok()),
+                _ => {}
+            }
+        }
+    }
+    let age = headers
+        .get(reqwest::header::AGE)
+        .and_then(|age| age.to_str().ok())
+        .and_then(|age| age.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if !no_cache && !policy.no_store {
+        policy.fresh_for = max_age
+            .map(|max_age| Duration::from_secs(max_age.saturating_sub(age)))
+            .filter(|left| !left.is_zero());
+    }
+    policy
+}
+
 /// The ETag header of `response`, if it is text
 pub fn etag_of(response: &reqwest::blocking::Response) -> Option<String> {
     let tag = response.headers().get(reqwest::header::ETAG)?;
@@ -328,6 +376,56 @@ fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn policy_of(headers: &[(&'static str, &'static str)]) -> CachePolicy {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        cache_policy(&map)
+    }
+
+    /// What the directory sends today, and each header a cache must heed
+    #[test]
+    fn cache_control_and_age_say_how_long_an_answer_is_fresh() {
+        let secs = |s| Some(Duration::from_secs(s));
+        let fresh = |headers: &[(&'static str, &'static str)]| policy_of(headers).fresh_for;
+        // The directory's own
+        assert_eq!(fresh(&[("cache-control", "public, max-age=60")]), secs(60));
+        // Time spent in a cache on the way counts
+        assert_eq!(
+            fresh(&[("cache-control", "public, max-age=60"), ("age", "45")]),
+            secs(15)
+        );
+        assert_eq!(
+            fresh(&[("cache-control", "max-age=60"), ("age", "90")]),
+            None
+        );
+        // s-maxage is for shared caches, not this one
+        assert_eq!(
+            fresh(&[("cache-control", "public, s-maxage=600, max-age=30")]),
+            secs(30)
+        );
+        assert_eq!(fresh(&[("cache-control", "s-maxage=600")]), None);
+        // Asked about before each use
+        assert_eq!(fresh(&[("cache-control", "no-cache, max-age=60")]), None);
+        assert_eq!(fresh(&[("cache-control", "max-age=0")]), None);
+        assert_eq!(
+            fresh(&[("cache-control", "Max-Age=\"20\" , private")]),
+            secs(20)
+        );
+        assert_eq!(fresh(&[]), None);
+        // Not kept at all
+        let no_store = policy_of(&[("cache-control", "no-store, max-age=60")]);
+        assert!(no_store.no_store);
+        assert_eq!(no_store.fresh_for, None);
+        assert!(!policy_of(&[("cache-control", "public, max-age=60")]).no_store);
+        // Two header lines are one list
+        assert_eq!(
+            fresh(&[("cache-control", "public"), ("cache-control", "max-age=5")]),
+            secs(5)
+        );
+    }
 
     #[test]
     fn test_client_creation() {

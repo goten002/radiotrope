@@ -66,6 +66,8 @@ pub(crate) fn setup(
         list_gen.clone(),
     );
     let worker = SearchWorker::default();
+    #[cfg(test)]
+    WORKER.set(Some(worker.clone()));
     let browse = Browse {
         ui: ui.as_weak(),
         state: Arc::new(Mutex::new(Listed {
@@ -100,7 +102,11 @@ pub(crate) fn setup(
             // A full-size list: the pages under the view
             if pages_of(&ui).is_some() {
                 let first = ui.get_browse_visible_first().max(0) as usize;
-                let speed = lock(&browse.state).motion.moved(clock(), first);
+                let speed = {
+                    let mut listed = lock(&browse.state);
+                    listed.at_top = false;
+                    listed.motion.moved(clock(), first)
+                };
                 want_pages(&browse, speed);
                 if speed == Speed::Fast {
                     settle_later(&browse);
@@ -137,6 +143,7 @@ pub(crate) fn setup(
             // A full-size list: the page in view is asked about once
             if let Some(pages) = pages_of(&ui) {
                 pages.update(Pages::opened);
+                KNOWN.set((KNOWN.get().0, false));
                 lock(&browse.state).motion.reset();
                 want_pages(&browse, Speed::Slow);
                 return;
@@ -385,6 +392,27 @@ pub(crate) fn setup(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The search threads' queue of the window made last (the tests look
+    /// at how much it holds)
+    static WORKER: std::cell::RefCell<Option<SearchWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// How many requests the search threads hold: wanted, being served, and
+/// answered but not yet in the list
+#[cfg(test)]
+pub(crate) fn worker_holds() -> (usize, usize, usize) {
+    WORKER.with_borrow(|worker| {
+        let Some(worker) = worker else {
+            return (0, 0, 0);
+        };
+        let q = worker.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        (q.wanted.len(), q.busy.len(), q.answered.len())
+    })
+}
+
 /// A closed dialog keeps up to this many stations of its list (whole
 /// pages), to open on again in this session. Nothing of it is written to
 /// disk.
@@ -599,6 +627,21 @@ static DIRECTORY: Mutex<Option<Arc<RadiotropeProvider>>> = Mutex::new(None);
 #[cfg(test)]
 pub(crate) fn use_directory(directory: RadiotropeProvider) {
     *lock(&DIRECTORY) = Some(Arc::new(directory));
+    // As the app started again: nothing is known of it yet
+    KNOWN.set((None, false));
+}
+
+thread_local! {
+    /// What the full-size lists have learned of the directory: the newest
+    /// snapshot it said it is on, and whether it answered since the dialog
+    /// opened. Each new list starts knowing it (see [`Pages::knowing`]).
+    static KNOWN: std::cell::Cell<(Option<u64>, bool)> = const { std::cell::Cell::new((None, false)) };
+}
+
+/// Keep what `pages` knows of the directory for the lists after it
+fn remember_directory(pages: &StationPages) {
+    let (gen, checked) = pages.with(|p| (p.gen(), p.checked()));
+    KNOWN.set((KNOWN.get().0.max(gen), checked));
 }
 
 /// What the Search Stations list is made of: what it lists, and where an
@@ -625,6 +668,9 @@ struct Listed {
     motion: search_pages::Motion,
     /// It moves fast: pages are asked from the directory once it rests
     fast: bool,
+    /// The list was put at its top a moment ago and the window has not
+    /// said its rows in view since: they are still the list before's
+    at_top: bool,
     query: BrowseQuery,
     /// Where its next page starts (the rows it holds, once its pages came)
     next: usize,
@@ -1091,6 +1137,7 @@ fn ask_first_page(
             first_failed: false,
             motion: Default::default(),
             fast: false,
+            at_top: false,
         };
     }
     let asked = browse.asked.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1121,6 +1168,17 @@ fn show_answer(
         return;
     };
     if browse.asked.load(Ordering::Relaxed) != request.asked {
+        // Its rows are not wanted, but what it says of the directory is
+        // true for the list on screen too: the snapshot it is on
+        if let Ok(Answer::Page(page)) = &answer {
+            if came_of(page.source) == Came::Network {
+                KNOWN.set((KNOWN.get().0.max(page.snapshot), true));
+                if let Some(pages) = pages_of(&ui) {
+                    pages.update(|p| p.learn(page.snapshot, clock()));
+                    want_pages(browse, current_speed(browse));
+                }
+            }
+        }
         return;
     }
     if request.kind.is_page() {
@@ -1182,7 +1240,8 @@ fn show_answer(
         Ok(Err(results)) => results.stations.len() >= rows_now,
         Err(_) => false,
     };
-    if !(request.keep_place && as_long) {
+    let to_top = !(request.keep_place && as_long);
+    if to_top {
         ui.set_browse_scroll(0.0);
     }
     let mut full_size = false;
@@ -1197,6 +1256,9 @@ fn show_answer(
                 listed.first_failed = false;
                 listed.motion.reset();
                 listed.fast = false;
+                // The window says its rows in view only after this: until
+                // then they are the old list's, wherever it was scrolled
+                listed.at_top = to_top;
             }
             LIST_LOADED.set(Some(std::time::Instant::now()));
             #[cfg(test)]
@@ -1294,22 +1356,33 @@ const NO_STREAM: &str = "No stream to play";
 /// [`CLOSED_LIST_ROWS`] of one that grows
 const CLOSED_PAGES: usize = CLOSED_LIST_ROWS / PAGE;
 
+/// A page that came from the disk while the directory still lets it be
+/// used without asking (`Cache-Control: max-age`): it is not asked about
+/// until that time is over
+fn keep_fresh(
+    pages: &StationPages,
+    page: usize,
+    came: Came,
+    fresh_for: Option<std::time::Duration>,
+    now: std::time::Duration,
+) {
+    if let (Came::Cache, Some(left)) = (came, fresh_for) {
+        pages.update(|p| p.fresh_until(page, now + left));
+    }
+}
+
 /// A first page that the directory said back by its place: the list is as
 /// long as the directory says, its rows placeholders but for this page
 fn show_pages(ui: &App, page: DirectoryPage, request: &PageRequest, browse: &Browse) {
     let total = page.total.unwrap_or(page.rows.len());
-    let pages = StationPages::new(Pages::new(total));
+    let (gen, checked) = KNOWN.get();
+    let pages = StationPages::new(Pages::new(total).knowing(gen, checked));
     let came = came_of(page.source);
     let rows = page_rows(page.rows, browse);
-    pages.land(
-        0,
-        request.limit,
-        rows,
-        page.snapshot,
-        page.total,
-        came,
-        clock(),
-    );
+    let now = clock();
+    pages.land(0, request.limit, rows, page.snapshot, page.total, came, now);
+    keep_fresh(&pages, 0, came, page.fresh_for, now);
+    remember_directory(&pages);
     let total = pages.row_count();
     ui.set_browse_virtual(true);
     ui.set_search_results(ModelRc::new(pages));
@@ -1353,6 +1426,7 @@ fn land_page(
                     show_browse_error(ui, &e);
                 }
             }
+            remember_directory(&pages);
             want_pages(browse, current_speed(browse));
             return;
         }
@@ -1379,15 +1453,17 @@ fn land_page(
     let stored = page.source == PageSource::Stored;
     let was_total = pages.row_count();
     let rows = page_rows(page.rows, browse);
+    let came = came_of(page.source);
     let changed = pages.land(
         page_no,
         request.limit,
         rows,
         page.snapshot,
         page.total,
-        came_of(page.source),
+        came,
         now,
     );
+    keep_fresh(&pages, page_no, came, page.fresh_for, now);
     if stored {
         // The directory failed and the stored page stands in: it is not
         // asked about again for a while
@@ -1396,6 +1472,7 @@ fn land_page(
             p.defer(page_no, now + RECHECK_AFTER_FAILURE);
         });
     }
+    remember_directory(&pages);
     let total = pages.row_count();
     if total != was_total {
         if let Some(logos) = ui.get_browse_logos().as_any().downcast_ref::<PageLogos>() {
@@ -1451,12 +1528,18 @@ fn want_pages(browse: &Browse, speed: Speed) {
     if total == 0 {
         return;
     }
-    let first = ui.get_browse_visible_first().max(0) as usize;
     let count = ui.get_browse_visible_count().max(1) as usize;
-    let (query, down) = {
+    let (query, down, at_top) = {
         let mut listed = lock(&browse.state);
         listed.fast = speed == Speed::Fast;
-        (listed.query.clone(), listed.motion.down())
+        (listed.query.clone(), listed.motion.down(), listed.at_top)
+    };
+    // A new list is at its top, whatever the window still says of the
+    // list before (it would ask for pages nobody is looking at)
+    let first = if at_top {
+        0
+    } else {
+        ui.get_browse_visible_first().max(0) as usize
     };
     let asked = browse.asked.load(Ordering::Relaxed);
     let wanted = search_pages::wanted_pages(first, count, total, down);

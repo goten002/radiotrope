@@ -1161,3 +1161,448 @@ fn fling_travels(
     }
     travels.into()
 }
+
+/// The most memory the process ever had resident (VmHWM), in kB
+fn resident_peak_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Bytes of the files in `folder`
+fn folder_kb(folder: &std::path::Path) -> u64 {
+    std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .map(|meta| meta.len())
+                .sum::<u64>()
+        })
+        .unwrap_or(0)
+        / 1024
+}
+
+impl Search {
+    /// The window on a directory of `stations` that pages by offset or
+    /// not, with a response cache on disk and the directory's own
+    /// `Cache-Control`
+    fn open_measured(
+        stations: usize,
+        by_offset: bool,
+    ) -> (Self, radiotrope_app::network::ApiCache) {
+        let search = Search::open("search-popular", Options::default(), false);
+        search.directory.stations.store(stations, Ordering::Relaxed);
+        search.edge(|edge| {
+            edge.by_offset = by_offset;
+            edge.headers = "Cache-Control: public, max-age=60\r\nVary: accept-encoding".into();
+        });
+        let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+            .expect("a cache folder");
+        search.new_session(&cache);
+        (search, cache)
+    }
+
+    /// As the app started again: what the disk cache has stays, what the
+    /// directory client remembered (cursors, freshness) is gone
+    fn new_session(&self, cache: &radiotrope_app::network::ApiCache) {
+        crate::browse_ui::use_directory(
+            RadiotropeProvider::with_base_url_and_cache(&self.directory.base, cache.clone())
+                .expect("a directory"),
+        );
+    }
+
+    /// Scroll the full-size list down to `row` as a wheel does (under the
+    /// speed that waits to settle), and wait for its page
+    fn scroll_slowly_to(&mut self, row: usize) {
+        let mut at = self.ui.get_browse_visible_first().max(0) as usize;
+        while at < row {
+            at = (at + 3).min(row);
+            self.jobs.run_next(Duration::ZERO);
+            self.scroll_to_row(at);
+        }
+        self.until_row(row);
+    }
+}
+
+/// Memory of the full-size list over long sessions, on a directory of
+/// 12,216 and of 120,000 stations, against the list that grows (paged to
+/// its end), in one process:
+///
+/// ```sh
+/// UX2R_OUT=<folder> UX2R_LABEL=virt cargo test --release -p radiotrope-app \
+///     --bin radiotrope measure_virtual_memory -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_virtual_memory() {
+    let mut all = Vec::new();
+    for (stations, by_offset, rounds) in [
+        (12_216, true, 10),
+        (120_000, true, 5),
+        (1_200_000, true, 0),
+        (12_216, false, 0),
+    ] {
+        let points = std::thread::spawn(move || virtual_memory_run(stations, by_offset, rounds))
+            .join()
+            .expect("the run");
+        all.push(serde_json::json!({
+            "stations": stations,
+            "full_size": by_offset,
+            "points": points,
+        }));
+    }
+    std::fs::write(
+        out_file("virtual-memory"),
+        serde_json::to_string_pretty(&all).unwrap_or_default(),
+    )
+    .expect("the results are written");
+}
+
+fn virtual_memory_run(stations: usize, by_offset: bool, rounds: usize) -> Vec<serde_json::Value> {
+    let mut points: Vec<serde_json::Value> = Vec::new();
+    let (mut search, cache) = Search::open_measured(stations, by_offset);
+    let mut mark = |what: &str, search: &Search| {
+        let (rss, heap) = (resident_kb(), heap_kb());
+        crate::row_logos::return_freed_memory();
+        let virtual_list = search.ui.get_browse_virtual();
+        let point = serde_json::json!({
+            "at": what,
+            "stations": stations,
+            "full_size": by_offset,
+            "heap_kb": heap,
+            "rss_kb": rss,
+            "rss_trimmed_kb": resident_kb(),
+            "rss_peak_kb": resident_peak_kb(),
+            "rows": search.rows(),
+            "pages_held": if virtual_list { search.pages_held() } else { 0 },
+            "logos_held": if virtual_list { search.holds().1 } else { search.logos_held() },
+            "requests_held": format!("{:?}", crate::browse_ui::worker_holds()),
+            "disk_cache_kb": folder_kb(cache.dir()),
+            "lists_asked": search.lists_asked(),
+        });
+        println!("{point}");
+        points.push(point);
+    };
+    search.close();
+    search.ui.set_search_results(ModelRc::default());
+    search.ui.set_browse_logos(ModelRc::default());
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("window, dialog never opened", &search);
+    search.reopen();
+    search.search("");
+    search.logos_shown();
+    mark("dialog open, first page, logos on screen", &search);
+
+    if !by_offset {
+        // The list that grows, read to its end
+        for rows in [1000, 2500, stations] {
+            search.scroll_to_rows(rows);
+            search.logos_shown();
+            mark(&format!("paged through {rows} rows"), &search);
+        }
+        search.close();
+        for _ in 0..30 {
+            search.frame();
+        }
+        mark("dialog closed", &search);
+        return points;
+    }
+    if rounds == 0 {
+        // Only how much a list this long costs to have: its end, then closed
+        search.scroll_to_row(stations - 9);
+        search.until_row(stations - 1);
+        search.logos_shown();
+        mark("at the list's end", &search);
+        search.close();
+        for _ in 0..30 {
+            search.frame();
+        }
+        mark("dialog closed", &search);
+        return points;
+    }
+    // A page landing with the pages already at their most
+    for stop in 1..=9 {
+        search.scroll_to_row(stop * 300);
+        search.until_row(stop * 300);
+    }
+    search.logos_shown();
+    let before = heap_kb();
+    search.scroll_to_row(5000);
+    search.until_row(5000);
+    let landed = heap_kb();
+    search.logos_shown();
+    mark(
+        &format!(
+            "8 pages held; one more page landed: heap {before} -> {landed} kB, with its logos {}",
+            heap_kb()
+        ),
+        &search,
+    );
+    for round in 1..=rounds {
+        search.session_round(round);
+        search.logos_shown();
+        mark(&format!("session round {round}, dialog open"), &search);
+    }
+    search.close();
+    for _ in 0..30 {
+        search.frame();
+    }
+    mark("dialog closed after the rounds", &search);
+    for round in 1..=50 {
+        search.reopen();
+        search.scroll_to_row(250);
+        search.until_row(250);
+        search.close();
+        for _ in 0..10 {
+            search.frame();
+        }
+        if round % 25 == 0 {
+            mark(
+                &format!("opened, scrolled and closed {round} times"),
+                &search,
+            );
+        }
+    }
+    points
+}
+
+/// Requests and bytes of the same sessions on the full-size list and on
+/// the list that grows (12,216 stations, a disk cache, `max-age=60`):
+///
+/// ```sh
+/// cargo test --release -p radiotrope-app --bin radiotrope \
+///     measure_virtual_requests -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: see the top of this file"]
+fn measure_virtual_requests() {
+    let mut all = Vec::new();
+    for by_offset in [true, false] {
+        let rows = std::thread::spawn(move || virtual_requests_run(by_offset))
+            .join()
+            .expect("the run");
+        all.push(serde_json::json!({ "full_size": by_offset, "sessions": rows }));
+    }
+    std::fs::write(
+        out_file("virtual-requests"),
+        serde_json::to_string_pretty(&all).unwrap_or_default(),
+    )
+    .expect("the results are written");
+}
+
+fn virtual_requests_run(by_offset: bool) -> Vec<serde_json::Value> {
+    let (mut search, cache) = Search::open_measured(12_216, by_offset);
+    let mut rows = Vec::new();
+    let counts = |search: &Search| {
+        (
+            search.lists_asked(),
+            search.directory.list_bytes.load(Ordering::Relaxed),
+            search.directory.not_modified.load(Ordering::Relaxed),
+        )
+    };
+    let mut session = |what: &str, search: &mut Search, run: &mut dyn FnMut(&mut Search)| {
+        let before = counts(search);
+        let since = Instant::now();
+        run(search);
+        search.frames_for(Duration::from_millis(400));
+        let after = counts(search);
+        let asked: Vec<String> = search
+            .directory
+            .lists_since(since)
+            .into_iter()
+            .map(|(_, target)| target.replace("/v1/stations?", ""))
+            .collect();
+        let row = serde_json::json!({
+            "asked": if asked.len() <= 12 { asked } else { Vec::new() },
+            "session": what,
+            "full_size": by_offset,
+            "requests": after.0 - before.0,
+            "of_them_304": after.2 - before.2,
+            "body_kb": (after.1 - before.1) / 1024,
+        });
+        println!("{row}");
+        rows.push(row);
+    };
+    let through = |search: &mut Search, rows: usize| {
+        if search.ui.get_browse_virtual() {
+            search.scroll_slowly_to(rows - 10);
+        } else {
+            search.scroll_to_rows(rows);
+        }
+    };
+    session(
+        "first visit: open, wheel through 1000 rows",
+        &mut search,
+        &mut |s| {
+            s.search("");
+            through(s, 1000);
+        },
+    );
+    session(
+        "closed and opened again within the minute",
+        &mut search,
+        &mut |s| {
+            s.close();
+            s.reopen();
+        },
+    );
+    session(
+        "app started again, same snapshot: the same 1000 rows",
+        &mut search,
+        &mut |s| {
+            s.close();
+            s.new_session(&cache);
+            s.reopen();
+            s.search("");
+            through(s, 1000);
+        },
+    );
+    session(
+        "started again, newer snapshot, rows unchanged: the same 1000 rows",
+        &mut search,
+        &mut |s| {
+            s.close();
+            s.new_session(&cache);
+            s.edge(|edge| edge.snapshot = 2);
+            s.reopen();
+            s.search("");
+            through(s, 1000);
+        },
+    );
+    session(
+        "started again, newer snapshot, every row changed: the same 1000 rows",
+        &mut search,
+        &mut |s| {
+            s.close();
+            s.new_session(&cache);
+            s.edge(|edge| {
+                edge.snapshot = 3;
+                edge.renamed = "-new".into();
+            });
+            s.reopen();
+            s.search("");
+            through(s, 1000);
+        },
+    );
+    let shows_new = search.row(500).name.contains("-new");
+    println!(
+        "{}",
+        serde_json::json!({"full_size": by_offset, "row_500_is_the_new_one": shows_new})
+    );
+    session("a name typed (one search of 20)", &mut search, &mut |s| {
+        s.ui.invoke_search_typed("jazz".into(), "".into(), "".into(), "popular".into());
+        s.frames_until("the typed list", |ui| !ui.get_search_loading());
+    });
+    session(
+        "the default list again, then to its end",
+        &mut search,
+        &mut |s| {
+            s.search("");
+            if s.ui.get_browse_virtual() {
+                s.scroll_to_row(12_216 - 9);
+                s.until_row(12_215);
+            } else {
+                s.scroll_to_rows(12_216);
+            }
+        },
+    );
+    rows
+}
+
+/// A few pages of the live directory through the directory client, with a
+/// response cache of its own: what each costs in memory and on the wire's
+/// far side, and what the cache headers make of a second ask (12 requests
+/// at most, a generic client):
+///
+/// ```sh
+/// cargo test --release -p radiotrope-app --bin radiotrope measure_live_pages -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "asks the live directory"]
+fn measure_live_pages() {
+    use radiotrope_app::providers::types::StationFilter;
+    use radiotrope_app::providers::PageAsk;
+    let folder = std::env::temp_dir().join(format!("radiotrope_live_pages_{}", std::process::id()));
+    let cache = radiotrope_app::network::ApiCache::with_dir(folder.clone()).expect("a folder");
+    let provider = RadiotropeProvider::with_base_url_and_cache(
+        radiotrope_app::config::providers::RADIOTROPE_API_URL,
+        cache.clone(),
+    )
+    .expect("a directory");
+    let filter = StationFilter::default();
+    let first = provider
+        .station_page(&filter, 0, 100, PageAsk::Network)
+        .expect("the first page");
+    let total = first.total.expect("a total");
+    println!(
+        "total {total}, snapshot {:?}, by offset {}, fresh for {:?}",
+        first.snapshot, first.by_offset, first.fresh_for
+    );
+    let heap_before = heap_kb();
+    let mut held = vec![first];
+    let last = (total - 1) / 100 * 100;
+    for offset in [100, 2500, 5000, 7500, 10000, last - 100, last] {
+        let started = Instant::now();
+        let page = provider
+            .station_page(&filter, offset, 100, PageAsk::Network)
+            .expect("a page");
+        println!(
+            "offset {offset}: {} rows ({} without a stream), {:?}, snapshot {:?}, fresh for {:?}, {} ms",
+            page.rows.len(),
+            page.rows.iter().filter(|row| row.is_none()).count(),
+            page.source,
+            page.snapshot,
+            page.fresh_for,
+            ms(started.elapsed())
+        );
+        assert!(page.by_offset);
+        held.push(page);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    println!(
+        "8 pages held: {} kB of heap; on disk {} kB",
+        heap_kb().saturating_sub(heap_before),
+        folder_kb(cache.dir())
+    );
+    // Asked again within max-age: from the cache, nothing sent
+    for offset in [0, 5000, last] {
+        let started = Instant::now();
+        let again = provider
+            .station_page(&filter, offset, 100, PageAsk::Network)
+            .expect("the page again");
+        println!(
+            "offset {offset} again: {:?}, fresh for {:?}, {} ms",
+            again.source,
+            again.fresh_for,
+            ms(started.elapsed())
+        );
+    }
+    // As after a restart (nothing remembered of max-age): asked about, a 304
+    let restarted = RadiotropeProvider::with_base_url_and_cache(
+        radiotrope_app::config::providers::RADIOTROPE_API_URL,
+        cache.clone(),
+    )
+    .expect("a directory");
+    for offset in [0, 5000] {
+        let started = Instant::now();
+        let checked = restarted
+            .station_page(&filter, offset, 100, PageAsk::Network)
+            .expect("the page checked");
+        println!(
+            "offset {offset} after a restart: {:?}, snapshot {:?}, {} ms",
+            checked.source,
+            checked.snapshot,
+            ms(started.elapsed())
+        );
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}

@@ -18,8 +18,8 @@ use crate::data::languages::{language_code, language_name};
 use crate::data::types::{Station, Stream};
 use crate::error::{AppError, Result};
 use crate::network::client::{
-    body_of, etag_of, fetch_json, fetch_json_if_changed, fetch_json_if_changed_with, read_body,
-    Fetched,
+    body_of, cache_policy, etag_of, fetch_json, fetch_json_if_changed, fetch_json_if_changed_with,
+    read_body, Fetched,
 };
 use crate::network::{ApiCache, HttpClient};
 
@@ -205,6 +205,11 @@ pub struct DirectoryPage {
     /// The list goes on after this page
     pub has_more: bool,
     pub source: PageSource,
+    /// How much longer the directory lets the page be used without asking
+    /// again (its `Cache-Control: max-age`, less its `Age`), when it said
+    /// so in this run. A page asked for from the directory within that
+    /// time is served from the response cache and nothing is sent.
+    pub fresh_for: Option<Duration>,
 }
 
 impl DirectoryPage {
@@ -217,6 +222,7 @@ impl DirectoryPage {
             by_offset: true,
             has_more: false,
             source: PageSource::Network,
+            fresh_for: None,
         }
     }
 
@@ -348,7 +354,15 @@ pub struct RadiotropeProvider {
     /// The directory said it is busy (429) since this was last taken, and
     /// for how long, if it said: see [`take_busy`](Self::take_busy)
     busy: Mutex<Option<Option<Duration>>>,
+    /// Pages the directory said may be used without asking again, each
+    /// until when (its `Cache-Control: max-age`): see
+    /// [`station_page`](Self::station_page). Kept for this run only.
+    fresh: Mutex<HashMap<String, std::time::Instant>>,
 }
+
+/// The most pages whose freshness is remembered (all forgotten past it:
+/// a page then is asked about a little sooner than it had to be)
+const MAX_FRESH: usize = 512;
 
 thread_local! {
     /// This thread's requests are answered from the response cache only
@@ -393,6 +407,7 @@ impl RadiotropeProvider {
             base_url,
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 
@@ -404,6 +419,7 @@ impl RadiotropeProvider {
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 
@@ -592,6 +608,14 @@ impl RadiotropeProvider {
     /// Each page is an answer of its own in the response cache, with its
     /// ETag (the URL holds the offset). The filter's codec and bitrate are
     /// not used: a page filtered here would not be as long as its place.
+    ///
+    /// The directory's `Cache-Control` is kept to: an answer with
+    /// `no-store` is not written to the cache; within an answer's
+    /// `max-age` (less its `Age`) [`PageAsk::Network`] sends nothing and
+    /// serves the stored page ([`PageSource::Cache`], with
+    /// [`fresh_for`](DirectoryPage::fresh_for)); past it, or with
+    /// `no-cache`, the page is asked about with its ETag, not asked for
+    /// again whole.
     pub fn station_page(
         &self,
         filter: &StationFilter,
@@ -629,6 +653,13 @@ impl RadiotropeProvider {
         all.push(("offset", offset.to_string()));
         let url = self.url("/stations", &all)?;
         let key = format!("GET {url}");
+        let fresh_for = |d: &Self| {
+            let fresh = d.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            fresh
+                .get(&key)
+                .and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+                .filter(|left| !left.is_zero())
+        };
         let (page, source, header_snapshot): (ApiPage, PageSource, Option<u64>) = match ask {
             PageAsk::CacheFresh | PageAsk::CacheAny => {
                 let stored = self
@@ -670,6 +701,7 @@ impl RadiotropeProvider {
                 .map(ApiStation::into_station)
                 .collect(),
             source,
+            fresh_for: fresh_for(self),
         })
     }
 
@@ -697,23 +729,59 @@ impl RadiotropeProvider {
                     .map(|page| (page, body))
             })
             .filter(|(page, _)| page.is_at(offset));
+        // Within the time the directory gave it (max-age): nothing is sent
+        let still_fresh = {
+            let now = std::time::Instant::now();
+            let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            fresh.retain(|_, until| *until > now);
+            fresh.contains_key(key)
+        };
+        if still_fresh {
+            if let Some((page, _)) = stored {
+                return Ok((page, PageSource::Cache { fresh: true }, None));
+            }
+        }
         let etag = stored
             .as_ref()
             .zip(cache)
             .and_then(|((_, body), cache)| cache.etag(key, body));
         let mut snapshot = None;
+        let mut policy = Default::default();
         let fetched = fetch_json_if_changed_with::<ApiPage>(
             self.client.inner().get(url),
             etag.as_deref(),
-            |headers| snapshot = snapshot_header(headers),
+            |headers| {
+                snapshot = snapshot_header(headers);
+                policy = cache_policy(headers);
+            },
         );
+        // What the answer (a 304 too) says of its use from now on
+        if fetched.is_ok() {
+            let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+            match policy.fresh_for {
+                Some(left) => {
+                    if fresh.len() >= MAX_FRESH {
+                        fresh.clear();
+                    }
+                    fresh.insert(key.to_string(), std::time::Instant::now() + left);
+                }
+                None => {
+                    fresh.remove(key);
+                }
+            }
+        }
         if let Some(retry_after) = fetched.as_ref().err().and_then(AppError::busy_for) {
             *self.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(retry_after);
         }
         match fetched {
             Ok(Fetched::New { data, body, etag }) => {
-                if let Some(cache) = cache.filter(|_| data.is_at(offset)) {
-                    cache.put_with_etag(key, &body, etag.as_deref());
+                match cache {
+                    // Not to be kept: nor what was kept before
+                    Some(cache) if policy.no_store => cache.remove(key),
+                    Some(cache) if data.is_at(offset) => {
+                        cache.put_with_etag(key, &body, etag.as_deref())
+                    }
+                    _ => {}
                 }
                 Ok((data, PageSource::Network, snapshot))
             }
@@ -892,6 +960,7 @@ impl RadiotropeProvider {
             base_url: base_url.into(),
             cursors: Mutex::new(HashMap::new()),
             busy: Mutex::new(None),
+            fresh: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -1348,11 +1417,15 @@ mod tests {
     fn serve_offsets(
         total: usize,
         by_offset: bool,
-    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Mutex<(u64, String)>>) {
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<(u64, String, String)>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let state = Arc::new(Mutex::new((7u64, "s".to_string())));
+        let state = Arc::new(Mutex::new((7u64, "s".to_string(), String::new())));
         let (log, now) = (seen.clone(), state.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -1372,7 +1445,12 @@ mod tests {
                 }
                 let target = line.split(' ').nth(1).unwrap_or("").to_string();
                 log.lock().unwrap().push(target.clone());
-                let (snapshot, label) = now.lock().unwrap().clone();
+                let (snapshot, label, cache_control) = now.lock().unwrap().clone();
+                let cache_control = if cache_control.is_empty() {
+                    String::new()
+                } else {
+                    format!("{cache_control}\r\n")
+                };
                 if snapshot == 0 {
                     let _ = write!(
                         stream,
@@ -1421,7 +1499,7 @@ mod tests {
                     let _ = write!(
                         stream,
                         "HTTP/1.1 304 X\r\nETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n\
-                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                         {cache_control}Content-Length: 0\r\nConnection: close\r\n\r\n"
                     );
                     continue;
                 }
@@ -1429,7 +1507,7 @@ mod tests {
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nETag: {tag}\r\n\
-                     Radiotrope-Snapshot: {snapshot}\r\nContent-Length: {}\r\n\
+                     Radiotrope-Snapshot: {snapshot}\r\n{cache_control}Content-Length: {}\r\n\
                      Connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -1529,7 +1607,7 @@ mod tests {
         assert_eq!(checked.snapshot, Some(8), "the 304's snapshot");
         assert_eq!(names(&checked)[0], "s100");
 
-        *state.lock().unwrap() = (9, "t".into());
+        *state.lock().unwrap() = (9, "t".into(), String::new());
         let changed = page(PageAsk::Network).unwrap();
         assert_eq!(changed.source, PageSource::Network);
         assert_eq!(changed.snapshot, Some(9));
@@ -1585,6 +1663,79 @@ mod tests {
             .station_page(&filter, 0, 100, PageAsk::CacheFresh)
             .unwrap();
         assert_eq!(names(&kept)[0], "s0");
+        let _ = std::fs::remove_dir_all(cache.dir());
+    }
+
+    /// The directory's `Cache-Control` is kept to. Within `max-age` (less
+    /// `Age`) a page asked for from the directory sends nothing; past it
+    /// the page is asked about with its ETag (a 304, which starts the time
+    /// again), never asked for whole while it is unchanged. `no-cache`:
+    /// asked about each time. `no-store`: nothing is kept.
+    #[test]
+    fn cache_control_says_when_a_page_is_asked_about_and_whether_it_is_kept() {
+        let (base, seen, state) = serve_offsets(250, true);
+        let cache = temp_cache("cache-control");
+        let provider = RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).unwrap();
+        let filter = StationFilter::default();
+        let page = |ask| provider.station_page(&filter, 100, 100, ask).unwrap();
+        let asked = || seen.lock().unwrap().len();
+        let headers = |value: &str| state.lock().unwrap().2 = value.to_string();
+
+        // What the directory sends today, a second of it left
+        headers("Cache-Control: public, max-age=60\r\nAge: 59\r\nVary: accept-encoding");
+        let first = page(PageAsk::Network);
+        assert_eq!(first.source, PageSource::Network);
+        assert!(first
+            .fresh_for
+            .is_some_and(|left| left <= Duration::from_secs(1)));
+        // Within it: served from the cache, nothing sent, also in a newer
+        // snapshot
+        state.lock().unwrap().0 = 8;
+        for _ in 0..3 {
+            let again = page(PageAsk::Network);
+            assert_eq!(again.source, PageSource::Cache { fresh: true });
+            assert_eq!(again.snapshot, Some(7));
+            assert!(again.fresh_for.is_some());
+        }
+        assert_eq!(asked(), 1, "nothing sent while it is fresh");
+        // Past it: asked about (a 304 with the snapshot), not asked for
+        std::thread::sleep(Duration::from_millis(1100));
+        let checked = page(PageAsk::Network);
+        assert_eq!(checked.source, PageSource::Unchanged);
+        assert_eq!(checked.snapshot, Some(8));
+        assert_eq!(asked(), 2);
+        // The 304 starts the time again
+        assert_eq!(
+            page(PageAsk::Network).source,
+            PageSource::Cache { fresh: true }
+        );
+        assert_eq!(asked(), 2);
+
+        // no-cache: asked about each time, still by ETag
+        std::thread::sleep(Duration::from_millis(1100));
+        headers("Cache-Control: no-cache, max-age=60");
+        for n in 3..=4 {
+            let each = page(PageAsk::Network);
+            assert_eq!(each.source, PageSource::Unchanged);
+            assert_eq!(each.fresh_for, None);
+            assert_eq!(asked(), n);
+        }
+        // s-maxage is the shared caches' time, not ours
+        headers("Cache-Control: public, s-maxage=600");
+        assert_eq!(page(PageAsk::Network).fresh_for, None);
+        assert_eq!(page(PageAsk::Network).source, PageSource::Unchanged);
+
+        // no-store, the rows changed: shown, and nothing is kept (not the
+        // page kept before either)
+        headers("Cache-Control: no-store");
+        state.lock().unwrap().1 = "t".into();
+        let unkept = page(PageAsk::Network);
+        assert_eq!(unkept.source, PageSource::Network);
+        assert_eq!(names(&unkept)[0], "t100");
+        assert!(provider
+            .station_page(&filter, 100, 100, PageAsk::CacheAny)
+            .is_err());
+        assert_eq!(page(PageAsk::Network).source, PageSource::Network);
         let _ = std::fs::remove_dir_all(cache.dir());
     }
 

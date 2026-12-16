@@ -122,6 +122,14 @@ impl ApiCache {
         (hash == format!("{:016x}", fnv1a(body)) && usable_etag(tag)).then(|| tag.to_string())
     }
 
+    /// Forget what is stored for `key` (the directory said its answer is
+    /// not to be kept)
+    pub fn remove(&self, key: &str) {
+        for path in [self.path(key), self.etag_path(key)] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     /// Make `key`'s stored body count as written now: the directory said
     /// it hasn't changed (a 304)
     pub fn touch(&self, key: &str) {

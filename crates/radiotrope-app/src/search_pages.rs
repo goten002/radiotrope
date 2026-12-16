@@ -137,14 +137,50 @@ impl Pages {
         }
     }
 
+    /// The directory said, in an answer that was not for this list (the
+    /// search before's, come late), that it is on `snapshot`: the pages
+    /// held of another one are asked about when wanted. One the directory
+    /// still calls fresh keeps its time.
+    pub(crate) fn learn(&mut self, snapshot: Option<u64>, now: Duration) {
+        self.checked = true;
+        let Some(snapshot) = snapshot else { return };
+        if self.gen.is_some_and(|gen| snapshot <= gen) {
+            return;
+        }
+        self.gen = Some(snapshot);
+        for held in self.pages.values_mut() {
+            if held.snapshot == self.gen {
+                held.trust = Trust::Ready;
+            } else if !matches!(held.trust, Trust::Stale { .. }) {
+                held.trust = Trust::Stale { not_before: now };
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn total(&self) -> usize {
         self.total
     }
 
-    #[cfg(test)]
+    /// The newest snapshot the directory gave
     pub(crate) fn gen(&self) -> Option<u64> {
         self.gen
+    }
+
+    /// The directory answered since the dialog opened
+    pub(crate) fn checked(&self) -> bool {
+        self.checked
+    }
+
+    /// What is known of the directory from the list before: the snapshot
+    /// it is on (its number is the directory's, the same for every list),
+    /// and whether it answered since the dialog opened. So a list that
+    /// comes from the disk right after has its pages of another snapshot
+    /// asked about, and those of this one not asked about again.
+    pub(crate) fn knowing(mut self, gen: Option<u64>, checked: bool) -> Self {
+        self.gen = gen;
+        self.checked = checked;
+        self
     }
 
     /// The pages held, by number
@@ -197,6 +233,16 @@ impl Pages {
     /// Don't ask about page `page` before `until` (its check failed, or
     /// the stored page stood in for a failing directory)
     pub(crate) fn defer(&mut self, page: usize, until: Duration) {
+        self.checked = true;
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.trust = Trust::Stale { not_before: until };
+        }
+    }
+
+    /// The directory lets page `page` be used without asking until `until`
+    /// (its `Cache-Control: max-age`): it is not asked about before then,
+    /// nor for the check per opening, which waits until then too
+    pub(crate) fn fresh_until(&mut self, page: usize, until: Duration) {
         self.checked = true;
         if let Some(p) = self.pages.get_mut(&page) {
             p.trust = Trust::Stale { not_before: until };
@@ -811,6 +857,34 @@ mod tests {
         assert!(model.row_data(3).unwrap().placeholder);
     }
 
+    /// The list's length costs nothing: a list of a hundred million rows
+    /// holds the pages that came and the logos set, and no more
+    #[test]
+    fn nothing_is_held_per_row_of_the_list() {
+        let total = 100_000_000;
+        let model = StationPages::new(Pages::new(total));
+        let logos = PageLogos::new(total);
+        assert_eq!((model.row_count(), logos.row_count()), (total, total));
+        assert_eq!(model.with(|p| p.pages.len()), 0);
+        assert_eq!(logos.held(), 0);
+        let last = total / PAGE - 1;
+        model.land(
+            last,
+            PAGE,
+            rows(last * PAGE, PAGE),
+            Some(1),
+            Some(total),
+            Came::Network,
+            T0,
+        );
+        assert!(!model.row_data(total - 1).unwrap().placeholder);
+        assert!(model.row_data(total / 2).unwrap().placeholder);
+        assert_eq!(logos.row_data(total - 1).unwrap().size().width, 0);
+        assert_eq!(model.with(|p| p.pages.len()), 1);
+        assert_eq!(model.with(|p| p.rows().count()), PAGE);
+        assert_eq!(logos.held(), 0);
+    }
+
     #[test]
     fn a_page_of_another_snapshot_shows_and_is_asked_about() {
         let mut pages = Pages::new(1000);
@@ -1024,6 +1098,75 @@ mod tests {
         let mut few = Pages::new(12);
         few.land(0, 20, rows(0, 12), Some(1), Some(12), Came::Network, T0);
         assert_eq!(few.plan(&[0], true, T0), vec![], "nothing more to get");
+    }
+
+    #[test]
+    fn a_page_the_directory_calls_fresh_is_not_asked_about_until_then() {
+        let minute = Duration::from_secs(60);
+        let mut pages = Pages::new(1000);
+        pages.land(0, PAGE, rows(0, 100), Some(5), Some(1000), Came::Cache, T0);
+        // Asked about for the opening; the answer was "still fresh"
+        assert_eq!(pages.plan(&[0], false, T0).len(), 1);
+        pages.land(0, PAGE, rows(0, 100), Some(5), Some(1000), Came::Cache, T0);
+        pages.fresh_until(0, minute);
+        assert_eq!(pages.plan(&[0], false, T0), vec![]);
+        assert_eq!(
+            pages.plan(&[0], false, minute - Duration::from_secs(1)),
+            vec![]
+        );
+        // Once that time is over it is asked about (with its ETag)
+        assert_eq!(
+            pages.plan(&[0], false, minute),
+            vec![Ask::Check {
+                page: 0,
+                limit: PAGE
+            }]
+        );
+    }
+
+    #[test]
+    fn a_new_list_knows_the_snapshot_the_list_before_learned() {
+        // The directory is on 6, and answered since the dialog opened
+        let mut pages = Pages::new(1000).knowing(Some(6), true);
+        // Its first page from the disk, of 6: nothing to ask
+        pages.land(0, PAGE, rows(0, 100), Some(6), Some(1000), Came::Cache, T0);
+        assert_eq!(pages.trust(0), Some(Trust::Ready));
+        assert_eq!(pages.plan(&[0], false, T0), vec![]);
+        // A page from the disk of 5: asked about
+        pages.land(
+            1,
+            PAGE,
+            rows(100, 100),
+            Some(5),
+            Some(1000),
+            Came::Cache,
+            T0,
+        );
+        assert_eq!(
+            pages.plan(&[0, 1], false, T0),
+            vec![Ask::Check {
+                page: 1,
+                limit: PAGE
+            }]
+        );
+        // An answer for the search before says the directory is on 7 now
+        pages.learn(Some(7), T0);
+        assert_eq!(pages.gen(), Some(7));
+        assert_eq!(
+            pages.plan(&[0], false, T0),
+            vec![Ask::Check {
+                page: 0,
+                limit: PAGE
+            }]
+        );
+        pages.learn(Some(6), T0);
+        assert_eq!(pages.gen(), Some(7), "never back");
+        // The dialog opened again: the page in view is asked about once
+        pages.opened();
+        assert!(pages.plan(&[0], false, T0).contains(&Ask::Check {
+            page: 0,
+            limit: PAGE
+        }));
     }
 
     #[test]

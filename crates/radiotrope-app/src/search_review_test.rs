@@ -52,6 +52,10 @@ struct Directory {
     lists: Arc<Mutex<Vec<(Instant, String)>>>,
     /// How the directory pages, and which snapshot it is on
     edge: Arc<Mutex<Edge>>,
+    /// Bytes of station lists sent (bodies, not packed), and how many
+    /// lists were answered 304
+    list_bytes: Arc<AtomicUsize>,
+    not_modified: Arc<AtomicUsize>,
 }
 
 /// How the test directory answers lists
@@ -64,6 +68,9 @@ struct Edge {
     snapshot: u64,
     /// Added to every station's name (the stations changed)
     renamed: String,
+    /// Header lines sent with every list, its 304 too ("Cache-Control:
+    /// public, max-age=60")
+    headers: String,
 }
 
 impl Default for Edge {
@@ -72,6 +79,7 @@ impl Default for Edge {
             by_offset: false,
             snapshot: 1,
             renamed: String::new(),
+            headers: String::new(),
         }
     }
 }
@@ -101,6 +109,8 @@ impl Directory {
             retry_after: Arc::new(AtomicUsize::new(1)),
             lists: Default::default(),
             edge: Default::default(),
+            list_bytes: Default::default(),
+            not_modified: Default::default(),
         };
         let (requests, delays, held, failing, stations) = (
             directory.requests.clone(),
@@ -111,6 +121,8 @@ impl Directory {
         );
         let (busy, lists) = (directory.busy.clone(), directory.lists.clone());
         let edge = directory.edge.clone();
+        let (list_bytes, not_modified) =
+            (directory.list_bytes.clone(), directory.not_modified.clone());
         let retry_after = directory.retry_after.clone();
         let logo = Arc::new(logo_png());
         std::thread::spawn(move || {
@@ -119,6 +131,7 @@ impl Directory {
                 let (busy, lists) = (busy.clone(), lists.clone());
                 let retry_after = retry_after.clone();
                 let edge = edge.clone();
+                let (list_bytes, not_modified) = (list_bytes.clone(), not_modified.clone());
                 let (requests, delays, held, failing, stations, origin, logo) = (
                     requests.clone(),
                     delays.clone(),
@@ -196,7 +209,15 @@ impl Directory {
                     {
                         std::thread::sleep(Duration::from_millis(2));
                     }
-                    let snapshot = edge.lock().unwrap_or_else(|e| e.into_inner()).snapshot;
+                    let (snapshot, more_headers) = {
+                        let edge = edge.lock().unwrap_or_else(|e| e.into_inner());
+                        let headers = if edge.headers.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\r\n", edge.headers)
+                        };
+                        (edge.snapshot, headers)
+                    };
                     let (status, kind, body) = if failing.load(Ordering::Relaxed) {
                         (503, "application/json", b"{}".to_vec())
                     } else if target.starts_with("/logo/") {
@@ -221,14 +242,22 @@ impl Directory {
                         let _ = write!(
                             stream,
                             "HTTP/1.1 304 Not Modified\r\nETag: {}\r\nRadiotrope-Snapshot: {snapshot}\r\n\
-                             Content-Length: 0\r\nConnection: close\r\n\r\n",
+                             {more_headers}Content-Length: 0\r\nConnection: close\r\n\r\n",
                             etag.unwrap_or_default()
                         );
+                        not_modified.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     let tag = etag
-                        .map(|tag| format!("ETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n"))
+                        .map(|tag| {
+                            format!(
+                                "ETag: {tag}\r\nRadiotrope-Snapshot: {snapshot}\r\n{more_headers}"
+                            )
+                        })
                         .unwrap_or_default();
+                    if list {
+                        list_bytes.fetch_add(body.len(), Ordering::Relaxed);
+                    }
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\n{tag}\
@@ -2799,6 +2828,228 @@ fn a_page_that_fails_says_so_and_try_again_fills_it_in() {
     assert_eq!(search.row(1005).name, "Station 1006");
     assert_eq!(search.ui.get_search_error(), "");
     assert_eq!(search.lists_asked(), asked + 4);
+}
+
+/// The directory's `Cache-Control: max-age` is kept to: a page it still
+/// calls fresh is not asked about when the dialog opens again, and once
+/// that time is over it is asked about once (with its ETag: a 304)
+#[test]
+fn a_page_the_directory_calls_fresh_is_not_asked_about() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    search.edge(|edge| {
+        edge.by_offset = true;
+        edge.headers = "Cache-Control: public, max-age=2\r\nVary: accept-encoding".into();
+    });
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    crate::browse_ui::use_directory(
+        RadiotropeProvider::with_base_url_and_cache(&search.directory.base, cache)
+            .expect("a directory"),
+    );
+    let since = Instant::now();
+    search.search("");
+    let asked = search.lists_asked();
+    assert_eq!(asked, 1);
+    // Opened again, and the same list searched again, within that time
+    search.close();
+    search.reopen();
+    search.frames_in_real_time(Duration::from_millis(200));
+    search.search("");
+    search.frames_in_real_time(Duration::from_millis(200));
+    if since.elapsed() < Duration::from_millis(1800) {
+        assert_eq!(search.lists_asked(), asked, "nothing sent while fresh");
+    }
+    // Past it nothing is sent by itself (an open dialog doesn't poll);
+    // the next time the list moves, the page in view is asked about: one
+    // request, a 304
+    while since.elapsed() < Duration::from_millis(2300) {
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
+    assert_eq!(search.lists_asked(), asked, "no polling");
+    search.scroll_to_row(10);
+    search.until_lists_asked(asked + 1);
+    search.frames_in_real_time(Duration::from_millis(300));
+    search.scroll_to_row(14);
+    search.frames_in_real_time(Duration::from_millis(100));
+    assert_eq!(search.lists_asked(), asked + 1);
+    assert_eq!(search.directory.not_modified.load(Ordering::Relaxed), 1);
+    assert_eq!(search.first_name(), "Station 1");
+}
+
+impl Search {
+    /// A round of a long session on the full-size list: from the top to
+    /// the end and back with rests, jumps all over, the thumb dragged to
+    /// the end, searches with filters and orders, a name typed, and the
+    /// dialog closed and opened
+    fn session_round(&mut self, round: usize) {
+        let shown = |ui: &App| !ui.get_search_loading();
+        self.search("");
+        let total = self.rows();
+        let end = total.saturating_sub(9);
+        let stops = 10;
+        for stop in (0..=stops).chain((0..stops).rev()) {
+            let row = end * stop / stops;
+            self.scroll_to_row(row);
+            self.until_row(row);
+        }
+        let mut seed = round as u64 * 7919 + 17;
+        for _ in 0..10 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let row = (seed >> 33) as usize % total;
+            self.scroll_to_row(row);
+            self.until_row(row);
+        }
+        self.scroll_to_row(0);
+        for step in 1..=30 {
+            self.scroll_to_row(end * step / 30);
+        }
+        self.until_row(total - 1);
+        for (name, country, order) in [
+            ("jazz", "", "popular"),
+            ("jazz", "GB", "popular"),
+            ("rock", "", "name"),
+            ("news", "DE", "most-played"),
+            ("", "", "name"),
+        ] {
+            self.ui
+                .invoke_search_stations(name.into(), country.into(), "".into(), order.into());
+            self.frames_until("the list", shown);
+            let row = 150.min(self.rows().saturating_sub(1));
+            self.scroll_to_row(row);
+            self.until_row(row);
+        }
+        for name in ["ja", "jaz", "jazz"] {
+            self.ui
+                .invoke_search_typed(name.into(), "".into(), "".into(), "popular".into());
+            self.frames_until("the typed list", shown);
+        }
+        self.search("");
+        self.scroll_to_row(end / 2);
+        self.until_row(end / 2);
+        for _ in 0..3 {
+            self.close();
+            self.reopen();
+            self.frames_for(Duration::from_millis(10));
+        }
+    }
+
+    /// What the list and its helpers hold now: pages, logos set, and the
+    /// search threads' requests (wanted, being served, answered)
+    fn holds(&self) -> (usize, usize, (usize, usize, usize)) {
+        let logos = self.ui.get_browse_logos();
+        let logos = logos
+            .as_any()
+            .downcast_ref::<crate::search_pages::PageLogos>()
+            .map_or(0, |logos| logos.held());
+        (self.pages_held(), logos, crate::browse_ui::worker_holds())
+    }
+}
+
+/// However long the session and however long the list, what is held stays
+/// within its bounds: 8 pages, the logos near the view, a handful of
+/// requests. Nothing is as long as the list but the list's length.
+#[test]
+fn a_long_session_holds_no_more_than_its_bounds() {
+    for total in [12_216, 250_000] {
+        // (A window of its own, on a thread of its own)
+        std::thread::spawn(move || long_session(total))
+            .join()
+            .expect("the session");
+    }
+}
+
+fn long_session(total: usize) {
+    {
+        let mut search = Search::open("search-popular", Options::default(), false);
+        search.directory.stations.store(total, Ordering::Relaxed);
+        search.edge(|edge| edge.by_offset = true);
+        let rounds = if total > 100_000 { 1 } else { 2 };
+        for round in 0..rounds {
+            search.session_round(round);
+            search.frames_for(Duration::from_millis(30));
+            assert_eq!(search.rows(), total);
+            let (pages, logos, (wanted, busy, answered)) = search.holds();
+            assert!(pages <= 8, "{pages} pages held");
+            // The rows near the view (40 either side) at most
+            assert!(logos <= 120, "{logos} logos held");
+            assert!(wanted <= 4 && busy <= 2, "{wanted} wanted, {busy} served");
+            assert!(answered <= 8, "{answered} answered and not landed");
+        }
+        // Closed: the top pages only, and no logos
+        search.close();
+        let (pages, logos, _) = search.holds();
+        assert!(pages <= 3, "{pages} pages kept closed");
+        assert_eq!(logos, 0);
+    }
+}
+
+/// The dialog opens (its check goes out) and a list is searched at once,
+/// so the check's answer comes for a search that is no longer the one on
+/// screen. What it says of the directory still counts: the new list's
+/// pages from the disk, of the snapshot before, are asked about and
+/// replaced in place, though its first page is still fresh by max-age.
+#[test]
+fn a_late_answer_still_tells_the_new_list_the_directorys_snapshot() {
+    let mut search = Search::open("search-popular", Options::default(), false);
+    search.edge(|edge| {
+        edge.by_offset = true;
+        edge.headers = "Cache-Control: public, max-age=60".into();
+    });
+    let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
+        .expect("a cache folder");
+    let base = search.directory.base.clone();
+    let provider =
+        || RadiotropeProvider::with_base_url_and_cache(&base, cache.clone()).expect("a directory");
+    crate::browse_ui::use_directory(provider());
+    search.search("");
+    search.scroll_to_row(120);
+    search.until_row(120);
+    search.close();
+    // The app started again; the directory has a new snapshot
+    crate::browse_ui::use_directory(provider());
+    search.edge(|edge| {
+        edge.snapshot = 2;
+        edge.renamed = "-new".into();
+    });
+    search.reopen();
+    search.search("");
+    search.scroll_to_row(120);
+    search.frames_until("page 1 renewed", |ui| {
+        ui.get_search_results()
+            .row_data(120)
+            .is_some_and(|s| s.name == "Station-new 121")
+    });
+}
+
+/// A new search that comes while the list is scrolled far down asks for
+/// its own first page only: not for the pages at the place the list
+/// before was scrolled to
+#[test]
+fn a_new_list_asks_for_no_pages_where_the_old_one_was_scrolled() {
+    let mut search = Search::open_paged(false);
+    search.scroll_to_row(990);
+    search.until_row(990);
+    search.frames_for(Duration::from_millis(100));
+    let asked = search.lists_asked();
+    search
+        .ui
+        .invoke_search_typed("jazz".into(), "".into(), "".into(), "popular".into());
+    search.frames_until("the typed page", |ui| !ui.get_search_loading());
+    search.frames_for(Duration::from_millis(150));
+    assert_eq!(search.ui.get_browse_scroll(), 0.0);
+    assert_eq!(
+        search.lists_asked(),
+        asked + 1,
+        "{:?}",
+        search
+            .directory
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    );
+    assert_eq!(search.directory.asked("q=jazz&limit=20&offset=0"), 1);
 }
 
 /// A name typed that finds a few stations has them all in its short first
