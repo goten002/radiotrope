@@ -2640,6 +2640,23 @@ impl Search {
             .with(|pages| pages.held().count())
     }
 
+    /// Frames until the search threads have nothing to do, and every page
+    /// they answered is in the list
+    fn until_idle(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            self.frame();
+            if crate::browse_ui::worker_holds() == (0, 0, 0) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the search threads never came to rest"
+            );
+            self.frames_for(Duration::from_millis(5));
+        }
+    }
+
     /// Station lists asked for
     fn lists_asked(&self) -> usize {
         self.directory.asked("/v1/stations")
@@ -2799,6 +2816,9 @@ fn cached_pages_of_another_snapshot_show_and_are_replaced_in_place() {
     search.scroll_to_row(120);
     search.until_row(120);
     search.scroll_to_row(0);
+    // (Nothing of this session is still on its way: the page ahead of the
+    // view, come late, would tell the next one's list of the directory)
+    search.until_idle();
 
     // A new session; the directory has a new snapshot, its stations renamed
     crate::browse_ui::use_directory(provider());
@@ -2807,8 +2827,13 @@ fn cached_pages_of_another_snapshot_show_and_are_replaced_in_place() {
         edge.renamed = "-new".into();
     });
     let asked = search.lists_asked();
+    // (The directory's answers wait until the cached rows have been looked
+    // at: on a machine with much else to do, the answer to the question
+    // about a page can be in the list as soon as the page itself)
+    search.directory.hold("/v1/stations");
     search.search("");
     assert_eq!(search.first_name(), "Station 1", "the cached page at once");
+    search.directory.let_go("/v1/stations");
     // Asked about once (this opening), and replaced in place
     search.frames_until("the new rows", |ui| {
         ui.get_search_results()
@@ -2818,9 +2843,11 @@ fn cached_pages_of_another_snapshot_show_and_are_replaced_in_place() {
     assert_eq!(search.lists_asked(), asked + 1);
     assert_eq!(search.ui.get_browse_scroll(), 0.0, "nothing moved");
     // Page 1 from the cache is of the old snapshot: shown, then asked about
+    search.directory.hold("/v1/stations");
     search.scroll_to_row(120);
     search.until_row(120);
     assert_eq!(search.row(120).name, "Station 121", "the cached rows first");
+    search.directory.let_go("/v1/stations");
     search.frames_until("page 1 renewed", |ui| {
         ui.get_search_results()
             .row_data(120)
@@ -2915,10 +2942,33 @@ fn a_page_that_fails_says_so_and_try_again_fills_it_in() {
 /// that time is over it is asked about once (with its ETag: a 304)
 #[test]
 fn a_page_the_directory_calls_fresh_is_not_asked_about() {
+    // That time is the wall clock's, and the dialog has to be opened again
+    // and searched within it. Two seconds are plenty where the tests run
+    // alone; a machine that is slower gets a longer time, not a pass.
+    for max_age in [2, 8, 30] {
+        // (A window of its own, on a thread of its own)
+        let in_time = std::thread::spawn(move || fresh_for(Duration::from_secs(max_age)))
+            .join()
+            .expect("the session");
+        if in_time {
+            return;
+        }
+    }
+    panic!("the dialog was not opened again and searched in 30 seconds");
+}
+
+/// The test above, with pages the directory calls fresh for `max_age`.
+/// `false` when that time was over before the dialog had been opened again
+/// and searched (the machine is too slow for it): nothing is said then of
+/// what was sent.
+fn fresh_for(max_age: Duration) -> bool {
     let mut search = Search::open("search-popular", Options::default(), false);
     search.edge(|edge| {
         edge.by_offset = true;
-        edge.headers = "Cache-Control: public, max-age=2\r\nVary: accept-encoding".into();
+        edge.headers = format!(
+            "Cache-Control: public, max-age={}\r\nVary: accept-encoding",
+            max_age.as_secs()
+        );
     });
     let cache = radiotrope_app::network::ApiCache::with_dir(search.folder.join("api"))
         .expect("a cache folder");
@@ -2926,8 +2976,11 @@ fn a_page_the_directory_calls_fresh_is_not_asked_about() {
         RadiotropeProvider::with_base_url_and_cache(&search.directory.base, cache)
             .expect("a directory"),
     );
-    let since = Instant::now();
+    // The page is fresh from when its answer came: no sooner than `asked`,
+    // no later than `answered`
+    let asked_at = Instant::now();
     search.search("");
+    let answered_at = Instant::now();
     let asked = search.lists_asked();
     assert_eq!(asked, 1);
     // Opened again, and the same list searched again, within that time
@@ -2936,24 +2989,38 @@ fn a_page_the_directory_calls_fresh_is_not_asked_about() {
     search.frames_in_real_time(Duration::from_millis(200));
     search.search("");
     search.frames_in_real_time(Duration::from_millis(200));
-    if since.elapsed() < Duration::from_millis(1800) {
-        assert_eq!(search.lists_asked(), asked, "nothing sent while fresh");
+    let sent = search.lists_asked();
+    if asked_at.elapsed() + Duration::from_millis(100) >= max_age {
+        return false;
     }
-    // Past it nothing is sent by itself (an open dialog doesn't poll);
-    // the next time the list moves, the page in view is asked about: one
-    // request, a 304
-    while since.elapsed() < Duration::from_millis(2300) {
+    assert_eq!(sent, asked, "nothing sent while fresh");
+    // Past it nothing is sent by itself (an open dialog doesn't poll)
+    while answered_at.elapsed() < max_age + Duration::from_millis(300) {
         search.frames_in_real_time(Duration::from_millis(50));
     }
     assert_eq!(search.lists_asked(), asked, "no polling");
-    search.scroll_to_row(10);
-    search.until_lists_asked(asked + 1);
+    // The next time the list moves, the page in view is asked about: one
+    // request, a 304. (The list's clock here is the test window's, 16 ms
+    // a frame however long the frame took, so it may be behind the wall
+    // clock: the list is moved until its clock is past that time too.)
+    let deadline = Instant::now() + PATIENCE;
+    let mut row = 10;
+    while search.lists_asked() == asked {
+        assert!(
+            Instant::now() < deadline,
+            "the page was never asked about once its time was over"
+        );
+        row = 21 - row;
+        search.scroll_to_row(row);
+        search.frames_in_real_time(Duration::from_millis(50));
+    }
     search.frames_in_real_time(Duration::from_millis(300));
     search.scroll_to_row(14);
     search.frames_in_real_time(Duration::from_millis(100));
     assert_eq!(search.lists_asked(), asked + 1);
     assert_eq!(search.directory.not_modified.load(Ordering::Relaxed), 1);
     assert_eq!(search.first_name(), "Station 1");
+    true
 }
 
 impl Search {
