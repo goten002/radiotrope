@@ -425,6 +425,12 @@ export global Defaults {
     // the screen are greyed (960 x 720 at 150% needs more than 1280 x 720)
     out property <length> window-min-width: 640px;
     out property <length> window-min-height: 480px;
+    // The menu bar (and our own title bar's buttons, on the same row)
+    out property <length> menu-bar-height: 32px;
+    // The tallest a dialog's card can be in the smallest window: what is
+    // left under the menu bar, less DialogShell's inset above and below.
+    // Layout doesn't use it; the fit tests check every dialog against it.
+    out property <length> dialog-fit-height: window-min-height - menu-bar-height - 2 * Theme.viewport-inset;
     // Edges to grab for resizing with the app's own title bar
     out property <length> resize-border: 8px;
     // Rounded corners with the app's own title bar (Windows 11 uses its own)

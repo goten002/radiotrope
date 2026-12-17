@@ -754,6 +754,17 @@ global DialogPopupBounds {
     };
 }
 
+// How far the open dialog's content is taller than its card: 0 when it
+// fits, else what the body scrolls. Written by DialogShell as it changes;
+// the window shows it as `dialog-overflow` (0 while no dialog is open) for
+// the fit tests.
+export global DialogFit {
+    in-out property <length> overflow;
+    // The card's height: a dialog whose pages keep their height shows the
+    // same one in every state of a page
+    in-out property <length> card-height;
+}
+
 component InfoTipBubble inherits PopupCard {
     in property <PopupBounds> bounds;
     in property <InfoTipRequest> tip;
@@ -892,12 +903,21 @@ export component DialogShell inherits Rectangle {
         DialogPopupBounds.next-id = self.dialog-id;
         self.shown = true;
         DialogPopupBounds.current = root.popup-bounds;
+        DialogFit.overflow = self.overflow;
+        DialogFit.card-height = self.shown-card-height;
         if self.auto-focus {
             keys.focus();
         }
     }
 
     changed popup-bounds => { DialogPopupBounds.current = root.popup-bounds; }
+
+    // What the body scrolls; kept up to date for DialogFit as the content
+    // changes (a message that comes later) and the window is resized
+    property <length> overflow: max(0px, body.content-height - body.height);
+    changed overflow => { DialogFit.overflow = self.overflow; }
+    property <length> shown-card-height: card.height;
+    changed shown-card-height => { DialogFit.card-height = self.shown-card-height; }
 
     width: 100%;
     height: 100%;
@@ -1175,6 +1195,7 @@ export component Toggle inherits Rectangle {
     in property <bool> forced-on: false;
     // The label names the switch for screen readers without being shown
     in property <bool> show-label: true;
+    out property <bool> has-focus: focus.has-focus;
     callback toggled(bool);
     // On: a filled track in the accent (kept at 3:1 on the panel) with a
     // white knob in both themes; black only on an accent so light that

@@ -1,7 +1,7 @@
 import { Theme, Defaults } from "../defaults.slint";
 import { StyledLineEdit } from "../styled-line-edit.slint";
 import { SecondaryButton, DangerButton } from "../buttons.slint";
-import { DialogShell, Toggle, InfoTip, Dropdown, Chip, ChipVariant, SectionHeader, ButtonKeys, FocusRing } from "../components.slint";
+import { DialogShell, Toggle, Dropdown, Chip, ChipVariant, SectionHeader, ButtonKeys, FocusRing, Picker } from "../components.slint";
 import { Platform } from "@platform/wifi.slint";
 
 // A value to read and copy: the token, or a command that adds Radiotrope
@@ -11,6 +11,8 @@ export component CopyLine inherits Rectangle {
     in property <string> text;
     in property <string> placeholder;
     in property <bool> enabled: true;
+    // No clipboard (the kiosk): no Copy
+    in property <bool> can-copy: Platform.has-clipboard;
 
     property <bool> copied: false;
 
@@ -74,7 +76,7 @@ export component CopyLine inherits Rectangle {
         }
 
         // A small borderless Copy, part of the box
-        if Platform.has-clipboard: VerticalLayout {
+        if root.can-copy: VerticalLayout {
             alignment: center;
             copy := Rectangle {
                 property <bool> can-copy: root.enabled && root.text != "";
@@ -156,7 +158,267 @@ export component RowLabel inherits Text {
     vertical-alignment: center;
 }
 
-// Which AI agents may use the player: on this computer, and over the network
+// Text that keeps the height of `lines` lines whatever it says, so the
+// dialog's height doesn't change with it; longer text is cut at the end
+component FixedLines inherits Rectangle {
+    in property <string> text;
+    in property <int> lines: 2;
+    in property <color> text-color: Theme.text-secondary;
+    in property <length> text-size: Theme.font-sm;
+    // "polite", "assertive", or none
+    in property <string> live: "";
+    // The whole text fits in the lines (the tests check every help text)
+    out property <bool> fits: whole.preferred-height <= root.height + 0.5px;
+
+    // The height of the lines, measured in the font as drawn: a typed-in
+    // height would drift from it at some scale
+    property <length> line-height: measure.preferred-height;
+    height: root.line-height * root.lines;
+    horizontal-stretch: 1;
+
+    measure := Text {
+        visible: false;
+        text: "Xg";
+        font-size: root.text-size;
+    }
+    whole := Text {
+        visible: false;
+        width: root.width;
+        text: root.text;
+        font-size: root.text-size;
+        wrap: word-wrap;
+    }
+    if root.live == "": Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.text-size;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+    }
+    if root.live == "polite": Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.text-size;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+        accessible-live-region: polite;
+    }
+    if root.live == "assertive": Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.text-size;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+        accessible-live-region: assertive;
+    }
+}
+
+// A command, JSON or settings to copy, whole and readable: it wraps over
+// four lines and scrolls inside the box past that. Copy always takes all
+// of it, and so does Ctrl+C in the text with nothing selected. In place of
+// Copy the box can offer something else to do ("Turn On…").
+export component CodeBox inherits Rectangle {
+    // What the box holds, for screen readers: "Command for Claude Code"
+    in property <string> name;
+    in property <string> text;
+    // Shown when there is no text: why
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    // No clipboard (the kiosk): no Copy, the text can still be read
+    in property <bool> can-copy: true;
+    // A button in place of Copy, and what it does
+    in property <string> action-label;
+    callback action();
+    // While set, the box's button takes the focus as it is built, and says
+    // so with focus-taken
+    in property <bool> focus-button: false;
+    callback focus-taken();
+    out property <bool> button-focused: false;
+    out property <bool> copied: false;
+
+    property <bool> has-text: root.text != "";
+    property <bool> shows-copy: root.action-label == "" && root.can-copy && root.has-text;
+    property <length> line-height: measure.preferred-height;
+
+    // Four lines: Codex's settings and a token-carrying command fit whole
+    height: 4 * root.line-height + 2 * Theme.space-8;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-sm;
+    // No text: no outline, so it reads apart from text to copy
+    border-width: 1px;
+    border-color: root.enabled && root.has-text ? Theme.field-border : transparent;
+    background: Theme.elevated;
+
+    measure := Text {
+        visible: false;
+        text: "Xg";
+        font-size: Theme.font-md;
+    }
+
+    // Ctrl+C in the text with nothing selected copies all of it
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if input.has-focus && event.modifiers.control && !event.modifiers.alt
+                && (event.text == "c" || event.text == "C")
+                && input.anchor-position-byte-offset == input.cursor-position-byte-offset
+                && root.can-copy {
+                root.copy-text();
+                return accept;
+            }
+            return reject;
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space-12;
+            padding-right: Theme.space-8;
+            padding-top: Theme.space-8;
+            padding-bottom: Theme.space-8;
+            spacing: Theme.space-8;
+
+            view := Rectangle {
+                min-width: 0px;
+                horizontal-stretch: 1;
+                clip: true;
+
+                if !root.has-text: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: root.placeholder;
+                    color: root.enabled ? Theme.text-secondary : Theme.disabled-text;
+                    font-size: Theme.font-md;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-alignment: top;
+                }
+                // Read-only but selectable, so part of it can be copied too.
+                // Always there, so the focus stays when it empties; empty,
+                // it can't take the focus.
+                input := TextInput {
+                    property <length> scroll;
+
+                    y: max(view.height - self.height, min(0px, self.scroll));
+                    width: view.width;
+                    height: max(view.height, self.preferred-height);
+                    cursor-position-changed(cursor) => {
+                        if cursor.y + self.scroll < 0px {
+                            self.scroll = -cursor.y;
+                        } else if cursor.y + root.line-height + self.scroll > view.height {
+                            self.scroll = view.height - cursor.y - root.line-height;
+                        }
+                    }
+                    text: root.text;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    enabled: root.enabled && root.has-text;
+                    color: root.enabled ? Theme.text-primary : Theme.disabled-text;
+                    selection-background-color: Theme.selection-bg;
+                    selection-foreground-color: Theme.selection-fg;
+                    font-size: Theme.font-md;
+                    accessible-label: root.name;
+                    accessible-read-only: true;
+                }
+            }
+
+            if root.action-label != "" || root.shows-copy: VerticalLayout {
+                alignment: end;
+                SecondaryButton {
+                    init => {
+                        if root.focus-button {
+                            root.focus-taken();
+                            self.focus();
+                            // `changed has-focus` starts watching after this
+                            root.button-focused = true;
+                        }
+                    }
+                    changed has-focus => { root.button-focused = self.has-focus; }
+                    // As wide for "Copied" as for "Copy", so it doesn't move
+                    width: root.action-label != "" ? self.natural-width
+                        : max(copy-width.preferred-width, copied-width.preferred-width) + 2 * Theme.space-16;
+                    label: root.action-label != "" ? root.action-label
+                        : root.copied ? "Copied" : "Copy";
+                    enabled: root.enabled;
+                    clicked => {
+                        if root.action-label != "" {
+                            root.action();
+                        } else {
+                            root.copy-text();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if input.has-focus: FocusRing {
+        radius: root.border-radius;
+    }
+
+    // Said once when the text is copied; nothing when Copy comes back
+    Text {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        text: root.copied ? "Copied" : "";
+        color: transparent;
+        accessible-live-region: polite;
+    }
+    copy-width := Text {
+        visible: false;
+        text: "Copy";
+        font-size: Theme.font-base;
+        font-weight: Theme.weight-semibold;
+    }
+    copied-width := Text {
+        visible: false;
+        text: "Copied";
+        font-size: Theme.font-base;
+        font-weight: Theme.weight-semibold;
+    }
+
+    function copy-text() {
+        clipboard.select-all();
+        clipboard.copy();
+        clipboard.clear-selection();
+        root.copied = true;
+        copied-timer.running = false;
+        copied-timer.running = true;
+    }
+
+    copied-timer := Timer {
+        interval: Defaults.copied-time;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.copied = false;
+        }
+    }
+
+    // Hidden: holds the whole text for the clipboard
+    clipboard := TextInput {
+        visible: false;
+        text: root.text;
+        read-only: true;
+        single-line: false;
+    }
+}
+
+// Which AI agents may use the player. The first page sets up one app: pick
+// it, say where it runs, copy the text. The second page (Set Up…) is the
+// network server. Each page keeps its height whatever it shows: messages
+// share one slot, and a control that goes away leaves its room.
 export component AgentsDialog inherits Rectangle {
     in-out property <bool> show-dialog: false;
     in property <string> snapshot-overlay;
@@ -170,18 +432,25 @@ export component AgentsDialog inherits Rectangle {
     in property <string> port;
     // The picked address is this computer's own (loopback)
     in property <bool> listen-local: true;
-    // Token, and what the server says
+    // Token, and what the server says: "Listening on …", or why it can't
     in property <string> token;
     in property <string> status;
     in property <bool> status-error;
-    in property <string> command;
-    // Lines that add Radiotrope to the picked agent, on this computer and
-    // over the network, with a note each where the line needs one
+    // Where network agents connect, once the server listens
+    in property <string> url;
+    // The texts that add Radiotrope to the picked app, on this computer
+    // and over the network: the text, its name for screen readers ("JSON
+    // for Cursor / Grok Build"), and what to do with it
     in property <string> local-command;
-    in property <string> local-note;
-    in property <string> network-note;
-    // In place of the network line when there is none yet, or none at all
-    in property <string> network-placeholder: "Ready once there is a token";
+    in property <string> local-name;
+    in property <string> local-help;
+    in property <string> command;
+    in property <string> network-name;
+    in property <string> network-help;
+    // Why the picked app has no network text (Claude Desktop), else empty
+    in property <string> no-network;
+    // The picked app's own page about MCP, empty for none
+    in property <string> docs-url;
     in property <[string]> apps;
     in-out property <int> app;
     callback app-changed(int);
@@ -189,6 +458,11 @@ export component AgentsDialog inherits Rectangle {
     in property <[string]> auths;
     in-out property <int> auth;
     callback auth-changed(int);
+    // What this computer can do: copy (no clipboard on the kiosk) and open
+    // a page in a browser (none on the kiosk)
+    in property <bool> can-copy: Platform.has-clipboard;
+    in property <bool> can-open-links: Platform.has-browser;
+    callback open-url(string);
 
     // Fields being edited; reset from the saved values when the dialog opens
     in-out property <string> edit-port;
@@ -206,10 +480,71 @@ export component AgentsDialog inherits Rectangle {
     // New Token was pressed once: the next press replaces the token
     in-out property <bool> confirm-new-token: false;
 
+    // 0: the app's setup; 1: network access
+    in-out property <int> page: 0;
+    // Where the agent runs: 0 this computer, 1 another computer. Not
+    // saved: the dialog opens on this computer, so the token isn't on
+    // screen when it opens
+    in-out property <string> where: "here";
+    // What has the keyboard focus, for the tests: "app", "code-button"
+    // (the box's Copy or Turn On…), "network-button" (Set Up… or
+    // Change…), "toggle", or "" for something else
+    out property <string> focused-part: root.focus-app ? "app"
+        : root.focus-code-button ? "code-button"
+        : root.focus-network-button ? "network-button"
+        : root.focus-toggle ? "toggle" : "";
+
+    // The help under the box fits its two lines
+    out property <bool> help-fits: true;
+
     property <bool> network-fields: root.available && root.network-on;
     property <bool> token-on: root.auth == 1;
     // Listening on a network with no token: anyone there gets in
     property <bool> open-to-network: root.network-fields && !root.token-on && !root.listen-local;
+    property <bool> running: root.network-fields && !root.status-error && root.url != "";
+    // Where the focus goes once the first page is back: the box's button
+    // after Turn On…, else the network button
+    property <string> return-focus;
+    // The part that takes the focus as its page is built (see show-network)
+    property <string> focus-request;
+    // The focus went to a part by other means: the request is over
+    changed focused-part => {
+        if self.focused-part != "" {
+            root.focus-request = "";
+        }
+    }
+    property <bool> focus-app;
+    property <bool> focus-code-button;
+    property <bool> focus-network-button;
+    property <bool> focus-toggle;
+
+    // The network text, or why there is none (shown in the box instead)
+    property <string> there-text: !root.available || root.no-network != "" || !root.running
+        || (root.token-on && root.token == "") ? "" : root.command;
+    property <string> there-placeholder: !root.available ? "This copy of Radiotrope serves only one agent. Use the main player to connect from another computer."
+        : root.no-network != "" ? root.no-network
+        : !root.network-on ? "Network access is off. Turn it on to get this text."
+        : root.status-error ? "The server isn't running: " + root.status
+        : root.url == "" ? "Starting the server"
+        : "Ready once there is a token";
+    // The summary of network access on the first page
+    property <string> summary: !root.network-on ? "Off. Only apps on this computer can use the player."
+        : root.status-error ? root.status
+        : root.url == "" ? "Starting"
+        : root.open-to-network ? "Open to the network: no token, at " + root.url
+        : root.token-on ? "On at " + root.url + ", with a token"
+        : "On at " + root.url + ", no token";
+    // The network page's one message: what New Token is about to do, else
+    // the worst thing first
+    property <string> message: !root.network-fields ? ""
+        : root.token-on && root.confirm-new-token ? "Apps set up with the old token stop working until they get the new one."
+        : root.token-error != "" ? root.token-error
+        : root.status-error ? root.status
+        : root.listen-local ? ""
+        : root.token-on ? "Your firewall must allow TCP " + root.port + ". Use it on a network you trust."
+        : "Your firewall must allow TCP " + root.port + ".";
+    property <bool> message-error: root.network-fields
+        && ((root.token-on && root.confirm-new-token) || root.token-error != "" || root.status-error);
 
     // The snapshot tool shows the armed New Token
     changed snapshot-overlay => {
@@ -220,25 +555,71 @@ export component AgentsDialog inherits Rectangle {
 
     public function open() {
         root.confirm-new-token = false;
+        root.page = 0;
+        root.where = "here";
+        root.return-focus = "";
+        root.focus-request = "";
         root.refresh-listen();
         root.edit-port = root.port;
         root.show-dialog = true;
     }
 
-    // The port saves on Enter, when it loses focus, or here
-    function close() {
+    // To the network page; `from-box`: from the box's Turn On…. The
+    // caller hands the focus to the dialog first (shell.take-focus), so the
+    // page that goes doesn't take it along; the part named in focus-request
+    // then takes it in its own `init`, as its page is built.
+    function show-network(from-box: bool) {
+        root.return-focus = from-box ? "code-button" : "network-button";
+        // The first page goes, with no word from what had the focus
+        root.focus-app = false;
+        root.focus-code-button = false;
+        root.focus-network-button = false;
+        root.focus-request = "toggle";
+        root.page = 1;
+    }
+
+    // Back to the first page; the port saves on the way
+    function show-setup() {
+        root.save-port();
+        root.confirm-new-token = false;
+        root.focus-toggle = false;
+        root.focus-request = root.return-focus;
+        root.page = 0;
+    }
+
+    function save-port() {
         if root.edit-port != root.port {
             root.apply-port(root.edit-port);
         }
+    }
+
+    // The port saves on Enter, when it loses focus, or here
+    function close() {
+        root.save-port();
         root.confirm-new-token = false;
         root.show-dialog = false;
     }
 
     if show-dialog: shell := DialogShell {
-        title: "Agents (MCP)";
-        subtitle: "AI agents can play stations, search and manage favorites";
+        title: root.page == 1 ? "Network access" : "Agents (MCP)";
+        subtitle: root.page == 1 ? "Let agents on other computers use this player"
+            : "AI agents can play stations, search and manage favorites";
         card-width: Defaults.agents-width;
-        close-requested => { root.close(); }
+        show-back: root.page == 1;
+        // Esc and the close button leave the network page first
+        close-goes-back: root.page == 1;
+        back-requested => {
+            self.take-focus();
+            root.show-setup();
+        }
+        close-requested => {
+            if root.page == 1 {
+                self.take-focus();
+                root.show-setup();
+            } else {
+                root.close();
+            }
+        }
 
         // With None the token and its button go away, and the focus with
         // them if one had it: the dialog takes it back so Esc still works
@@ -249,107 +630,232 @@ export component AgentsDialog inherits Rectangle {
             }
         }
 
-        if !root.available: Text {
-            text: "This copy of Radiotrope serves only one agent. To connect more agents, use the main player.";
-            color: Theme.text-secondary;
-            font-size: Theme.font-md;
-            wrap: word-wrap;
-        }
-
-        // Agents on this computer need no setting: whoever runs them can
-        // use the player anyway
-        VerticalLayout {
+        // ── Page 1: set up an app ──
+        if root.page == 0: VerticalLayout {
             spacing: Theme.space-8;
-
-            SectionHeader { title: "THIS COMPUTER"; }
 
             HorizontalLayout {
                 spacing: Theme.space-8;
-                RowLabel { text: "Agent"; }
+                RowLabel { text: "App"; }
                 Dropdown {
-                    label: "Agent";
+                    label: "App";
                     popup-bounds: shell.popup-bounds;
                     show-popup: root.snapshot-overlay == "agent";
                     items: root.apps;
                     selected <=> root.app;
                     changed(index) => { root.app-changed(index); }
+                    changed has-focus => { root.focus-app = self.has-focus; }
                 }
             }
 
             HorizontalLayout {
                 spacing: Theme.space-8;
-                RowLabel { text: "Command"; }
-                CopyLine {
-                    name: "Command";
-                    text: root.local-command;
-                    enabled: root.available;
-                }
-                if root.local-note != "": VerticalLayout {
-                    alignment: center;
-                    InfoTip {
-                        popup-bounds: shell.popup-bounds;
-                        text: root.local-note;
-                        open: root.snapshot-overlay == "local-info";
+                RowLabel { text: "Agent is on"; }
+                // Two halves of the row: the field's width, less the
+                // picker's padding and the gap between them. Placed at x 0,
+                // so the row doesn't size itself from the picker.
+                where-row := Rectangle {
+                    horizontal-stretch: 1;
+                    height: where-picker.preferred-height;
+                    where-picker := Picker {
+                        x: 0;
+                        y: 0;
+                        label: "Agent is on";
+                        option-width: (where-row.width - 9px) / 2;
+                        choices: [
+                            { id: "here", label: "This computer" },
+                            { id: "there", label: "Another computer" },
+                        ];
+                        selected <=> root.where;
                     }
                 }
             }
 
-            // The sign that a pasted command worked
-            if root.available && root.connected != "": HorizontalLayout {
+            CodeBox {
+                // Its button may come a moment later (the server is still
+                // starting): the request waits for it
+                focus-button: root.focus-request == "code-button";
+                focus-taken => { root.focus-request = ""; }
+                name: root.where == "here" ? root.local-name : root.network-name;
+                text: root.where == "here" ? root.local-command : root.there-text;
+                placeholder: root.there-placeholder;
+                can-copy: root.can-copy;
+                // The network is off: the way to turn it on, right here
+                action-label: root.where == "there" && root.available && root.no-network == ""
+                    && !root.network-on ? "Turn On\u{2026}" : "";
+                action => {
+                    shell.take-focus();
+                    root.show-network(true);
+                }
+                changed button-focused => { root.focus-code-button = self.button-focused; }
+            }
+
+            // What to do with the text: two lines, whatever it says
+            FixedLines {
+                init => { root.help-fits = self.fits; }
+                changed fits => { root.help-fits = self.fits; }
+                text: root.where == "here" ? root.local-help
+                    : root.there-text != "" ? root.network-help : "";
+            }
+
+            // The sign that a pasted text worked, and the app's own help
+            HorizontalLayout {
                 spacing: Theme.space-8;
-                RowLabel { text: ""; accessible-role: none; }
+                height: Theme.control-button - Theme.space-8;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        // A copy that serves one agent shows no status
+                        visible: root.available;
+                        background: root.connected-any ? Theme.success-text : Theme.text-tertiary;
+                        accessible-role: none;
+                    }
+                }
                 Text {
                     horizontal-stretch: 1;
-                    text: root.connected;
+                    text: root.available ? root.connected : "";
                     color: Theme.text-secondary;
                     font-size: Theme.font-md;
+                    vertical-alignment: center;
                     overflow: elide;
                     accessible-live-region: polite;
+                }
+                if root.can-open-links && root.docs-url != "": Rectangle {
+                    width: help-link.preferred-width;
+
+                    accessible-role: button;
+                    accessible-label: "Open " + root.apps[root.app] + " help in the browser";
+                    accessible-description: root.docs-url;
+                    accessible-action-default => { root.open-url(root.docs-url); }
+
+                    help-link := Text {
+                        text: root.apps[root.app] + " help \u{2197}";
+                        color: Theme.accent-text;
+                        font-size: Theme.font-md;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    // Underline (Text can't underline)
+                    Rectangle {
+                        y: (parent.height + help-link.preferred-height) / 2;
+                        height: 1px;
+                        background: help-link.color;
+                        visible: link-touch.has-hover || link-keys.has-focus;
+                    }
+                    link-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-url(root.docs-url); }
+                    }
+                    link-keys := ButtonKeys {
+                        activated => { root.open-url(root.docs-url); }
+                    }
+                    if link-keys.has-focus: FocusRing {
+                        offset: 1px;
+                        radius: Theme.radius-sm;
+                    }
                 }
             }
         }
 
-        VerticalLayout {
+        // Network access: its state, and the way to its page. A copy that
+        // serves one agent only says why there is none.
+        if root.page == 0: VerticalLayout {
             spacing: Theme.space-8;
 
-            SectionHeader { title: "NETWORK"; }
+            SectionHeader { title: "NETWORK ACCESS"; }
 
-            // While on, what the server says at the right: an accent chip
-            // while it listens, a red one (the reason in the bubble) when
-            // it can't
             HorizontalLayout {
                 spacing: Theme.space-12;
+                height: Theme.control-button;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.available ? root.summary
+                        : "This copy of Radiotrope serves only one agent. To connect more agents, use the main player.";
+                    color: !root.available ? Theme.text-secondary
+                        : root.network-on && (root.status-error || root.open-to-network) ? Theme.danger-text
+                        : Theme.text-primary;
+                    font-size: Theme.font-base;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                if root.available: SecondaryButton {
+                    init => {
+                        if root.focus-request == "network-button" {
+                            root.focus-request = "";
+                            self.focus();
+                            // `changed has-focus` starts watching after this
+                            root.focus-network-button = true;
+                        }
+                    }
+                    changed has-focus => { root.focus-network-button = self.has-focus; }
+                    label: root.network-on ? "Change\u{2026}" : "Set Up\u{2026}";
+                    accessible-description: "Network access: " + root.summary;
+                    clicked => {
+                        shell.take-focus();
+                        root.show-network(false);
+                    }
+                }
+            }
+        }
+
+        // ── Page 2: network access ──
+        if root.page == 1: VerticalLayout {
+            spacing: Theme.space-8;
+
+            // While on, what the server says at the right
+            HorizontalLayout {
+                spacing: Theme.space-12;
+                height: Theme.control-button;
 
                 Toggle {
+                    init => {
+                        if root.focus-request == "toggle" {
+                            root.focus-request = "";
+                            self.focus();
+                            root.focus-toggle = true;
+                        }
+                    }
+                    changed has-focus => { root.focus-toggle = self.has-focus; }
                     label: "Allow agents over the network";
                     enabled: root.available;
                     checked <=> root.network-on;
                     toggled(on) => { root.network-toggled(on); }
                 }
-                if root.network-on && root.available && root.status != "": HorizontalLayout {
+                if root.network-fields && root.status != "": HorizontalLayout {
                     horizontal-stretch: 1;
                     alignment: end;
-                    spacing: Theme.space-6;
 
                     VerticalLayout {
                         alignment: center;
                         Chip {
                             // Said when the server starts or fails
                             accessible-role: text;
-                            accessible-label: self.text;
+                            accessible-label: root.status-error ? "Can't start" : root.status;
                             accessible-live-region: polite;
-                            text: root.status-error ? "Can't start" : root.status;
+                            text: root.status-error ? "Can't start" : "Listening";
                             variant: root.status-error ? ChipVariant.danger : ChipVariant.accent;
                             dot: !root.status-error;
                         }
                     }
-                    if root.status-error: VerticalLayout {
-                        alignment: center;
-                        InfoTip {
-                            popup-bounds: shell.popup-bounds;
-                            text: root.status;
-                        }
-                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space-8;
+                RowLabel { text: "Address"; }
+                CopyLine {
+                    name: "Address";
+                    text: root.running ? root.url : "";
+                    placeholder: !root.network-on ? "Shown when network access is on"
+                        : root.status-error ? "None: the server isn't running" : "Starting the server";
+                    enabled: root.running;
+                    can-copy: root.can-copy;
                 }
             }
 
@@ -390,10 +896,10 @@ export component AgentsDialog inherits Rectangle {
             // The token sits beside its choice; with None there is none
             HorizontalLayout {
                 spacing: Theme.space-8;
-                RowLabel { text: "Authentication"; }
+                RowLabel { text: "Sign-in"; }
                 // Wide enough for "Access token"
                 Dropdown {
-                    label: "Authentication";
+                    label: "Sign-in";
                     width: Defaults.dropdown-min-popup-width;
                     horizontal-stretch: 0;
                     popup-bounds: shell.popup-bounds;
@@ -406,24 +912,17 @@ export component AgentsDialog inherits Rectangle {
                         root.auth-changed(index);
                     }
                 }
-                // Armed: what pressing again does, in place of the token
-                if root.token-on && root.confirm-new-token: Text {
-                    horizontal-stretch: 1;
-                    text: "Agents need the new token";
-                    color: Theme.danger-text;
-                    font-size: Theme.font-md;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if root.token-on && !root.confirm-new-token: CopyLine {
+                if root.token-on: CopyLine {
                     name: "Token";
                     text: root.token;
                     placeholder: "Created when first needed";
                     enabled: root.network-fields;
+                    can-copy: root.can-copy;
                 }
-                // Under Port, so the token ends where Listen on does. Agents
+                // Under Port, so the token ends where Listen on does. Apps
                 // set up with the old token stop working, so it takes two
-                // presses, the second in red.
+                // presses, the second in red, with what it does said in
+                // the message slot below (whole, at any width).
                 if root.token-on && !root.confirm-new-token: SecondaryButton {
                     width: port-label.width + Theme.space-8 + port-edit.width;
                     label: "New Token";
@@ -445,7 +944,7 @@ export component AgentsDialog inherits Rectangle {
                 // Listening on a network with no token: said in red
                 if !root.token-on: Text {
                     horizontal-stretch: 1;
-                    text: root.listen-local ? "Only agents on this computer can connect"
+                    text: root.listen-local ? "Only apps on this computer can connect"
                         : root.open-to-network ? "Anyone on this network can control the player"
                         : "Anyone who can reach the address can use the player";
                     color: !root.network-fields ? Theme.disabled-text
@@ -456,40 +955,19 @@ export component AgentsDialog inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
-                spacing: Theme.space-8;
-                RowLabel { text: "Command"; }
-                CopyLine {
-                    name: "Command";
-                    text: root.token-on && root.token == "" ? "" : root.command;
-                    placeholder: root.network-placeholder;
-                    enabled: root.network-fields;
-                }
-                if root.network-note != "": VerticalLayout {
-                    alignment: center;
-                    InfoTip {
-                        popup-bounds: shell.popup-bounds;
-                        text: root.network-note;
-                        open: root.snapshot-overlay == "network-info";
-                    }
-                }
+            // One slot for every message, always there: what the armed New
+            // Token does, else a failed New Token, else why the server
+            // can't start, else the firewall
+            if !root.message-error: FixedLines {
+                text: root.message;
             }
-
-            if root.network-fields && root.token-error != "": Text {
-                text: root.token-error;
-                color: Theme.danger-text;
-                font-size: Theme.font-md;
-                wrap: word-wrap;
-                accessible-live-region: assertive;
-            }
-
-            // Listening beyond this computer: the port must be let through
-            if root.network-fields && !root.listen-local: Text {
-                text: "Your firewall must allow TCP " + root.port + ".";
-                color: Theme.text-secondary;
-                font-size: Theme.font-sm;
-                wrap: word-wrap;
+            if root.message-error: FixedLines {
+                text: root.message;
+                text-color: Theme.danger-text;
+                live: "assertive";
             }
         }
     }
+
+    property <bool> connected-any: root.available && root.connected != "" && root.connected != "No agent connected yet";
 }

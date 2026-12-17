@@ -828,7 +828,7 @@ component MenuPane inherits Rectangle {
 export component MenuBar inherits Rectangle {
     // Not in the window where the menus are in the system's menu bar
     // (macOS): the bar still runs the commands and knows the items' state
-    height: NativeMenu.active ? 0px : 32px;
+    height: NativeMenu.active ? 0px : Defaults.menu-bar-height;
     visible: !NativeMenu.active;
     // Transparent: drawn on the header background shared with the playback
     // panel (app.slint)

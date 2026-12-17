@@ -28,7 +28,7 @@ import { AboutDialog, AboutInfo } from "dialogs/about.slint";
 import { Updates } from "updates.slint";
 import { QuitDialog } from "dialogs/quit.slint";
 import { ReportPlaysDialog } from "dialogs/report-plays.slint";
-import { TextUtil, AgentsBubble, AgentRow, Motion, FocusMode } from "components.slint";
+import { TextUtil, AgentsBubble, AgentRow, Motion, FocusMode, DialogFit } from "components.slint";
 import { KeyboardSize } from "virtual-keyboard.slint";
 import { VizData, VizStyle, VizHint } from "visualization.slint";
 export { FavoritesFind, StreamEdit }
@@ -366,15 +366,28 @@ export component App inherits PlatformWindow {
     in-out property <string> agents-edit-port <=> agents-dialog.edit-port;
     in-out property <string> agents-status <=> agents-dialog.status;
     in-out property <bool> agents-status-error <=> agents-dialog.status-error;
+    // The texts that add Radiotrope to the picked app (see AgentsDialog)
     in-out property <string> agents-command <=> agents-dialog.command;
-    in-out property <string> agents-network-placeholder <=> agents-dialog.network-placeholder;
+    in-out property <string> agents-network-name <=> agents-dialog.network-name;
+    in-out property <string> agents-network-help <=> agents-dialog.network-help;
+    in-out property <string> agents-no-network <=> agents-dialog.no-network;
     in-out property <string> agents-local-command <=> agents-dialog.local-command;
-    in-out property <string> agents-local-note <=> agents-dialog.local-note;
-    in-out property <string> agents-network-note <=> agents-dialog.network-note;
+    in-out property <string> agents-local-name <=> agents-dialog.local-name;
+    in-out property <string> agents-local-help <=> agents-dialog.local-help;
+    in-out property <string> agents-docs-url <=> agents-dialog.docs-url;
     in-out property <[string]> agents-apps <=> agents-dialog.apps;
     in-out property <int> agents-app <=> agents-dialog.app;
-    // Where network agents connect, for the setup lines (Rust side)
-    in-out property <string> agents-url;
+    // Where network agents connect
+    in-out property <string> agents-url <=> agents-dialog.url;
+    // The dialog's page (0 the app, 1 network access) and "here" or
+    // "there" for where the agent is; the snapshot tool sets them
+    in-out property <int> agents-page <=> agents-dialog.page;
+    in-out property <string> agents-where <=> agents-dialog.where;
+    out property <string> agents-focused-part: agents-dialog.focused-part;
+    out property <bool> agents-help-fits: agents-dialog.help-fits;
+    // The snapshot tool draws the dialog as on the kiosk: no clipboard,
+    // no browser
+    in-out property <bool> snapshot-kiosk: false;
     callback agents-app-changed(int);
     in-out property <[string]> agents-auths <=> agents-dialog.auths;
     in-out property <int> agents-auth <=> agents-dialog.auth;
@@ -1024,6 +1037,9 @@ export component App inherits PlatformWindow {
 
             agents-dialog := AgentsDialog {
                 snapshot-overlay: root.snapshot-overlay;
+                can-copy: Platform.has-clipboard && !root.snapshot-kiosk;
+                can-open-links: Platform.has-browser && !root.snapshot-kiosk;
+                open-url(url) => { root.open-url(url); }
                 network-toggled(on) => { root.agents-network-toggled(on); }
                 apply-port(text) => { root.agents-apply-port(text); }
                 listen-changed(index) => { root.agents-listen-changed(index); }
@@ -1146,6 +1162,10 @@ export component App inherits PlatformWindow {
         || sleep-dialog.show-dialog || schedule-dialog.show-dialog || remote-dialog.show-dialog
         || root.pairing-shown || root.pairing-qr-shown || root.quit-shown
         || report-plays-dialog.show-dialog;
+    // How far the open dialog is taller than its card (DialogFit): what
+    // its body scrolls, 0 when it fits or no dialog is open
+    out property <length> dialog-overflow: root.dialog-open ? DialogFit.overflow : 0px;
+    out property <length> dialog-card-height: root.dialog-open ? DialogFit.card-height : 0px;
     changed dialog-open => {
         if !self.dialog-open {
             shortcuts.focus();

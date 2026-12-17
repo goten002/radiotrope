@@ -154,6 +154,9 @@ ui-snapshots = ["slint/renderer-software"]
 [dev-dependencies]
 # Signs the update tests' files with a key made for the run
 minisign = "0.10"
+# Reads back the Codex settings the Agents dialog shows (already in the
+# tree through the build tools)
+toml = "1.2"
 
 # The headless FemtoVG window of the label tests: an OpenGL context on EGL
 # with no surface (glutin is already in the tree through winit)
