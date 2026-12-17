@@ -2120,7 +2120,9 @@ fn rows_flying_past_download_no_logos_until_the_list_rests() {
         at -= 6;
         scroll_to_row(&mut search, at);
     }
-    let asked = search.directory.asked("/logo/");
+    // Of the rows now coming near: a download begun before the list flew
+    // may still be on its way to the logo host for a row far behind
+    let asked = logos_asked(&search, 0..40);
     at = 12;
     scroll_to_row(&mut search, at);
     let deadline = Instant::now() + PATIENCE;
@@ -2138,11 +2140,32 @@ fn rows_flying_past_download_no_logos_until_the_list_rests() {
         );
         search.jobs.run_next(Duration::from_millis(5));
     }
-    assert_eq!(
-        search.directory.asked("/logo/"),
-        asked,
-        "from the disk alone"
-    );
+    assert_eq!(logos_asked(&search, 0..40), asked, "from the disk alone");
+}
+
+/// A dialog closed while its list flew past holds nothing and waits for
+/// nothing: opened again, the rows it shows get their logos
+#[test]
+fn a_dialog_closed_in_a_flick_opens_with_its_logos() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    let mut at = 0;
+    while at < 120 {
+        at += 6;
+        scroll_to_row(&mut search, at);
+    }
+    let view = search.ui.get_browse_visible_count() as usize;
+    assert_eq!(logos_asked(&search, 120..120 + view), 0, "flying");
+    search.close();
+    // (The list rested while the dialog faded out: some were asked for.)
+    assert_eq!(search.logos_held(), 0);
+
+    search.reopen();
+    let first = search.ui.get_browse_visible_first() as usize;
+    assert!(first > 100, "near where it was: {first}");
+    search.logos_shown();
+    assert_eq!(logos_asked(&search, first..first + view), view, "each once");
 }
 
 /// Row logos are decoded at the tile's size on screen: 40 pixels at 1x,
