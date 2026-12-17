@@ -2297,7 +2297,20 @@ fn row_logos_come_at_the_tiles_size_and_again_for_a_new_scale() {
         search.logos_shown();
     };
     assert!(widths(&search).iter().all(|width| *width == 40));
+    // The rows near the view get their logos too, after the ones in view.
+    // All of them on disk first: one still on its way at a new scale is
+    // asked for again.
+    let near = {
+        let (first, count) = view(&search);
+        let ahead = crate::row_logos::PRELOAD_ROWS;
+        (first + count + ahead).min(search.rows()) - first.saturating_sub(ahead)
+    };
+    let stored = ImageCache::with_dir(search.folder.join("browse")).expect("the cache folder");
+    search.frames_until("the logos nearby, on disk", |_| {
+        stored.list_ids().len() >= near
+    });
     let asked = search.directory.asked("/logo/");
+    assert_eq!(asked, near, "each once");
 
     // A little larger: the same rows in view, so nothing but the scale
     // asks for the logos again

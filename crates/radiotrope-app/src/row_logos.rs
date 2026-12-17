@@ -30,7 +30,7 @@ use crate::App;
 const WORKERS: usize = 6;
 
 /// Rows beyond those on screen whose logos are loaded ahead of scrolling
-const PRELOAD_ROWS: usize = 10;
+pub(crate) const PRELOAD_ROWS: usize = 10;
 
 /// Rows beyond those on screen that keep their logo; farther ones let go
 const KEEP_ROWS: usize = 40;
