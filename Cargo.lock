@@ -6049,6 +6049,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "tower-service",
  "tray-icon",
  "widestring",

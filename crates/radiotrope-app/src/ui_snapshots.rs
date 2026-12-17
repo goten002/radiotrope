@@ -22,7 +22,7 @@ use radiotrope_app::data::settings::McpAuth;
 use radiotrope_app::text::{status, MISSING};
 
 use crate::headless::HeadlessPlatform;
-use crate::mcp::setup::{self, AgentApp};
+use crate::mcp::setup::AgentApp;
 use crate::{
     flag_image, remote_ui::qr_image, show_eq_presets, AboutInfo, AgentRow, App, BrowseStation,
     ConnectedPhone, Defaults, FavoriteStation, FilterEntry, RemoteDevice, ScheduleDraft,
@@ -147,6 +147,8 @@ impl Shot {
             "schedule" => !matches!(self.state, "" | "empty" | "remove" | "last-result"),
             // Esc first leaves an address edited in place
             "edit-favorite" => matches!(self.state, "edit-stream" | "stream-taken"),
+            // Esc first leaves the network access page
+            "agents" => agents_page(self.state).0 == 1,
             _ => false,
         };
         1 + usize::from(dropdown) + usize::from(nested)
@@ -1127,19 +1129,79 @@ const SHOTS: &[Shot] = &[
         "agents-off",
         "agents",
         "off",
-        "Local MCP setup with network access off.",
+        "Agents (MCP): set up Claude Code on this computer, network access off.",
+    ),
+    Shot::new(
+        "agents-there-off",
+        "agents",
+        "there-off",
+        "Another computer picked while network access is off: the box offers Turn On.",
     ),
     Shot::new(
         "agents-on",
         "agents",
         "on",
-        "Network MCP setup with an example access token.",
+        "Another computer: the network command with a real-length token, and a connected agent.",
     ),
     Shot::new(
         "agents-apps",
         "agents",
         "agent",
-        "Local agent application dropdown.",
+        "The list of apps.",
+    ),
+    Shot::new(
+        "agents-json",
+        "agents",
+        "json",
+        "Cursor / Grok Build: JSON to add to its settings file.",
+    ),
+    Shot::new(
+        "agents-codex-toml",
+        "agents",
+        "codex-toml",
+        "Codex over the network with a token: settings for its config.toml.",
+    ),
+    Shot::new(
+        "agents-claude-desktop",
+        "agents",
+        "claude-desktop",
+        "Claude Desktop on another computer: why it has no network text.",
+    ),
+    Shot::new(
+        "agents-status-error",
+        "agents",
+        "status-error",
+        "Network access on, but the server can't listen: said on the first page.",
+    ),
+    Shot::new(
+        "agents-standalone",
+        "agents",
+        "standalone",
+        "A player that serves one agent only (--mcp --standalone).",
+    ),
+    Shot::new(
+        "agents-kiosk",
+        "agents",
+        "kiosk",
+        "As on the kiosk: no clipboard and no browser, so no Copy and no help link.",
+    ),
+    Shot::new(
+        "agents-long",
+        "agents",
+        "long",
+        "The longest texts: VS Code's JSON with a token, an IPv6 address and a long data folder.",
+    ),
+    Shot::new(
+        "agents-network",
+        "agents",
+        "network",
+        "Network access page: listening on a network with a token.",
+    ),
+    Shot::new(
+        "agents-network-off",
+        "agents",
+        "network-off",
+        "Network access page with network access off.",
     ),
     Shot::new(
         "agents-interfaces",
@@ -1151,25 +1213,7 @@ const SHOTS: &[Shot] = &[
         "agents-auth",
         "agents",
         "auth",
-        "Network authentication dropdown.",
-    ),
-    Shot::new(
-        "agents-local-info",
-        "agents",
-        "local-info",
-        "Local connection information bubble.",
-    ),
-    Shot::new(
-        "agents-network-info",
-        "agents",
-        "network-info",
-        "Network connection information bubble.",
-    ),
-    Shot::new(
-        "agents-status-error",
-        "agents",
-        "status-error",
-        "Network access on, but the server can't listen.",
+        "Network sign-in dropdown.",
     ),
     Shot::new(
         "agents-new-token",
@@ -1181,7 +1225,25 @@ const SHOTS: &[Shot] = &[
         "agents-token-error",
         "agents",
         "token-error",
-        "A new token couldn't be made.",
+        "A new token couldn't be made: said in the message slot.",
+    ),
+    Shot::new(
+        "agents-network-status-error",
+        "agents",
+        "network-status-error",
+        "The server can't listen: the reason in the message slot.",
+    ),
+    Shot::new(
+        "agents-network-open",
+        "agents",
+        "network-open",
+        "Listening on a network with no token, in red.",
+    ),
+    Shot::new(
+        "agents-network-long",
+        "agents",
+        "network-long",
+        "Network access page with an IPv6 address and a long interface name.",
     ),
     Shot::new("remote-off", "remote", "off", "Remote Control disabled."),
     Shot::new(
@@ -1530,6 +1592,12 @@ fn stage<W: Canvas>(
     let needs_layout = matches!(shot.screen, "menu" | "view-group" | "tools-group");
     if !needs_layout {
         open_screen(&ui, shot);
+    }
+    if shot.screen == "agents" {
+        // Before the first layout, so a list on the second page opens
+        let (page, place) = agents_page(shot.state);
+        ui.set_agents_page(page);
+        ui.set_agents_where(place.into());
     }
     ui.show()?;
     let size = window.pixel_size();
@@ -1951,9 +2019,10 @@ fn seed_connections(ui: &App) {
         .rsplit_once(':')
         .map_or("8765", |(_, port)| port);
     ui.set_agents_port(port.into());
-    ui.set_agents_token("snapshot-example-token-83fb2fd9".into());
+    // As long as a real token: 64 hex characters
+    ui.set_agents_token(AGENTS_TOKEN.into());
     ui.set_agents_url(format!("http://{LAN_IP}:{port}/mcp").into());
-    show_agent_lines(ui, AgentApp::ClaudeCode);
+    show_agent_lines(ui, AgentApp::ClaudeCode, false);
 
     ui.set_remote_name("Living Room Radio".into());
     ui.set_remote_name_placeholder("Radiotrope".into());
@@ -1984,13 +2053,46 @@ fn seed_connections(ui: &App) {
     ]));
 }
 
-/// The setup lines for `app`, picked in the dialog
-fn show_agent_lines(ui: &App, app: AgentApp) {
+/// An example token, as long as a real one
+const AGENTS_TOKEN: &str = "3f9c0a7be21d48c6a5f0e9b7d2c14a86f3e0b9d7c5a2148e6f0b3d9c7a5e21b4";
+
+/// An IPv6 address, the longest kind
+const LAN_IP6: &str = "2001:db8:4a7f:91c3:5e2d:8b06:f1a9:3c47";
+
+/// The setup texts for `app`, picked in the dialog; `long`: for a player
+/// installed deep in a folder, with a data folder of its own
+fn show_agent_lines(ui: &App, app: AgentApp, long: bool) {
     let index = AgentApp::ALL.iter().position(|a| *a == app).unwrap_or(0);
     ui.set_agents_app(index as i32);
-    crate::show_agent_lines(ui);
-    // The program's own path, which differs on every machine
-    ui.set_agents_local_command(setup::local_line(app, "radiotrope", None).into());
+    // Not the program's own path, which differs on every machine
+    if long {
+        crate::show_agent_lines_for(
+            ui,
+            "/home/alexandra.konstantinidou/.local/share/applications/radiotrope/radiotrope",
+            Some(Path::new(
+                "/home/alexandra.konstantinidou/Music/Radio Players/Living Room Test Player",
+            )),
+        );
+    } else {
+        crate::show_agent_lines_for(ui, "radiotrope", None);
+    }
+}
+
+/// The page and the place an Agents shot shows: (page, "here" or "there")
+fn agents_page(state: &str) -> (i32, &'static str) {
+    match state {
+        "network"
+        | "network-off"
+        | "interface"
+        | "auth"
+        | "new-token"
+        | "token-error"
+        | "network-status-error"
+        | "network-open"
+        | "network-long" => (1, "here"),
+        "off" | "agent" | "json" | "standalone" => (0, "here"),
+        _ => (0, "there"),
+    }
 }
 
 fn seed_statistics(ui: &App) {
@@ -2397,40 +2499,7 @@ fn configure(ui: &App, shot: &Shot) {
                 ui.set_remote_phones_listening(1);
             }
         }
-        "agents" => {
-            // The agent whose note the info bubble shows
-            match shot.state {
-                "local-info" => show_agent_lines(ui, AgentApp::ClaudeDesktop),
-                "network-info" => show_agent_lines(ui, AgentApp::Codex),
-                _ => {}
-            }
-            ui.set_agents_connected(
-                if shot.state == "on" {
-                    "Connected: Claude Code"
-                } else {
-                    "No agent connected yet"
-                }
-                .into(),
-            );
-            if shot.state == "token-error" {
-                ui.set_agents_token_error("Can't make a new token: permission denied".into());
-            }
-            if !matches!(shot.state, "off" | "agent" | "local-info") {
-                ui.set_agents_network(true);
-                if shot.state == "status-error" {
-                    ui.set_agents_status(
-                        format!(
-                            "Can't listen on {LAN_IP}:{}: Address already in use (os error 98)",
-                            ui.get_agents_port()
-                        )
-                        .into(),
-                    );
-                    ui.set_agents_status_error(true);
-                } else {
-                    ui.set_agents_status(format!("Listening on {}", ui.get_agents_url()).into());
-                }
-            }
-        }
+        "agents" => configure_agents(ui, shot.state),
         "statistics" => match shot.state {
             "failed" => crate::show_health(
                 &ui.global::<crate::StatsData>(),
@@ -2485,6 +2554,66 @@ fn configure(ui: &App, shot: &Shot) {
 
 fn open_screen(ui: &App, shot: &Shot) {
     ui.invoke_snapshot_open(shot.screen.into(), shot.state.into());
+}
+
+/// The Agents dialog's state for one shot
+fn configure_agents(ui: &App, state: &str) {
+    let long = matches!(state, "long" | "network-long");
+    if long {
+        let port = ui.get_agents_port();
+        ui.set_agents_listen_options(strings([
+            "This computer only",
+            &format!("enx00e04c68a1b2 ({LAN_IP6})"),
+            "All networks",
+        ]));
+        ui.set_agents_url(format!("http://[{LAN_IP6}]:{port}/mcp").into());
+    }
+    if !matches!(
+        state,
+        "off" | "there-off" | "network-off" | "agent" | "json" | "standalone"
+    ) {
+        ui.set_agents_network(true);
+        if matches!(state, "status-error" | "network-status-error") {
+            ui.set_agents_status(
+                format!(
+                    "Can't listen on {LAN_IP}:{}: Address already in use (os error 98)",
+                    ui.get_agents_port()
+                )
+                .into(),
+            );
+            ui.set_agents_status_error(true);
+        } else {
+            ui.set_agents_status(format!("Listening on {}", ui.get_agents_url()).into());
+        }
+    }
+    if state == "network-open" {
+        ui.set_agents_auth(0);
+    }
+    if state == "token-error" {
+        ui.set_agents_token_error("Can't make a new token: permission denied".into());
+    }
+    if state == "standalone" {
+        ui.set_agents_available(false);
+    }
+    if state == "kiosk" {
+        ui.set_snapshot_kiosk(true);
+    }
+    ui.set_agents_connected(
+        if matches!(state, "on" | "kiosk" | "long") {
+            "Connected: Claude Code"
+        } else {
+            "No agent connected yet"
+        }
+        .into(),
+    );
+    let app = match state {
+        "json" => AgentApp::Cursor,
+        "codex-toml" => AgentApp::Codex,
+        "claude-desktop" => AgentApp::ClaudeDesktop,
+        "long" | "network-long" => AgentApp::VsCode,
+        _ => AgentApp::ClaudeCode,
+    };
+    show_agent_lines(ui, app, long);
 }
 
 /// Help's update rows and About's update line, with the texts the app shows
@@ -2821,3 +2950,7 @@ mod focus_ring_audit;
 #[cfg(test)]
 #[path = "search_review_test.rs"]
 mod search_review_tests;
+
+#[cfg(test)]
+#[path = "dialog_fit_test.rs"]
+mod dialog_fit_tests;

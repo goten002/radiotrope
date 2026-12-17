@@ -96,7 +96,7 @@ use window_settings::save_settings_at_exit;
 #[cfg(any(test, feature = "ui-snapshots"))]
 pub(crate) use about_ui::{author_names, license_label};
 #[cfg(any(test, feature = "ui-snapshots"))]
-pub(crate) use agents_ui::show_agent_lines;
+pub(crate) use agents_ui::show_agent_lines_for;
 #[cfg(any(test, feature = "ui-snapshots"))]
 pub(crate) use browse_ui::flag_image;
 #[cfg(any(test, feature = "ui-snapshots"))]

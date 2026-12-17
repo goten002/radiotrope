@@ -219,8 +219,17 @@ fn show_agents_network(ui: &App, status: &mcp::agents::NetworkStatus) {
     show_agent_lines(ui);
 }
 
-/// The lines that add Radiotrope to the agent picked in the dialog
+/// The texts that add Radiotrope to the app picked in the dialog
 pub(crate) fn show_agent_lines(ui: &App) {
+    show_agent_lines_for(
+        ui,
+        &mcp::setup::this_program(),
+        radiotrope_app::data::storage::data_dir_option(),
+    );
+}
+
+/// The same for the program `exe`, with `data_dir` as its data folder
+pub(crate) fn show_agent_lines_for(ui: &App, exe: &str, data_dir: Option<&std::path::Path>) {
     use mcp::setup::{self, AgentApp};
     use radiotrope_app::data::settings::McpAuth;
     let app = AgentApp::ALL
@@ -231,21 +240,36 @@ pub(crate) fn show_agent_lines(ui: &App) {
     let token = ui.get_agents_token();
     let wants_token =
         McpAuth::ALL.get(ui.get_agents_auth().max(0) as usize) == Some(&McpAuth::Token);
-    ui.set_agents_local_command(
-        setup::local_line(
-            app,
-            &setup::this_program(),
-            radiotrope_app::data::storage::data_dir_option(),
-        )
-        .into(),
-    );
-    let network = (!url.is_empty())
-        .then(|| setup::network_line(app, &url, wants_token.then_some(token.as_str())))
-        .flatten();
-    ui.set_agents_command(network.unwrap_or_default().into());
-    ui.set_agents_network_placeholder(setup::no_network_line(app).into());
-    ui.set_agents_local_note(app.local_note().into());
-    ui.set_agents_network_note(app.network_note(wants_token).into());
+    let local = setup::local_setup(app, exe, data_dir);
+    ui.set_agents_local_command(local.text.into());
+    ui.set_agents_local_name(local.kind.name(app).into());
+    ui.set_agents_local_help(local.help.into());
+    // Before the server listens there is no address: the texts are made
+    // with a stand-in, only for their kind and help, and not shown
+    let shown_url = if url.is_empty() {
+        "http://"
+    } else {
+        url.as_str()
+    };
+    let network = setup::network_setup(app, shown_url, wants_token.then_some(token.as_str()));
+    match network {
+        Some(network) => {
+            ui.set_agents_command(if url.is_empty() {
+                "".into()
+            } else {
+                network.text.into()
+            });
+            ui.set_agents_network_name(network.kind.name(app).into());
+            ui.set_agents_network_help(network.help.into());
+        }
+        None => {
+            ui.set_agents_command("".into());
+            ui.set_agents_network_name(app.label().into());
+            ui.set_agents_network_help("".into());
+        }
+    }
+    ui.set_agents_no_network(setup::no_network_text(app).unwrap_or_default().into());
+    ui.set_agents_docs_url(app.docs_url().unwrap_or_default().into());
 }
 
 /// One entry of the Agents dialog's "Listen on" list

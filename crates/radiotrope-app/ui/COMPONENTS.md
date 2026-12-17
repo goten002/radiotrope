@@ -59,6 +59,7 @@ after changing a color.
 | Token | Use for |
 | --- | --- |
 | `window-width`, `window-height`, `window-min-width`, `window-min-height` | Initial desktop size and resize constraints. |
+| `menu-bar-height`, `dialog-fit-height` | The menu bar's height, and from it the tallest card that fits the smallest window (424px). Layout doesn't use `dialog-fit-height`; the fit tests do. |
 | `resize-border`, `window-radius` | Custom window chrome and grab area. |
 | `dialog-width-compact`, `dialog-width`, `dialog-width-form`, `dialog-width-wide` | Shared dialog widths of 360, 440, 460, and 540px. |
 | `about-width`, `agents-width`, `accent-color-width`, `equalizer-width`, `recording-width`, `remote-control-width`, `schedule-width`, `sleep-timer-width`, `station-browser-width` | Dialogs with specific content-width needs. |
@@ -81,7 +82,8 @@ dialogs.
 
 | Component | Use for |
 | --- | --- |
-| `DialogShell` | Modal card with a scrollable body and fixed header and footer. Set `card-height` for a viewport-driven dialog. Page Up / Page Down scroll the body; while the shell itself has the focus (a read-only dialog), the arrows, Home and End do too. |
+| `DialogShell` | Modal card with a scrollable body and fixed header and footer. Set `card-height` for a viewport-driven dialog. Page Up / Page Down scroll the body; while the shell itself has the focus (a read-only dialog), the arrows, Home and End do too. `show-back` and `close-goes-back` make a second page (Esc and ✕ go back first). |
+| `DialogFit` | What the open dialog's body scrolls (`overflow`, 0 when it fits) and its card's height, kept up to date by `DialogShell`. The window shows them as `dialog-overflow` and `dialog-card-height` (0 with no dialog open); `src/dialog_fit_test.rs` checks every dialog shot at 640 x 480 and 800 x 480. A dialog must fit there: keep each page's height steady (one message slot of fixed height, a control that goes away leaves its room) rather than adding rows. |
 | `DialogFooter` | Destructive action on the left, then Cancel and primary on the right. Set `close-only` for information or result dialogs, or `full-width` for touch actions. |
 | `StatusPanel` | Empty, loading, error, and result states with an icon, short title, optional explanation, and one optional secondary action. The `danger` and `success` variants pick their own icon; the title is announced when it changes. |
 | `PopupCard` | A bordered, shadowed surface for menus and bubbles. Fades in when it appears. |
@@ -97,7 +99,8 @@ dialogs.
 | `IconButton`, `Icon` | A named icon-only action or a decorative glyph. |
 | `ButtonKeys`, `FocusRing`, `FocusMode` | Space/Enter handlers and visible keyboard focus for custom controls. The ring shows only while the keyboard is in use (`FocusMode.keyboard`, the web's `:focus-visible`): a key scope of your own (a popup's `FocusScope`) calls `FocusMode.key-pressed(event)` in its key handler (the UI lint checks every `PopupWindow`); Rust says when the pointer is pressed. A modifier on its own (Shift, Ctrl, Alt) does not count as a key. |
 | `Field`, `StyledLineEdit` | A label and single-line editor with an optional Clear button. The field shows an accent edge while it has the caret and the full focus ring when reached with Tab. |
-| `Toggle`, `Picker`, `PickerOption`, `MultiPickerOption`, `PickerChoice` | An on/off setting or a small set of segmented choices. `MultiPickerOption` is for options where several can be on (read as checkboxes). |
+| `Toggle`, `Picker`, `PickerOption`, `MultiPickerOption`, `PickerChoice` | An on/off setting or a small set of segmented choices. `MultiPickerOption` is for options where several can be on (read as checkboxes). Set `option-width` to half the row for two choices that fill it (Agents' "Agent is on"). |
+| `CopyLine`, `CodeBox` (dialogs/agents.slint) | A value to read and copy on one line (an address, a token), and a longer text (a command, JSON) on four wrapped lines that scroll inside the box. Both copy all of the text; `CodeBox`'s Copy keeps its width as it reads "Copied", says "Copied" once to screen readers, and can be replaced by another action (`action-label`). Ctrl+C in a `CodeBox` with nothing selected copies all of it. `can-copy: false` (no clipboard, the kiosk) leaves Copy out. |
 | `ScrollBar` | Vertical thumb, track paging, and drag handling for an existing Flickable: a quiet thumb at rest, the track once hovered. Handle keyboard scrolling in the viewport. |
 | `KeyCap`, `KeyCaps` | A keyboard key drawn as a raised cap (`keycap.slint`), and a shortcut's key combinations: "+" between keys pressed together, an optional `separator` such as "or" between alternatives. |
 | `SectionHeader`, `InfoRow`, `LinkRow`, `CreditLink` | Section labels, label/value pairs, and accessible links. A `selectable` InfoRow is a named, read-only Tab stop with a focus ring. |
