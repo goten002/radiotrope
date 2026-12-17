@@ -15,8 +15,14 @@ use crate::headless::HeadlessPlatform;
 slint::slint! {
     #[edition = "1.19"]
     import { FilterListBody, FilterEntry } from "ui/filter-dropdown.slint";
+    // The app's own font, as its window has: with none of its own the
+    // renderer asks the system for one, and a machine may have none (the
+    // FreeBSD CI image)
+    import "ui/fonts/Inter/static/Inter_18pt-Regular.ttf";
+    import "ui/fonts/Inter/static/Inter_18pt-SemiBold.ttf";
 
     export component BodyProbe inherits Window {
+        default-font-family: "Inter 18pt";
         in property <[FilterEntry]> entries;
         in-out property <string> text;
         in property <length> body-height: 500px;
