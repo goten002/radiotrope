@@ -332,12 +332,7 @@ fn logo_png() -> Vec<u8> {
     out
 }
 
-/// The directory's answer to a request: (status, JSON)
-fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
-    answer_on(origin, target, total, &Edge::default())
-}
-
-/// The same, as `edge` answers
+/// The directory's answer to a request, as `edge` answers: (status, JSON)
 fn answer_on(origin: &str, target: &str, total: usize, edge: &Edge) -> (u16, String) {
     let url = reqwest::Url::parse(&format!("http://x{target}")).expect("a request target");
     let get = |key: &str| {
