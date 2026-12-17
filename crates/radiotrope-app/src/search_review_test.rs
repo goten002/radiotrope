@@ -2141,10 +2141,27 @@ fn scroll_to_row(search: &mut Search, row: usize) {
     search.frame();
 }
 
-/// Requests for the logo of each of `rows`
+/// Requests for the logo of each of `rows`: the logo its station has,
+/// which is not numbered as the row is (row 0 shows "/logo/1.png")
 fn logos_asked(search: &Search, rows: std::ops::Range<usize>) -> usize {
-    rows.map(|row| search.directory.asked(&format!("/logo/{row}.png")))
-        .sum()
+    let results = search.ui.get_search_results();
+    rows.map(|row| {
+        let station = results.row_data(row).expect("a row of the list");
+        let path = station
+            .logo_url
+            .find("/logo/")
+            .map(|at| &station.logo_url[at..])
+            .expect("a station with a logo");
+        search.directory.asked(path)
+    })
+    .sum()
+}
+
+/// The rows the list shows now, the ones [`Search::logos_shown`] waits
+/// for. The rows near them get their logos too, in their own time.
+fn rows_in_view(search: &Search) -> std::ops::Range<usize> {
+    let first = search.ui.get_browse_visible_first().max(0) as usize;
+    first..first + search.ui.get_browse_visible_count().max(0) as usize
 }
 
 /// A flick over loaded rows downloads no logo for the rows flying past
@@ -2171,8 +2188,9 @@ fn rows_flying_past_download_no_logos_until_the_list_rests() {
         0,
         "nothing downloaded for rows flying past"
     );
-    let view = search.ui.get_browse_visible_count() as usize;
-    assert_eq!(logos_asked(&search, 150..150 + view), 0, "not yet");
+    let view = rows_in_view(&search);
+    assert!(view.contains(&150) && view.len() > 5, "{view:?}");
+    assert_eq!(logos_asked(&search, view.clone()), 0, "not yet");
 
     // At rest: the rows under the list get theirs
     let rest_frames = SEARCH_LOGO_REST.as_millis() as usize / 16 + 1;
@@ -2180,7 +2198,7 @@ fn rows_flying_past_download_no_logos_until_the_list_rests() {
         search.frame();
     }
     search.logos_shown();
-    assert_eq!(logos_asked(&search, 150..150 + view), view);
+    assert_eq!(logos_asked(&search, view.clone()), view.len());
     assert_eq!(logos_asked(&search, 60..130), 0, "and still none of these");
 
     // Back up the same way: rows 1 to 20 have their logos on disk and get
@@ -2224,17 +2242,17 @@ fn a_dialog_closed_in_a_flick_opens_with_its_logos() {
         at += 6;
         scroll_to_row(&mut search, at);
     }
-    let view = search.ui.get_browse_visible_count() as usize;
-    assert_eq!(logos_asked(&search, 120..120 + view), 0, "flying");
+    let view = rows_in_view(&search);
+    assert!(view.contains(&120) && view.len() > 5, "{view:?}");
+    assert_eq!(logos_asked(&search, view.clone()), 0, "flying");
     search.close();
     // (The list rested while the dialog faded out: some were asked for.)
     assert_eq!(search.logos_held(), 0);
 
     search.reopen();
-    let first = search.ui.get_browse_visible_first() as usize;
-    assert!(first > 100, "near where it was: {first}");
+    assert_eq!(rows_in_view(&search), view, "where it was");
     search.logos_shown();
-    assert_eq!(logos_asked(&search, first..first + view), view, "each once");
+    assert_eq!(logos_asked(&search, view.clone()), view.len(), "each once");
 }
 
 /// Row logos are decoded at the tile's size on screen: 40 pixels at 1x,
