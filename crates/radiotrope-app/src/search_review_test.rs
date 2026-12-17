@@ -2071,6 +2071,121 @@ fn an_answer_that_comes_after_closing_loads_no_logos() {
     assert_eq!(search.logos_held(), 0);
 }
 
+/// The list's first row at `row`, a frame later
+fn scroll_to_row(search: &mut Search, row: usize) {
+    search.ui.set_browse_scroll(-(row as f32 * 56.0));
+    search.frame();
+}
+
+/// Requests for the logo of each of `rows`
+fn logos_asked(search: &Search, rows: std::ops::Range<usize>) -> usize {
+    rows.map(|row| search.directory.asked(&format!("/logo/{row}.png")))
+        .sum()
+}
+
+/// A flick over loaded rows downloads no logo for the rows flying past
+/// (LOGO-OPT): those under the list come once it rests. Logos the disk
+/// has show while it flies. The test window's clock: no wall-clock timing.
+#[test]
+fn rows_flying_past_download_no_logos_until_the_list_rests() {
+    use radiotrope_app::config::ui::SEARCH_LOGO_REST;
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    let first_logos = search.directory.asked("/logo/");
+    assert!(first_logos > 0);
+
+    // A flick: 6 rows a frame (375 rows a second), from the top to row 150
+    let mut at = 0;
+    while at < 150 {
+        at += 6;
+        scroll_to_row(&mut search, at);
+    }
+    // Rows that were only on screen (or near it) while it flew
+    assert_eq!(
+        logos_asked(&search, 60..130),
+        0,
+        "nothing downloaded for rows flying past"
+    );
+    let view = search.ui.get_browse_visible_count() as usize;
+    assert_eq!(logos_asked(&search, 150..150 + view), 0, "not yet");
+
+    // At rest: the rows under the list get theirs
+    let rest_frames = SEARCH_LOGO_REST.as_millis() as usize / 16 + 1;
+    for _ in 0..rest_frames {
+        search.frame();
+    }
+    search.logos_shown();
+    assert_eq!(logos_asked(&search, 150..150 + view), view);
+    assert_eq!(logos_asked(&search, 60..130), 0, "and still none of these");
+
+    // Back up the same way: rows 1 to 20 have their logos on disk and get
+    // them while the list flies, with nothing asked of the logo host
+    while at > 24 {
+        at -= 6;
+        scroll_to_row(&mut search, at);
+    }
+    let asked = search.directory.asked("/logo/");
+    at = 12;
+    scroll_to_row(&mut search, at);
+    let deadline = Instant::now() + PATIENCE;
+    // Only the jobs the loaders send: the window's clock stands still, so
+    // the list doesn't rest meanwhile
+    while search
+        .ui
+        .get_browse_logos()
+        .row_data(at + 1)
+        .is_none_or(|logo| logo.size().width == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "waited too long for a cached logo"
+        );
+        search.jobs.run_next(Duration::from_millis(5));
+    }
+    assert_eq!(
+        search.directory.asked("/logo/"),
+        asked,
+        "from the disk alone"
+    );
+}
+
+/// Row logos are decoded at the tile's size on screen: 40 pixels at 1x,
+/// 80 at 2x. A new scale (the window on another screen) loads them again.
+#[test]
+fn row_logos_come_at_the_tiles_size_and_again_for_a_new_scale() {
+    let mut search = Search::open_default();
+    search.logos_shown();
+    let width = |search: &Search| {
+        let first = search.ui.get_browse_visible_first() as usize;
+        search
+            .ui
+            .get_browse_logos()
+            .row_data(first)
+            .map(|logo| logo.size().width)
+    };
+    assert_eq!(width(&search), Some(40));
+
+    crate::row_logos::use_scale(2.0);
+    // Any refresh: a few rows down
+    scroll_to_row(&mut search, 3);
+    assert!(search.ui.get_browse_visible_first() > 0);
+    search.frames_until("logos at 2x", |ui| {
+        let first = ui.get_browse_visible_first() as usize;
+        ui.get_browse_logos()
+            .row_data(first)
+            .is_some_and(|logo| logo.size().width == 80)
+    });
+    search.logos_shown();
+    let first = search.ui.get_browse_visible_first() as usize;
+    let count = search.ui.get_browse_visible_count() as usize;
+    let logos = search.ui.get_browse_logos();
+    for row in first..first + count {
+        let size = logos.row_data(row).map(|logo| logo.size().width);
+        assert!(matches!(size, Some(80) | None), "row {row}: {size:?}");
+    }
+}
+
 #[test]
 fn a_logo_on_its_way_when_the_dialog_closes_is_not_kept() {
     let mut search = Search::open("search-popular", Options::default(), false);

@@ -17,8 +17,25 @@ pub const UNUSED_AFTER: std::time::Duration = std::time::Duration::from_secs(90 
 /// longest ago are removed (at startup and once a day)
 pub const MAX_BYTES: u64 = 150 * 1024 * 1024;
 
-/// Size the lists show logos at (2x their 40px for HiDPI screens)
+/// Size the favorites list keeps its logos at (2x its 40px tiles, for
+/// HiDPI screens). Search rows get theirs at the exact size instead (see
+/// [`row_logo_px`]).
 pub const ROW_LOGO_SIZE: u32 = 80;
+
+/// A row's logo tile, in logical pixels
+pub const ROW_LOGO_TILE: f32 = 40.0;
+
+/// The size a row's logo is decoded at for a window's scale factor (zoom
+/// included): the tile's size in device pixels, so it is drawn without
+/// being scaled. 40 at 1x, 60 at 1.5x, 80 at 2x.
+pub fn row_logo_px(scale: f32) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    ((ROW_LOGO_TILE * scale).round() as u32).clamp(1, crate::data::cache::LOGO_MAX_SIZE)
+}
 
 /// RGBA pixels with width and height
 pub type Rgba = (Vec<u8>, u32, u32);
@@ -61,12 +78,30 @@ impl BrowseLogos {
         self.cache.trim_to_size(MAX_BYTES)
     }
 
-    /// A logo shrunk for a browser row: from the disk cache, else
-    /// downloaded, shrunk and cached. `None` when it can't be had.
-    pub fn row_logo(&self, service: &LogoService, logo_url: &str) -> Option<Rgba> {
+    /// A logo shrunk to `size` for a browser row: from the disk cache,
+    /// else downloaded, shrunk and cached. `None` when it can't be had.
+    pub fn row_logo(&self, service: &LogoService, logo_url: &str, size: u32) -> Option<Rgba> {
         let png = self.logo_png(service, logo_url)?;
+        self.decoded(logo_url, &png, size)
+    }
+
+    /// A logo shrunk to `size` for a browser row, from the disk cache only:
+    /// nothing is downloaded (the list is flying past). `None` when it
+    /// isn't cached.
+    pub fn row_logo_if_cached(&self, logo_url: &str, size: u32) -> Option<Rgba> {
+        if logo_url.is_empty() || self.failed.has_failed(logo_url) {
+            return None;
+        }
         let key = url_to_id(logo_url);
-        let logo = row_rgba(&png);
+        let png = self.cache.get(&key)?;
+        self.cache.touch(&key);
+        self.decoded(logo_url, &png, size)
+    }
+
+    /// A cached PNG decoded to `size`. One that fails to decode isn't kept.
+    fn decoded(&self, logo_url: &str, png: &[u8], size: u32) -> Option<Rgba> {
+        let key = url_to_id(logo_url);
+        let logo = row_rgba_at(png, size);
         match logo {
             Some(_) => self.failed.clear(logo_url),
             None => {
@@ -114,11 +149,17 @@ impl BrowseLogos {
     }
 }
 
-/// Decode a cached PNG to row size
+/// Decode a cached PNG to the favorites list's size, [`ROW_LOGO_SIZE`]
 pub fn row_rgba(png: &[u8]) -> Option<Rgba> {
+    row_rgba_at(png, ROW_LOGO_SIZE)
+}
+
+/// Decode a cached PNG to no larger than `size` (a smaller one keeps its
+/// size)
+pub fn row_rgba_at(png: &[u8], size: u32) -> Option<Rgba> {
     let img = decode_logo(png).ok()?;
-    let img = if img.width() > ROW_LOGO_SIZE || img.height() > ROW_LOGO_SIZE {
-        img.thumbnail(ROW_LOGO_SIZE, ROW_LOGO_SIZE)
+    let img = if img.width() > size || img.height() > size {
+        img.thumbnail(size, size)
     } else {
         img
     };
@@ -166,7 +207,7 @@ mod tests {
             .put_thumbnail(&url_to_id(url), &png(400))
             .unwrap();
 
-        let (rgba, w, h) = logos.row_logo(&service, url).unwrap();
+        let (rgba, w, h) = logos.row_logo(&service, url, ROW_LOGO_SIZE).unwrap();
         assert_eq!((w, h), (ROW_LOGO_SIZE, ROW_LOGO_SIZE));
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(logos.cached_png(url).is_some());
@@ -181,7 +222,7 @@ mod tests {
             .cache
             .put_thumbnail(&url_to_id(url), &png(32))
             .unwrap();
-        let (_, w, h) = logos.row_logo(&service, url).unwrap();
+        let (_, w, h) = logos.row_logo(&service, url, 40).unwrap();
         assert_eq!((w, h), (32, 32));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -192,7 +233,7 @@ mod tests {
         let (logos, service, dir) = temp();
         let server = serve(ok(b"<html>Not here</html>", true), Duration::ZERO);
         let url = format!("{server}/favicon.ico");
-        assert!(logos.row_logo(&service, &url).is_none());
+        assert!(logos.row_logo(&service, &url, 40).is_none());
         assert!(logos.has_failed(&url));
         assert!(logos.cached_png(&url).is_none());
         let _ = std::fs::remove_dir_all(dir);
@@ -201,10 +242,56 @@ mod tests {
     #[test]
     fn failed_logo_is_remembered_and_empty_url_skipped() {
         let (logos, service, dir) = temp();
-        assert!(logos.row_logo(&service, "").is_none());
+        assert!(logos.row_logo(&service, "", 40).is_none());
         let url = "http://logo.invalid/missing.png";
-        assert!(logos.row_logo(&service, url).is_none());
+        assert!(logos.row_logo(&service, url, 40).is_none());
         assert!(logos.has_failed(url));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn row_logos_are_decoded_at_the_tiles_device_pixel_size() {
+        assert_eq!(row_logo_px(1.0), 40);
+        assert_eq!(row_logo_px(1.5), 60);
+        assert_eq!(row_logo_px(2.0), 80);
+        // A zoom on top of the display's scale
+        assert_eq!(row_logo_px(1.15), 46);
+        assert_eq!(row_logo_px(1.25 * 1.15), 58);
+        // Nonsense from a platform: as at 1x
+        assert_eq!(row_logo_px(0.0), 40);
+        assert_eq!(row_logo_px(f32::NAN), 40);
+
+        // The disk keeps one file whatever the size: each scale decodes
+        // its own size from it
+        let (logos, service, dir) = temp();
+        let url = "http://logo.invalid/scaled.png";
+        logos
+            .cache
+            .put_thumbnail(&url_to_id(url), &png(400))
+            .unwrap();
+        for (scale, side) in [(1.0, 40), (1.5, 60), (2.0, 80)] {
+            let (rgba, w, h) = logos.row_logo(&service, url, row_logo_px(scale)).unwrap();
+            assert_eq!((w, h), (side, side), "at {scale}x");
+            assert_eq!(rgba.len(), (side * side * 4) as usize);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_logo_only_from_the_cache_never_asks_the_network() {
+        use crate::network::test_http::{ok, serve_counted};
+        let (logos, service, dir) = temp();
+        let (server, connections) = serve_counted(ok(&png(64), true), Duration::ZERO);
+        let url = format!("{server}/logo.png");
+        // Not cached: nothing, not asked for, and nothing held against it
+        assert!(logos.row_logo_if_cached(&url, 40).is_none());
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+        assert!(!logos.has_failed(&url));
+        assert!(logos.cached_png(&url).is_none());
+        // Once downloaded, the cache answers
+        assert!(logos.row_logo(&service, &url, 40).is_some());
+        let (_, w, h) = logos.row_logo_if_cached(&url, 40).unwrap();
+        assert_eq!((w, h), (40, 40));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
