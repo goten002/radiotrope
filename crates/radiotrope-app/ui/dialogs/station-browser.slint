@@ -2179,6 +2179,11 @@ export component StationBrowserDialog inherits Rectangle {
                             changed in-view => { self.most = max(self.most, self.in-view); }
                             changed first => { root.show-rows(self.first, self.count); }
                             changed count => { root.show-rows(self.first, self.count); }
+                            // Device pixels per pixel: on a window moved
+                            // to a screen of another scale the rows get
+                            // their logos again, at the size of its tiles
+                            property <float> device-scale: 1px / 1phx;
+                            changed device-scale => { root.show-rows(self.first, self.count); }
 
                             for k in rows.pool: StationRow {
                                 // Each row keeps its station while it stays on

@@ -115,6 +115,20 @@ pub mod ui {
     /// asked for
     pub const SEARCH_SETTLE: Duration = Duration::from_millis(120);
 
+    /// Rows flying past faster than this (rows a second, about 8,400 px/s)
+    /// get logos only from the disk cache: none is downloaded for a row
+    /// gone before it could come. The rest load once the list has rested
+    /// for [`SEARCH_LOGO_REST`]. Below it the logo CDN, which answers in
+    /// parallel, keeps up: a 5,000 px/s fling shows every logo (LOGO-OPT).
+    pub const SEARCH_LOGO_FAST_ROWS_PER_SEC: f32 = 150.0;
+
+    /// The list's speed for its logos is measured over at least this long
+    pub const SEARCH_LOGO_SPEED_SPAN: Duration = Duration::from_millis(50);
+
+    /// How long a list that flew past must rest before the logos of its
+    /// rows are downloaded
+    pub const SEARCH_LOGO_REST: Duration = Duration::from_millis(120);
+
     /// A page that came from a directory server behind the others (an
     /// older snapshot) is asked about again no sooner than this
     pub const SEARCH_BEHIND_RECHECK: Duration = Duration::from_secs(60);

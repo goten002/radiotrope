@@ -332,12 +332,7 @@ fn logo_png() -> Vec<u8> {
     out
 }
 
-/// The directory's answer to a request: (status, JSON)
-fn answer(origin: &str, target: &str, total: usize) -> (u16, String) {
-    answer_on(origin, target, total, &Edge::default())
-}
-
-/// The same, as `edge` answers
+/// The directory's answer to a request, as `edge` answers: (status, JSON)
 fn answer_on(origin: &str, target: &str, total: usize, edge: &Edge) -> (u16, String) {
     let url = reqwest::Url::parse(&format!("http://x{target}")).expect("a request target");
     let get = |key: &str| {
@@ -2138,6 +2133,165 @@ fn an_answer_that_comes_after_closing_loads_no_logos() {
     assert!(search.logos_held() > 0);
     search.close();
     assert_eq!(search.logos_held(), 0);
+}
+
+/// The list's first row at `row`, a frame later
+fn scroll_to_row(search: &mut Search, row: usize) {
+    search.ui.set_browse_scroll(-(row as f32 * 56.0));
+    search.frame();
+}
+
+/// Requests for the logo of each of `rows`
+fn logos_asked(search: &Search, rows: std::ops::Range<usize>) -> usize {
+    rows.map(|row| search.directory.asked(&format!("/logo/{row}.png")))
+        .sum()
+}
+
+/// A flick over loaded rows downloads no logo for the rows flying past
+/// (LOGO-OPT): those under the list come once it rests. Logos the disk
+/// has show while it flies. The test window's clock: no wall-clock timing.
+#[test]
+fn rows_flying_past_download_no_logos_until_the_list_rests() {
+    use radiotrope_app::config::ui::SEARCH_LOGO_REST;
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    let first_logos = search.directory.asked("/logo/");
+    assert!(first_logos > 0);
+
+    // A flick: 6 rows a frame (375 rows a second), from the top to row 150
+    let mut at = 0;
+    while at < 150 {
+        at += 6;
+        scroll_to_row(&mut search, at);
+    }
+    // Rows that were only on screen (or near it) while it flew
+    assert_eq!(
+        logos_asked(&search, 60..130),
+        0,
+        "nothing downloaded for rows flying past"
+    );
+    let view = search.ui.get_browse_visible_count() as usize;
+    assert_eq!(logos_asked(&search, 150..150 + view), 0, "not yet");
+
+    // At rest: the rows under the list get theirs
+    let rest_frames = SEARCH_LOGO_REST.as_millis() as usize / 16 + 1;
+    for _ in 0..rest_frames {
+        search.frame();
+    }
+    search.logos_shown();
+    assert_eq!(logos_asked(&search, 150..150 + view), view);
+    assert_eq!(logos_asked(&search, 60..130), 0, "and still none of these");
+
+    // Back up the same way: rows 1 to 20 have their logos on disk and get
+    // them while the list flies, with nothing asked of the logo host
+    while at > 24 {
+        at -= 6;
+        scroll_to_row(&mut search, at);
+    }
+    // Of the rows now coming near: a download begun before the list flew
+    // may still be on its way to the logo host for a row far behind
+    let asked = logos_asked(&search, 0..40);
+    at = 12;
+    scroll_to_row(&mut search, at);
+    let deadline = Instant::now() + PATIENCE;
+    // Only the jobs the loaders send: the window's clock stands still, so
+    // the list doesn't rest meanwhile
+    while search
+        .ui
+        .get_browse_logos()
+        .row_data(at + 1)
+        .is_none_or(|logo| logo.size().width == 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "waited too long for a cached logo"
+        );
+        search.jobs.run_next(Duration::from_millis(5));
+    }
+    assert_eq!(logos_asked(&search, 0..40), asked, "from the disk alone");
+}
+
+/// A dialog closed while its list flew past holds nothing and waits for
+/// nothing: opened again, the rows it shows get their logos
+#[test]
+fn a_dialog_closed_in_a_flick_opens_with_its_logos() {
+    let mut search = Search::open_default();
+    search.next_page();
+    search.logos_shown();
+    let mut at = 0;
+    while at < 120 {
+        at += 6;
+        scroll_to_row(&mut search, at);
+    }
+    let view = search.ui.get_browse_visible_count() as usize;
+    assert_eq!(logos_asked(&search, 120..120 + view), 0, "flying");
+    search.close();
+    // (The list rested while the dialog faded out: some were asked for.)
+    assert_eq!(search.logos_held(), 0);
+
+    search.reopen();
+    let first = search.ui.get_browse_visible_first() as usize;
+    assert!(first > 100, "near where it was: {first}");
+    search.logos_shown();
+    assert_eq!(logos_asked(&search, first..first + view), view, "each once");
+}
+
+/// Row logos are decoded at the tile's size on screen: 40 pixels at 1x,
+/// 80 at 2x. A new scale (the window on another screen) loads them again
+/// with nothing scrolled, from the disk.
+#[test]
+fn row_logos_come_at_the_tiles_size_and_again_for_a_new_scale() {
+    let mut search = Search::open_default();
+    search.logos_shown();
+    let view = |search: &Search| {
+        (
+            search.ui.get_browse_visible_first() as usize,
+            search.ui.get_browse_visible_count() as usize,
+        )
+    };
+    let widths = |search: &Search| -> Vec<u32> {
+        let (first, count) = view(search);
+        let logos = search.ui.get_browse_logos();
+        (first..first + count)
+            .filter_map(|row| logos.row_data(row))
+            .map(|logo| logo.size().width)
+            .collect()
+    };
+    let rescale = |search: &mut Search, scale: f32, side: u32| {
+        let window = search.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        // The window keeps its size in logical pixels: more to draw on
+        window.set_size(size);
+        search.pixels = SharedPixelBuffer::new(
+            (size.width * scale).ceil() as u32 + 1,
+            (size.height * scale).ceil() as u32 + 1,
+        );
+        search.frames_until("logos at the new scale", |ui| {
+            let first = ui.get_browse_visible_first() as usize;
+            ui.get_browse_logos()
+                .row_data(first)
+                .is_some_and(|logo| logo.size().width == side)
+        });
+        search.logos_shown();
+    };
+    assert!(widths(&search).iter().all(|width| *width == 40));
+    let asked = search.directory.asked("/logo/");
+
+    // A little larger: the same rows in view, so nothing but the scale
+    // asks for the logos again
+    let rows = view(&search);
+    rescale(&mut search, 1.05, 42);
+    assert_eq!(view(&search), rows, "the same rows at 1.05x");
+    assert!(widths(&search).iter().all(|width| *width == 42));
+
+    rescale(&mut search, 2.0, 80);
+    assert!(!widths(&search).is_empty());
+    assert!(widths(&search).iter().all(|width| *width == 80));
+    assert_eq!(search.directory.asked("/logo/"), asked, "from the disk");
 }
 
 #[test]
