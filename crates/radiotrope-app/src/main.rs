@@ -66,6 +66,9 @@ slint::include_modules!();
 #[cfg(test)]
 mod native_menu_test;
 
+#[cfg(test)]
+mod filter_body_test;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

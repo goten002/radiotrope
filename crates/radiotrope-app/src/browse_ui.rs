@@ -1860,7 +1860,7 @@ thread_local! {
 }
 
 /// The directory's countries or genres (`kind`: "country" or "genre") as
-/// filter entries, A to Z. Each has the name to show (the directory's own
+/// filter entries, in their lists' order (see `order_filter_entries`). Each has the name to show (the directory's own
 /// for a genre, the English one for a country code) and the code to ask
 /// the directory for (the genre's slug, the country's ISO code).
 fn filter_entries(
@@ -1893,8 +1893,22 @@ fn filter_entries(
         // One the directory can't be asked for is no use as a filter
         .filter(|e| !e.code.is_empty())
         .collect();
-    entries.sort_by_key(|e| e.name.to_lowercase());
+    order_filter_entries(kind, &mut entries);
     entries
+}
+
+/// The order of a filter's list, the same in the side panel and in the
+/// dropdowns: countries A to Z (a country is looked for by its name),
+/// genres by station count, most first, a tie A to Z (hundreds of genres
+/// have only a few stations, and would lead an A to Z list). Typed text
+/// keeps this order within each kind of match (`matching_entries`), so
+/// "po" finds Pop before Polka.
+pub(crate) fn order_filter_entries(kind: &str, entries: &mut [FilterEntry]) {
+    entries.sort_by_key(|e| e.name.to_lowercase());
+    if kind == "genre" {
+        // Stable: a tie stays A to Z
+        entries.sort_by_key(|e| std::cmp::Reverse(e.station_count));
+    }
 }
 
 /// The name a filter entry shows. The directory names its genres ("Hip
@@ -1969,14 +1983,19 @@ fn top_entries(all: &[FilterEntry]) -> Vec<FilterEntry> {
 /// False while they are not.
 pub(crate) fn show_top_filters(ui: &App) -> bool {
     let top = ALL_FILTER_ENTRIES.with_borrow(|all| {
+        let (countries, genres) = (all.get("country")?, all.get("genre")?);
         Some((
-            top_entries(all.get("country")?),
-            top_entries(all.get("genre")?),
+            top_entries(countries),
+            top_entries(genres),
+            countries.len(),
+            genres.len(),
         ))
     });
-    let Some((countries, genres)) = top else {
+    let Some((countries, genres, country_total, genre_total)) = top else {
         return false;
     };
+    ui.set_top_country_total(i32::try_from(country_total).unwrap_or(i32::MAX));
+    ui.set_top_genre_total(i32::try_from(genre_total).unwrap_or(i32::MAX));
     ui.set_top_countries(ModelRc::from(std::rc::Rc::new(VecModel::from(countries))));
     ui.set_top_genres(ModelRc::from(std::rc::Rc::new(VecModel::from(genres))));
     ui.set_top_filters_error(Default::default());
@@ -2012,7 +2031,7 @@ pub(crate) fn show_filter_entries(ui: &App) -> bool {
 
 /// The entries a typed text finds, whatever the case: names that start
 /// with it first, then names with a word that starts with it, then names
-/// that have it anywhere, each group A to Z as the list is. A country is
+/// that have it anywhere, each group in the list's order. A country is
 /// also found by its code ("gb"). Nothing typed finds everything.
 fn matching_entries(all: &[FilterEntry], text: &str) -> Vec<FilterEntry> {
     let needle = text.trim().to_lowercase();
@@ -2321,9 +2340,9 @@ mod tests {
 
         let genres = filter_entries("genre", &categories());
         let names: Vec<_> = genres.iter().map(|e| e.name.to_string()).collect();
-        assert_eq!(names, ["Ambient", "Rock"], "A to Z");
-        assert_eq!(genres[1].code, "rock", "the slug");
-        assert_eq!(genres[1].station_count, 9);
+        assert_eq!(names, ["Rock", "Ambient"], "most stations first");
+        assert_eq!(genres[0].code, "rock", "the slug");
+        assert_eq!(genres[0].station_count, 9);
 
         let countries = filter_entries("country", &categories());
         assert_eq!(countries.len(), 1);
@@ -2375,6 +2394,51 @@ mod tests {
         );
         assert_eq!(name_from_slug("hip-hop"), "Hip Hop");
         assert_eq!(name_from_slug("jazz"), "Jazz");
+    }
+
+    #[test]
+    fn genres_come_most_stations_first_also_when_typed() {
+        use radiotrope_app::providers::types::Category;
+        let genre = |slug: &str, name: &str, count: usize| {
+            Category::new(slug, name, CategoryType::Genre).with_station_count(count)
+        };
+        let genres = filter_entries(
+            "genre",
+            &[
+                genre("polka", "Polka", 10),
+                genre("pop", "Pop", 3627),
+                genre("ambient", "Ambient", 10),
+                genre("pop-rock", "Pop Rock", 50),
+                genre("k-pop", "K-Pop", 80),
+            ],
+        );
+        let names = |entries: &[FilterEntry]| -> Vec<String> {
+            entries.iter().map(|e| e.name.to_string()).collect()
+        };
+        assert_eq!(
+            names(&genres),
+            ["Pop", "K-Pop", "Pop Rock", "Ambient", "Polka"],
+            "most stations first, a tie A to Z"
+        );
+        // Each kind of match keeps that order: the names that start with
+        // "po", then the ones with a word that does
+        assert_eq!(
+            names(&matching_entries(&genres, "po")),
+            ["Pop", "Pop Rock", "Polka", "K-Pop"]
+        );
+        // Countries stay A to Z
+        let countries = filter_entries(
+            "country",
+            &[
+                Category::new("US", "United States", CategoryType::Country)
+                    .with_code(Some("US".into()))
+                    .with_station_count(6300),
+                Category::new("AT", "Austria", CategoryType::Country)
+                    .with_code(Some("AT".into()))
+                    .with_station_count(40),
+            ],
+        );
+        assert_eq!(names(&countries), ["Austria", "United States"]);
     }
 
     #[test]
