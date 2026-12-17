@@ -550,6 +550,10 @@ export component App inherits PlatformWindow {
     in-out property <[FilterEntry]> top-genres <=> browser-dialog.top-genres;
     in-out property <bool> top-filters-loading <=> browser-dialog.top-loading;
     in-out property <string> top-filters-error <=> browser-dialog.top-error;
+    // How many countries and genres the whole lists have ("More
+    // countries (119)")
+    in-out property <int> top-country-total <=> browser-dialog.country-total;
+    in-out property <int> top-genre-total <=> browser-dialog.genre-total;
     callback load-top-filters();
 
     // Equalizer proxy properties
