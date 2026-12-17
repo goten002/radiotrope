@@ -164,9 +164,8 @@ impl RowLogos {
                 .unwrap_or_else(|e| e.into_inner())
                 .busy
                 .remove(&(gen, row));
+            // On its fog when it needs one, done there off the UI thread
             let Some((rgba, w, h)) = logo else { continue };
-            // On its fog when it needs one, done here off the UI thread
-            let (rgba, w, h) = radiotrope_app::visual::with_backdrop(rgba, w, h);
             let ui = ui.clone();
             let this = self.clone();
             crate::ui_thread::post(move || {
@@ -212,7 +211,8 @@ impl RowLogos {
         let gen = self.gen.load(Ordering::Relaxed);
         let model = ui.get_browse_logos();
         let keep = keep_range(ui);
-        let size = row_logo_px(scale_factor(ui));
+        // The window's scale factor has the zoom in it
+        let size = row_logo_px(ui.window().scale_factor());
         let rescaled = self.size.swap(size, Ordering::Relaxed) != size;
         let shown = SHOWN.with(|shown| {
             let mut shown = shown.borrow_mut();
@@ -335,28 +335,6 @@ impl RowLogos {
     }
 }
 
-thread_local! {
-    /// A test's own scale factor (the test window's renderer has one size)
-    #[cfg(test)]
-    static TEST_SCALE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
-}
-
-/// The window's scale factor, zoom included
-fn scale_factor(ui: &App) -> f32 {
-    #[cfg(test)]
-    if let Some(scale) = TEST_SCALE.get() {
-        return scale;
-    }
-    ui.window().scale_factor()
-}
-
-/// Logos at `scale` from the next refresh on, as if the window had moved
-/// to a screen of that scale
-#[cfg(test)]
-pub(crate) fn use_scale(scale: f32) {
-    TEST_SCALE.set(Some(scale));
-}
-
 /// First row on screen and how many
 fn visible(ui: &App) -> (usize, usize) {
     (
@@ -439,6 +417,13 @@ mod tests {
         assert!(flight.moved(ms(64), 120));
         // The list rested: what the rest timer sees
         assert!(!flight.moved(ms(64) + SEARCH_LOGO_REST, 120));
+        // The timer a millisecond early by the list's clock (the two
+        // don't round alike), on a list that stopped right at a measure:
+        // nothing moved since, so it is at rest all the same
+        let mut early = Flight::default();
+        early.moved(ms(0), 0);
+        assert!(early.moved(ms(64), 120));
+        assert!(!early.moved(ms(64) + SEARCH_LOGO_REST - ms(1), 120));
         // The End key after a rest: a long way, but one move
         assert!(!flight.moved(ms(1000), 13_000));
         // A reset forgets the speed

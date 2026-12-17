@@ -2151,39 +2151,60 @@ fn rows_flying_past_download_no_logos_until_the_list_rests() {
 }
 
 /// Row logos are decoded at the tile's size on screen: 40 pixels at 1x,
-/// 80 at 2x. A new scale (the window on another screen) loads them again.
+/// 80 at 2x. A new scale (the window on another screen) loads them again
+/// with nothing scrolled, from the disk.
 #[test]
 fn row_logos_come_at_the_tiles_size_and_again_for_a_new_scale() {
     let mut search = Search::open_default();
     search.logos_shown();
-    let width = |search: &Search| {
-        let first = search.ui.get_browse_visible_first() as usize;
-        search
-            .ui
-            .get_browse_logos()
-            .row_data(first)
-            .map(|logo| logo.size().width)
+    let view = |search: &Search| {
+        (
+            search.ui.get_browse_visible_first() as usize,
+            search.ui.get_browse_visible_count() as usize,
+        )
     };
-    assert_eq!(width(&search), Some(40));
+    let widths = |search: &Search| -> Vec<u32> {
+        let (first, count) = view(search);
+        let logos = search.ui.get_browse_logos();
+        (first..first + count)
+            .filter_map(|row| logos.row_data(row))
+            .map(|logo| logo.size().width)
+            .collect()
+    };
+    let rescale = |search: &mut Search, scale: f32, side: u32| {
+        let window = search.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        // The window keeps its size in logical pixels: more to draw on
+        window.set_size(size);
+        search.pixels = SharedPixelBuffer::new(
+            (size.width * scale).ceil() as u32 + 1,
+            (size.height * scale).ceil() as u32 + 1,
+        );
+        search.frames_until("logos at the new scale", |ui| {
+            let first = ui.get_browse_visible_first() as usize;
+            ui.get_browse_logos()
+                .row_data(first)
+                .is_some_and(|logo| logo.size().width == side)
+        });
+        search.logos_shown();
+    };
+    assert!(widths(&search).iter().all(|width| *width == 40));
+    let asked = search.directory.asked("/logo/");
 
-    crate::row_logos::use_scale(2.0);
-    // Any refresh: a few rows down
-    scroll_to_row(&mut search, 3);
-    assert!(search.ui.get_browse_visible_first() > 0);
-    search.frames_until("logos at 2x", |ui| {
-        let first = ui.get_browse_visible_first() as usize;
-        ui.get_browse_logos()
-            .row_data(first)
-            .is_some_and(|logo| logo.size().width == 80)
-    });
-    search.logos_shown();
-    let first = search.ui.get_browse_visible_first() as usize;
-    let count = search.ui.get_browse_visible_count() as usize;
-    let logos = search.ui.get_browse_logos();
-    for row in first..first + count {
-        let size = logos.row_data(row).map(|logo| logo.size().width);
-        assert!(matches!(size, Some(80) | None), "row {row}: {size:?}");
-    }
+    // A little larger: the same rows in view, so nothing but the scale
+    // asks for the logos again
+    let rows = view(&search);
+    rescale(&mut search, 1.05, 42);
+    assert_eq!(view(&search), rows, "the same rows at 1.05x");
+    assert!(widths(&search).iter().all(|width| *width == 42));
+
+    rescale(&mut search, 2.0, 80);
+    assert!(!widths(&search).is_empty());
+    assert!(widths(&search).iter().all(|width| *width == 80));
+    assert_eq!(search.directory.asked("/logo/"), asked, "from the disk");
 }
 
 #[test]

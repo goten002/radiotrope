@@ -78,8 +78,9 @@ impl BrowseLogos {
         self.cache.trim_to_size(MAX_BYTES)
     }
 
-    /// A logo shrunk to `size` for a browser row: from the disk cache,
-    /// else downloaded, shrunk and cached. `None` when it can't be had.
+    /// A logo shrunk to `size` for a browser row, on its fog when it needs
+    /// one ([`row_rgba_shown`]): from the disk cache, else downloaded,
+    /// shrunk and cached. `None` when it can't be had.
     pub fn row_logo(&self, service: &LogoService, logo_url: &str, size: u32) -> Option<Rgba> {
         let png = self.logo_png(service, logo_url)?;
         self.decoded(logo_url, &png, size)
@@ -98,10 +99,11 @@ impl BrowseLogos {
         self.decoded(logo_url, &png, size)
     }
 
-    /// A cached PNG decoded to `size`. One that fails to decode isn't kept.
+    /// A cached PNG decoded to `size`, as a row shows it. One that fails
+    /// to decode isn't kept.
     fn decoded(&self, logo_url: &str, png: &[u8], size: u32) -> Option<Rgba> {
         let key = url_to_id(logo_url);
-        let logo = row_rgba_at(png, size);
+        let logo = row_rgba_shown(png, size);
         match logo {
             Some(_) => self.failed.clear(logo_url),
             None => {
@@ -157,15 +159,44 @@ pub fn row_rgba(png: &[u8]) -> Option<Rgba> {
 /// Decode a cached PNG to no larger than `size` (a smaller one keeps its
 /// size)
 pub fn row_rgba_at(png: &[u8], size: u32) -> Option<Rgba> {
-    let img = decode_logo(png).ok()?;
-    let img = if img.width() > size || img.height() > size {
-        img.thumbnail(size, size)
-    } else {
-        img
-    };
-    let rgba = img.to_rgba8();
+    let rgba = fit(&decode_logo(png).ok()?, size);
     let (w, h) = rgba.dimensions();
     Some((rgba.into_raw(), w, h))
+}
+
+/// Decode a cached PNG as a Search row shows it: no larger than `size`,
+/// and on its fog when it needs one
+/// ([`with_backdrop`](crate::visual::with_backdrop)). Whether it needs one
+/// is judged on its [`ROW_LOGO_SIZE`] copy whatever `size` is, as in the
+/// favorites list and the header: a smaller copy has more outline for its
+/// area and would be judged differently, so a logo could get a fog on a
+/// 1x screen and none on a 2x one.
+pub fn row_rgba_shown(png: &[u8], size: u32) -> Option<Rgba> {
+    let img = decode_logo(png).ok()?;
+    let shown = fit(&img, size);
+    let (w, h) = shown.dimensions();
+    // No second copy when this one is the judged size, or the logo has
+    // nothing see-through (no fog then, whatever the size)
+    if size == ROW_LOGO_SIZE || !img.color().has_alpha() {
+        return Some(crate::visual::with_backdrop(shown.into_raw(), w, h));
+    }
+    let judge = fit(&img, ROW_LOGO_SIZE);
+    Some(crate::visual::with_backdrop_judged_on(
+        judge.as_raw(),
+        judge.width(),
+        shown.into_raw(),
+        w,
+        h,
+    ))
+}
+
+/// `img` as pixels, shrunk to fit `size` when it is larger
+fn fit(img: &image::DynamicImage, size: u32) -> image::RgbaImage {
+    if img.width() > size || img.height() > size {
+        img.thumbnail(size, size).to_rgba8()
+    } else {
+        img.to_rgba8()
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +306,44 @@ mod tests {
             assert_eq!(rgba.len(), (side * side * 4) as usize);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A see-through logo: a big red mark and a black block beside it,
+    /// which the dark tile hides
+    fn marked_png() -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(256, 256, |x, y| {
+            if (8..208).contains(&x) && (8..184).contains(&y) {
+                image::Rgba([220, 30, 30, 255])
+            } else if (192..252).contains(&x) && (192..252).contains(&y) {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_row_logo_gets_the_same_fog_at_every_scale() {
+        let png = marked_png();
+        // The block's outline is too small a share of the logo at the
+        // favorites list's size for a fog, but not at 40 or 60 pixels:
+        // judged at its own size, the row would get one at 1x and 1.5x
+        let fogged = |size: u32| {
+            let (rgba, w, h) = row_rgba_at(&png, size).unwrap();
+            crate::visual::logo_backdrops(&rgba[..(w * h * 4) as usize], w as usize) != (None, None)
+        };
+        assert!(!fogged(ROW_LOGO_SIZE));
+        assert!(fogged(40) && fogged(60), "the logo tells the sizes apart");
+        // As shown: no fog at any scale (a fog leaves nothing see-through)
+        for size in [40, 46, 60, ROW_LOGO_SIZE, 120] {
+            let (rgba, w, h) = row_rgba_shown(&png, size).unwrap();
+            assert_eq!((w, h), (size, size));
+            assert_eq!(rgba[3], 0, "no fog at {size} px");
+        }
     }
 
     #[test]
