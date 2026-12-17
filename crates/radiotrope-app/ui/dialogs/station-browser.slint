@@ -405,7 +405,13 @@ component FilterChip inherits Rectangle {
     }
 
     height: Theme.control-pill;
-    width: chip-row.preferred-width;
+    // As wide as its text; with two very long names in the narrowest wide
+    // window it gives way (the name is cut with …) before the count and
+    // the order are pushed past the card
+    min-width: min(96px, chip-row.preferred-width);
+    preferred-width: chip-row.preferred-width;
+    max-width: chip-row.preferred-width;
+    horizontal-stretch: 0;
     border-radius: self.height / 2;
     background: Theme.accent-tint;
     border-width: 1px;
@@ -434,6 +440,9 @@ component FilterChip inherits Rectangle {
             color: Theme.text-primary;
             font-size: Theme.font-base;
             vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0;
+            overflow: elide;
             // The ✕ says it with the name
             accessible-role: none;
         }
@@ -1654,10 +1663,13 @@ export component StationBrowserDialog inherits Rectangle {
                     property <int> focus-request: root.focus-clear-all-request;
                     changed focus-request => { self.focus(); }
                     clicked => {
-                        // It goes away with the filters: the search field
-                        // takes the focus first, so Esc still closes the
-                        // dialog
-                        search-input.focus-input();
+                        // It goes away with the filters: if it has the
+                        // focus, the search field takes it first, so Esc
+                        // still closes the dialog. A click leaves the
+                        // focus where it is (an open section's find box).
+                        if self.has-focus {
+                            search-input.focus-input();
+                        }
                         root.reset-filters();
                     }
                 }
@@ -1688,6 +1700,12 @@ export component StationBrowserDialog inherits Rectangle {
                     option-width: 84px;
                     choices: root.sort-choices;
                     selected: root.sort-shown-code;
+                    // A click sets `selected` itself, which ends the
+                    // binding above: from then on this keeps it on the
+                    // order shown (Most played falls back to Best match
+                    // when the name is cleared)
+                    property <string> shown: root.sort-shown-code;
+                    changed shown => { self.selected = self.shown; }
                     changed(order) => { root.pick-order(order); }
                 }
             }
@@ -1766,9 +1784,12 @@ export component StationBrowserDialog inherits Rectangle {
                             toggled => {
                                 if root.open-section == "country" {
                                     // The list goes away, maybe with the
-                                    // focus: the head takes it, as a
-                                    // button pressed does
-                                    self.focus-header();
+                                    // focus: the head takes it. Not from
+                                    // the search field or the results,
+                                    // which stay: typing there goes on.
+                                    if !search-input.has-focus && !root.list-focused {
+                                        self.focus-header();
+                                    }
                                     root.close-section();
                                 } else {
                                     root.show-section("country");
@@ -1874,7 +1895,9 @@ export component StationBrowserDialog inherits Rectangle {
                             open: root.open-section == "genre";
                             toggled => {
                                 if root.open-section == "genre" {
-                                    self.focus-header();
+                                    if !search-input.has-focus && !root.list-focused {
+                                        self.focus-header();
+                                    }
                                     root.close-section();
                                 } else {
                                     root.show-section("genre");

@@ -740,7 +740,13 @@ const SHOTS: &[Shot] = &[
         "search-more-country-h480",
         "search",
         "more-country-list",
-        "1100 x 480 with Country open: the panel doesn't scroll, the list does (about six rows).",
+        "1100 x 480 with Country open: the panel doesn't scroll, the list does (four to five rows).",
+    ),
+    Shot::new(
+        "search-long-filters-w1100",
+        "search",
+        "long-filters",
+        "1100 x 720 with the longest filter names and the longest count: both chips, Clear All, the count and the order fit in the row over the results.",
     ),
     Shot::new(
         "search-streams",

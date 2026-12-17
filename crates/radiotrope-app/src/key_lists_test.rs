@@ -1109,3 +1109,95 @@ fn down_from_the_search_field_goes_into_the_results_in_a_wide_window() {
         .expect("a second result");
     assert_eq!(played.borrow()[0], second.name.as_str());
 }
+
+/// The order's picker shows the order in force also after a click in it:
+/// Most played falls back to Best match when the name is cleared, so Best
+/// match there is the one in force and a click on it asks for nothing.
+#[test]
+fn most_played_in_the_picker_falls_back_when_the_name_is_cleared() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    let searched = all_searches(&ui);
+    let orders = Rc::new(RefCell::new(Vec::<String>::new()));
+    ui.on_search_order_changed({
+        let orders = orders.clone();
+        move |order| orders.borrow_mut().push(order.to_string())
+    });
+    let click = |x: f32, y: f32| {
+        let button = slint::platform::PointerEventButton::Left;
+        let position = slint::LogicalPosition::new(x, y);
+        let window = ui.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(&time);
+    };
+    // The picker ends the row over the results (the card is 1080 px wide,
+    // 20 px inside it; each order is 84 px): down that row's end until a
+    // click lands on Most played
+    let (best_match, a_to_z, most_played) = (904.0, 990.0, 1076.0);
+    let mut y = 120.0;
+    while orders.borrow().is_empty() {
+        assert!(y < 260.0, "the picker is under the search field");
+        click(most_played, y);
+        y += 4.0;
+    }
+    let y = y - 4.0 + 6.0;
+    assert_eq!(*orders.borrow(), ["most-played"]);
+    let searches = searched.borrow().len();
+    // The name goes: Best match is the order in force, and shown so
+    ui.set_browse_query("".into());
+    settle(&time);
+    click(best_match, y);
+    assert_eq!(*orders.borrow(), ["most-played"], "Best match is in force");
+    assert_eq!(searched.borrow().len(), searches);
+    // Most played is greyed
+    click(most_played, y);
+    assert_eq!(orders.borrow().len(), 1);
+    // A to Z is still one click
+    click(a_to_z, y);
+    assert_eq!(*orders.borrow(), ["most-played", "name"]);
+    assert_eq!(searched.borrow().len(), searches + 1);
+}
+
+/// In the rows of an open section a digit goes to the find box as a
+/// letter does ("80s")
+#[test]
+fn a_digit_in_an_open_sections_rows_goes_to_the_find_box() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    // From the search field: its ✕, Search, the three orders, the Country
+    // head: Enter opens it; Down goes into the rows
+    press_times(&ui, &time, Key::Tab, 6);
+    press(&ui, Key::Return);
+    settle(&time);
+    press(&ui, Key::DownArrow);
+    settle(&time);
+    type_text(&ui, &time, "8");
+    assert_eq!(ui.get_filter_entries_text(), "8");
+    // The find box has the caret now
+    type_text(&ui, &time, "0s");
+    assert_eq!(ui.get_filter_entries_text(), "80s");
+}
+
+/// A click on the head of an open section closes it and leaves the caret
+/// in the search field, if it was there: the name can be typed on
+#[test]
+fn a_section_closed_by_a_click_leaves_the_caret_in_the_search_field() {
+    let (ui, time) = open_sized("search-results", 1200.0, 800.0, false);
+    let button = slint::platform::PointerEventButton::Left;
+    let head = country_head_y(&ui, &time);
+    click_at(&ui, &time, button, head);
+    assert_eq!(ui.get_filter_kind(), "country");
+    type_text(&ui, &time, "fr");
+    assert_eq!(ui.get_filter_entries_text(), "fr");
+    // Back from the find box: the head, the three orders, Search, the
+    // field's ✕, the field
+    press_times(&ui, &time, Key::Backtab, 7);
+    // (the name is selected when Tab brings the caret: the text typed
+    // replaces it)
+    type_text(&ui, &time, "x");
+    assert_eq!(ui.get_browse_query(), "x");
+    click_at(&ui, &time, button, head);
+    assert_eq!(ui.get_filter_entries_text(), "", "the section closed");
+    type_text(&ui, &time, "y");
+    assert_eq!(ui.get_browse_query(), "xy");
+}

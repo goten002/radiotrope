@@ -171,7 +171,8 @@ export component FilterListBody inherits FocusScope {
     // A pick leaves the list open (the side panel): after Enter picks, the
     // text stays, selected, so the next text typed replaces it
     in property <bool> stays-open: false;
-    // A letter typed in the rows goes to the text box (type-to-find)
+    // A letter or a digit typed in the rows goes to the text box
+    // (type-to-find)
     in property <bool> type-to-find: false;
     // Finger-sized: a tap on the text box asks for the on-screen keyboard
     in property <bool> touch: false;
@@ -418,10 +419,14 @@ export component FilterListBody inherits FocusScope {
                         activated(row) => { root.pick-row(row); }
                         left-at-top => { filter-input.focus-input(); }
                         key(event) => {
-                            // A letter goes to the text box, typed there
-                            if root.type-to-find && !event.modifiers.control && !event.modifiers.alt
-                                && !event.modifiers.meta && event.text != ""
-                                && event.text.to-lowercase() != event.text.to-uppercase() {
+                            if !root.type-to-find || event.modifiers.control || event.modifiers.alt
+                                || event.modifiers.meta {
+                                return reject;
+                            }
+                            // A letter or a digit ("80s") goes to the text
+                            // box, typed there
+                            if event.text != "" && (event.text.to-lowercase() != event.text.to-uppercase()
+                                || event.text.is-float()) {
                                 root.filter-text += event.text;
                                 root.filter-entries(root.filter-text);
                                 filter-input.focus-input();
