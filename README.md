@@ -541,9 +541,12 @@ same music whichever agent asks. Closing an agent leaves the music playing.
 
 ### Set it up
 
-The quickest way is **Tools > Connections > Agents (MCP)**: pick your agent (Claude Code,
-Claude Desktop, Codex CLI, Gemini CLI, VS Code or Cursor) and copy the line or
-JSON it shows. By hand, the configuration is:
+The quickest way is **Tools > Connections > Agents (MCP)**: pick your app
+(Claude Code, VS Code / Copilot, Codex, Cursor / Grok Build, Claude Desktop,
+JetBrains, opencode, Antigravity, Zed, or Other for any app that reads an
+`mcpServers` file), say whether the agent is on this computer or another one,
+and copy the command, JSON or settings it shows. A line under it says where
+that goes, and a link opens the app's own help. By hand, the configuration is:
 
 ```json
 {
@@ -560,6 +563,23 @@ JSON it shows. By hand, the configuration is:
 |---------|--------------|
 | `radiotrope --mcp` | Connects the agent to the running player, starting it first if needed |
 | `radiotrope --mcp --standalone` | Gives the agent a separate player of its own |
+
+Things the dialog has no room for:
+
+- **Adding again.** Claude Code refuses a name it already has. Before
+  pasting a new line (say after **New Token**), remove the old entry with
+  `claude mcp remove radiotrope` (add `--scope user` or `--scope local` for
+  the one you mean). Lines from earlier versions added the player for one
+  project only, and that entry wins over the new one in that project.
+- **VS Code.** The JSON goes into `~/.copilot/mcp-config.json`, which VS Code
+  and Copilot CLI share. In a remote session (WSL, SSH, a Dev Container) it is
+  read on the machine the session runs on. An entry made by an earlier
+  version with `code --add-mcp` keeps working until VS Code drops that file.
+- **Codex.** With a token, the dialog shows settings for
+  `~/.codex/config.toml` instead of a command (Codex's command can only take a
+  token from an environment variable, which the ChatGPT desktop app may not
+  see). If `[mcp_servers.radiotrope]` is already in the file, replace it: two
+  tables of one name make the whole file unreadable for Codex.
 
 Then ask things like *"play BBC Radio 1"*, *"find jazz stations from France"*,
 *"record this for an hour"* or *"wake me at 7 with my first favorite"*. A robot
@@ -615,17 +635,17 @@ OUT_DIR` checks it in headless Chromium and takes pictures of it.
 ### Agents on other computers
 
 Network access (MCP Streamable HTTP) is off until you turn it on in
-**Tools > Connections > Agents (MCP)**. There you choose:
+**Tools > Connections > Agents (MCP) > Set Up…**. There you choose:
 
 - **Listen on**: this computer only (`127.0.0.1`, the default), one network
   interface, or all networks. Port 8765 by default. A chosen interface keeps
   working when its address changes.
-- **Authentication**: None, or a **Token** that every request must send as
-  `Authorization: Bearer <token>`. The dialog shows a ready line for the agent
-  you picked, for example:
+- **Sign-in**: None, or a **Token** that every request must send as
+  `Authorization: Bearer <token>`. With **Agent is on: Another computer**,
+  the dialog shows a ready text for the app you picked, for example:
 
   ```bash
-  claude mcp add --transport http radiotrope http://192.168.1.20:8765/mcp \
+  claude mcp add --scope user --transport http radiotrope http://192.168.1.20:8765/mcp \
     --header "Authorization: Bearer <token>"
   ```
 
