@@ -30,7 +30,7 @@ use crate::App;
 const WORKERS: usize = 6;
 
 /// Rows beyond those on screen whose logos are loaded ahead of scrolling
-const PRELOAD_ROWS: usize = 10;
+pub(crate) const PRELOAD_ROWS: usize = 10;
 
 /// Rows beyond those on screen that keep their logo; farther ones let go
 const KEEP_ROWS: usize = 40;
@@ -151,19 +151,27 @@ impl RowLogos {
                     q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let logo = (self.gen.load(Ordering::Relaxed) == gen)
-                .then(|| {
-                    if self.flying.load(Ordering::Relaxed) {
-                        self.logos.row_logo_if_cached(&url, size)
-                    } else {
-                        self.logos.row_logo(&self.service, &url, size)
-                    }
-                })
-                .flatten();
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .busy
-                .remove(&(gen, row));
+            let logo = loop {
+                let current = self.gen.load(Ordering::Relaxed) == gen;
+                let flying = self.flying.load(Ordering::Relaxed);
+                let logo = match (current, flying) {
+                    (false, _) => None,
+                    (true, true) => self.logos.row_logo_if_cached(&url, size),
+                    (true, false) => self.logos.row_logo(&self.service, &url, size),
+                };
+                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                // The list came to rest while the disk was looked at: the
+                // refresh at rest may have passed this row by as one being
+                // loaded, so it is loaded here, download and all. (That
+                // refresh says the list rests before it takes this lock:
+                // if it still flies here, the next refresh takes the row.)
+                let rested = current && flying && !self.flying.load(Ordering::Relaxed);
+                if logo.is_none() && rested {
+                    continue;
+                }
+                q.busy.remove(&(gen, row));
+                break logo;
+            };
             // On its fog when it needs one, done there off the UI thread
             let Some((rgba, w, h)) = logo else { continue };
             let ui = ui.clone();
