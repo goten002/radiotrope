@@ -1192,12 +1192,18 @@ fn a_section_closed_by_a_click_leaves_the_caret_in_the_search_field() {
     // Back from the find box: the head, the three orders, Search, the
     // field's ✕, the field
     press_times(&ui, &time, Key::Backtab, 7);
-    // (the name is selected when Tab brings the caret: the text typed
-    // replaces it)
+    // (the name is selected when Tab brings the caret, and the text typed
+    // replaces it; on a Mac Slint leaves it unselected, with the caret at
+    // its end, and the text typed follows it)
+    let name = if cfg!(target_vendor = "apple") {
+        ui.get_browse_query().to_string()
+    } else {
+        String::new()
+    };
     type_text(&ui, &time, "x");
-    assert_eq!(ui.get_browse_query(), "x");
+    assert_eq!(ui.get_browse_query(), format!("{name}x"));
     click_at(&ui, &time, button, head);
     assert_eq!(ui.get_filter_entries_text(), "", "the section closed");
     type_text(&ui, &time, "y");
-    assert_eq!(ui.get_browse_query(), "xy");
+    assert_eq!(ui.get_browse_query(), format!("{name}xy"));
 }
