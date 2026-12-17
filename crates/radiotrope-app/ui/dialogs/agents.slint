@@ -238,8 +238,10 @@ export component CodeBox inherits Rectangle {
     // A button in place of Copy, and what it does
     in property <string> action-label;
     callback action();
-    // Give the box's button the focus as soon as it is there
-    in-out property <bool> focus-button: false;
+    // While set, the box's button takes the focus as it is built, and says
+    // so with focus-taken
+    in property <bool> focus-button: false;
+    callback focus-taken();
     out property <bool> button-focused: false;
     out property <bool> copied: false;
 
@@ -332,11 +334,12 @@ export component CodeBox inherits Rectangle {
             if root.action-label != "" || root.shows-copy: VerticalLayout {
                 alignment: end;
                 SecondaryButton {
-                    property <bool> wanted: root.focus-button;
-                    changed wanted => {
-                        if self.wanted {
-                            root.focus-button = false;
+                    init => {
+                        if root.focus-button {
+                            root.focus-taken();
                             self.focus();
+                            // `changed has-focus` starts watching after this
+                            root.button-focused = true;
                         }
                     }
                     changed has-focus => { root.button-focused = self.has-focus; }
@@ -502,9 +505,14 @@ export component AgentsDialog inherits Rectangle {
     // Where the focus goes once the first page is back: the box's button
     // after Turn On…, else the network button
     property <string> return-focus;
-    // What to focus next (see move-focus), and what the parts watch for
-    property <string> wanted-focus;
+    // The part that takes the focus as its page is built (see show-network)
     property <string> focus-request;
+    // The focus went to a part by other means: the request is over
+    changed focused-part => {
+        if self.focused-part != "" {
+            root.focus-request = "";
+        }
+    }
     property <bool> focus-app;
     property <bool> focus-code-button;
     property <bool> focus-network-button;
@@ -521,19 +529,22 @@ export component AgentsDialog inherits Rectangle {
         : "Ready once there is a token";
     // The summary of network access on the first page
     property <string> summary: !root.network-on ? "Off. Only apps on this computer can use the player."
-        : root.status-error ? "Can't start: " + root.status
+        : root.status-error ? root.status
         : root.url == "" ? "Starting"
         : root.open-to-network ? "Open to the network: no token, at " + root.url
         : root.token-on ? "On at " + root.url + ", with a token"
         : "On at " + root.url + ", no token";
-    // The network page's one message: the worst thing first
+    // The network page's one message: what New Token is about to do, else
+    // the worst thing first
     property <string> message: !root.network-fields ? ""
+        : root.token-on && root.confirm-new-token ? "Apps set up with the old token stop working until they get the new one."
         : root.token-error != "" ? root.token-error
         : root.status-error ? root.status
         : root.listen-local ? ""
         : root.token-on ? "Your firewall must allow TCP " + root.port + ". Use it on a network you trust."
         : "Your firewall must allow TCP " + root.port + ".";
-    property <bool> message-error: root.network-fields && (root.token-error != "" || root.status-error);
+    property <bool> message-error: root.network-fields
+        && ((root.token-on && root.confirm-new-token) || root.token-error != "" || root.status-error);
 
     // The snapshot tool shows the armed New Token
     changed snapshot-overlay => {
@@ -553,15 +564,18 @@ export component AgentsDialog inherits Rectangle {
         root.show-dialog = true;
     }
 
-    // To the network page; `from-box`: from the box's Turn On…
+    // To the network page; `from-box`: from the box's Turn On…. The
+    // caller hands the focus to the dialog first (shell.take-focus), so the
+    // page that goes doesn't take it along; the part named in focus-request
+    // then takes it in its own `init`, as its page is built.
     function show-network(from-box: bool) {
         root.return-focus = from-box ? "code-button" : "network-button";
         // The first page goes, with no word from what had the focus
         root.focus-app = false;
         root.focus-code-button = false;
         root.focus-network-button = false;
+        root.focus-request = "toggle";
         root.page = 1;
-        root.move-focus("toggle");
     }
 
     // Back to the first page; the port saves on the way
@@ -569,26 +583,8 @@ export component AgentsDialog inherits Rectangle {
         root.save-port();
         root.confirm-new-token = false;
         root.focus-toggle = false;
+        root.focus-request = root.return-focus;
         root.page = 0;
-        root.move-focus(root.return-focus);
-    }
-
-    // Focus `part` once its page is built: the page that goes takes the
-    // focus with it, so this waits a moment
-    function move-focus(part: string) {
-        root.focus-request = "";
-        root.wanted-focus = part;
-        focus-timer.running = false;
-        focus-timer.running = true;
-    }
-
-    focus-timer := Timer {
-        interval: 1ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.focus-request = root.wanted-focus;
-        }
     }
 
     function save-port() {
@@ -613,13 +609,13 @@ export component AgentsDialog inherits Rectangle {
         // Esc and the close button leave the network page first
         close-goes-back: root.page == 1;
         back-requested => {
-            root.show-setup();
             self.take-focus();
+            root.show-setup();
         }
         close-requested => {
             if root.page == 1 {
-                root.show-setup();
                 self.take-focus();
+                root.show-setup();
             } else {
                 root.close();
             }
@@ -676,13 +672,10 @@ export component AgentsDialog inherits Rectangle {
             }
 
             CodeBox {
-                property <bool> wanted: root.focus-request == "code-button";
-                changed wanted => {
-                    if self.wanted {
-                        root.focus-request = "";
-                        self.focus-button = true;
-                    }
-                }
+                // Its button may come a moment later (the server is still
+                // starting): the request waits for it
+                focus-button: root.focus-request == "code-button";
+                focus-taken => { root.focus-request = ""; }
                 name: root.where == "here" ? root.local-name : root.network-name;
                 text: root.where == "here" ? root.local-command : root.there-text;
                 placeholder: root.there-placeholder;
@@ -690,7 +683,10 @@ export component AgentsDialog inherits Rectangle {
                 // The network is off: the way to turn it on, right here
                 action-label: root.where == "there" && root.available && root.no-network == ""
                     && !root.network-on ? "Turn On\u{2026}" : "";
-                action => { root.show-network(true); }
+                action => {
+                    shell.take-focus();
+                    root.show-network(true);
+                }
                 changed button-focused => { root.focus-code-button = self.button-focused; }
             }
 
@@ -789,17 +785,21 @@ export component AgentsDialog inherits Rectangle {
                     overflow: elide;
                 }
                 if root.available: SecondaryButton {
-                    property <bool> wanted: root.focus-request == "network-button";
-                    changed wanted => {
-                        if self.wanted {
+                    init => {
+                        if root.focus-request == "network-button" {
                             root.focus-request = "";
                             self.focus();
+                            // `changed has-focus` starts watching after this
+                            root.focus-network-button = true;
                         }
                     }
                     changed has-focus => { root.focus-network-button = self.has-focus; }
                     label: root.network-on ? "Change\u{2026}" : "Set Up\u{2026}";
                     accessible-description: "Network access: " + root.summary;
-                    clicked => { root.show-network(false); }
+                    clicked => {
+                        shell.take-focus();
+                        root.show-network(false);
+                    }
                 }
             }
         }
@@ -814,11 +814,11 @@ export component AgentsDialog inherits Rectangle {
                 height: Theme.control-button;
 
                 Toggle {
-                    property <bool> wanted: root.focus-request == "toggle";
-                    changed wanted => {
-                        if self.wanted {
+                    init => {
+                        if root.focus-request == "toggle" {
                             root.focus-request = "";
                             self.focus();
+                            root.focus-toggle = true;
                         }
                     }
                     changed has-focus => { root.focus-toggle = self.has-focus; }
@@ -912,16 +912,7 @@ export component AgentsDialog inherits Rectangle {
                         root.auth-changed(index);
                     }
                 }
-                // Armed: what pressing again does, in place of the token
-                if root.token-on && root.confirm-new-token: Text {
-                    horizontal-stretch: 1;
-                    text: "Apps set up with the old token stop working";
-                    color: Theme.danger-text;
-                    font-size: Theme.font-md;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                if root.token-on && !root.confirm-new-token: CopyLine {
+                if root.token-on: CopyLine {
                     name: "Token";
                     text: root.token;
                     placeholder: "Created when first needed";
@@ -930,7 +921,8 @@ export component AgentsDialog inherits Rectangle {
                 }
                 // Under Port, so the token ends where Listen on does. Apps
                 // set up with the old token stop working, so it takes two
-                // presses, the second in red.
+                // presses, the second in red, with what it does said in
+                // the message slot below (whole, at any width).
                 if root.token-on && !root.confirm-new-token: SecondaryButton {
                     width: port-label.width + Theme.space-8 + port-edit.width;
                     label: "New Token";
@@ -963,8 +955,9 @@ export component AgentsDialog inherits Rectangle {
                 }
             }
 
-            // One slot for every message, always there: a failed New Token,
-            // else why the server can't start, else the firewall
+            // One slot for every message, always there: what the armed New
+            // Token does, else a failed New Token, else why the server
+            // can't start, else the firewall
             if !root.message-error: FixedLines {
                 text: root.message;
             }

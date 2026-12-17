@@ -8,7 +8,7 @@
 //! computer, so it has no network text.
 //!
 //! The apps, their commands, files and pages were checked against each
-//! app's own documentation on 2026-12-16. They change often (two apps were
+//! app's own documentation on 2026-12-17. They change often (two apps were
 //! renamed and one replaced within a year): check them again for every
 //! release, and open each help link.
 
@@ -225,7 +225,9 @@ fn help(app: AgentApp, kind: TextKind, shell: Shell) -> &'static str {
             "In the IDE: Settings > Tools > AI Assistant > Model Context Protocol (MCP) > Add, then paste. Or add it to ~/.jetbrains/mcp/mcp.json."
         }
         (AgentApp::Zed, _) => {
-            "In Zed: Settings > AI > MCP Servers > Add Server, then paste. Or add the radiotrope part to its settings.json."
+            // Zed's page shows this text only as what ends up in the
+            // settings file, not as what its Add Server form takes
+            "Add the radiotrope part under context_servers in Zed's settings file (zed: open settings file). Or use Settings > AI > MCP Servers > Add Server."
         }
         (AgentApp::Other, _) => {
             "For apps that read an mcpServers file: LM Studio, Warp, Kiro, Devin Desktop and others. Add the radiotrope part to it."
@@ -882,6 +884,125 @@ mod tests {
             line(r"C:\My Tools\", Shell::PowerShell),
             format!(r"{prefix} 'C:\My Tools\' --mcp")
         );
+    }
+
+    /// The commands run in a real `sh`: each app is a shell function that
+    /// prints the words it got, one per line. The path has everything a
+    /// shell reads as special.
+    #[cfg(unix)]
+    #[test]
+    fn sh_hands_the_commands_their_words_whole() {
+        use std::process::Command;
+        let exe = "/opt/My Apps/o'neil $HOME `id` \"x\" & ; * ~/radiotrope";
+        let extra = data_dir_args(Some(std::path::Path::new("/srv/Radio Test's $1")));
+        let url = "http://[fe80::1]:8765/mcp";
+        let token = "0123456789abcdef".repeat(4);
+        let bearer = format!("Bearer {token}");
+        let words = |list: &[&str]| -> Vec<String> { list.iter().map(|w| w.to_string()).collect() };
+        let local_tail = [exe, "--mcp", "--data-dir=/srv/Radio Test's $1"];
+        let mut cases: Vec<(String, Vec<String>)> = Vec::new();
+        for (app, head) in [
+            (
+                AgentApp::ClaudeCode,
+                &["mcp", "add", "--scope", "user", "radiotrope", "--"][..],
+            ),
+            (AgentApp::Codex, &["mcp", "add", "radiotrope", "--"][..]),
+            (
+                AgentApp::OpenCode,
+                &["mcp", "add", "radiotrope", "--global", "--"][..],
+            ),
+            (
+                AgentApp::Antigravity,
+                &["mcp", "add", "radiotrope", "--"][..],
+            ),
+        ] {
+            let mut expected = words(head);
+            expected.extend(words(&local_tail));
+            cases.push((
+                local_setup_with(app, exe, &extra, Shell::Unix).text,
+                expected,
+            ));
+        }
+        let network = |app, token: Option<&str>| {
+            network_setup_for(app, url, token, Shell::Unix)
+                .unwrap()
+                .text
+        };
+        cases.push((
+            network(AgentApp::ClaudeCode, Some(&token)),
+            words(&[
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "--transport",
+                "http",
+                "radiotrope",
+                url,
+                "--header",
+                &format!("Authorization: {bearer}"),
+            ]),
+        ));
+        cases.push((
+            network(AgentApp::ClaudeCode, None),
+            words(&[
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "--transport",
+                "http",
+                "radiotrope",
+                url,
+            ]),
+        ));
+        cases.push((
+            network(AgentApp::Antigravity, Some(&token)),
+            words(&[
+                "mcp",
+                "add",
+                "--type",
+                "http",
+                "-H",
+                &format!("Authorization: {bearer}"),
+                "radiotrope",
+                url,
+            ]),
+        ));
+        cases.push((
+            network(AgentApp::OpenCode, Some(&token)),
+            words(&[
+                "mcp",
+                "add",
+                "radiotrope",
+                "--global",
+                "--url",
+                url,
+                "--header",
+                &format!("Authorization={bearer}"),
+            ]),
+        ));
+        cases.push((
+            network(AgentApp::Codex, None),
+            words(&["mcp", "add", "radiotrope", "--url", url]),
+        ));
+        for (line, expected) in cases {
+            let program = line.split(' ').next().unwrap();
+            // Words can't hold a newline here, so one per line reads back whole
+            let script = format!("{program}() {{ printf '%s\\n' \"$@\"; }}\n{line}\n");
+            let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{line}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got: Vec<String> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(got, expected, "{line}");
+        }
     }
 
     /// Prints every text, for trying them in the real apps:

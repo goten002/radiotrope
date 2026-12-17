@@ -19,40 +19,60 @@ use super::*;
 /// Less than half a pixel over is no scroll bar
 const TOLERANCE: f32 = 0.5;
 
-/// Dialog shots that may scroll at 480 high, each with its reason. A shot
-/// listed here that fits fails the test, so the list only shrinks.
-const MAY_SCROLL: &[(&str, &str)] = &[
+/// Dialog shots that may scroll at 480 high, each with its reason and,
+/// for those that are simply too tall, how far over they were found: more
+/// than that fails, so they can't grow unseen. A shot listed here that
+/// fits fails the test too, so the list only shrinks.
+const MAY_SCROLL: &[(&str, &str, Option<f32>)] = &[
     // Long lists, meant to scroll
-    ("keyboard-shortcuts", "it lists every shortcut"),
-    ("keyboard-shortcuts-end", "it lists every shortcut"),
-    ("edit-favorite-streams", "a favorite's streams are a list"),
+    ("keyboard-shortcuts", "it lists every shortcut", None),
+    ("keyboard-shortcuts-end", "it lists every shortcut", None),
+    (
+        "edit-favorite-streams",
+        "a favorite's streams are a list",
+        None,
+    ),
     (
         "edit-favorite-edit-stream",
         "a favorite's streams are a list",
+        None,
     ),
     (
         "edit-favorite-stream-taken",
         "a favorite's streams are a list",
+        None,
     ),
-    ("edit-favorite-long", "a favorite's streams are a list"),
+    (
+        "edit-favorite-long",
+        "a favorite's streams are a list",
+        None,
+    ),
     // Found by this test (MCPUI, 2026-12-16), left to their own work: a
     // few pixels to a few rows over at 480 high
-    ("edit-favorite", "found 28 px over; to fix in Edit Favorite"),
+    (
+        "edit-favorite",
+        "found too tall; to fix in Edit Favorite",
+        Some(28.0),
+    ),
     (
         "edit-favorite-remove",
-        "found 28 px over; to fix in Edit Favorite",
+        "found too tall; to fix in Edit Favorite",
+        Some(28.0),
     ),
     (
         "edit-favorite-error",
-        "found 49 px over; to fix in Edit Favorite",
+        "found too tall; to fix in Edit Favorite",
+        Some(49.0),
     ),
     (
         "network-stream-armed",
-        "found 15 px over; to fix in Open Stream",
+        "found too tall; to fix in Open Stream",
+        Some(15.0),
     ),
     (
         "scheduler-no-stations",
-        "found 17 px over; to fix in the Scheduler",
+        "found too tall; to fix in the Scheduler",
+        Some(17.0),
     ),
 ];
 
@@ -131,19 +151,24 @@ fn every_dialog_fits(
         for (size, touch) in SMALL {
             let (ui, overflow, _) = measure(made, time, shot, "dark", &options(size, touch, 1.0));
             ui.hide().expect("the window hides");
-            let listed = MAY_SCROLL.iter().any(|(name, _)| *name == shot.name);
+            let listed = MAY_SCROLL.iter().find(|(name, ..)| *name == shot.name);
             if overflow >= TOLERANCE {
                 scrolled.push(shot.name);
-                if !listed {
-                    failures.push(format!(
+                match listed {
+                    None => failures.push(format!(
                         "{} at {size:?} (touch {touch}): {overflow:.1} px too tall",
                         shot.name
-                    ));
+                    )),
+                    Some((.., Some(most))) if overflow >= most + 1.0 => failures.push(format!(
+                        "{} at {size:?} (touch {touch}): {overflow:.1} px too tall, more than the {most} px it was found at",
+                        shot.name
+                    )),
+                    Some(_) => {}
                 }
             }
         }
     }
-    for (name, why) in MAY_SCROLL {
+    for (name, why, _) in MAY_SCROLL {
         if !scrolled.contains(name) {
             failures.push(format!(
                 "{name} fits now: take it off MAY_SCROLL (it was there because {why})"
@@ -352,6 +377,16 @@ fn agents_keyboard_moves_between_pages(
             ui.get_agents_focused_part()
         ),
     );
+    // The switch really has the keyboard: Space turns it
+    let was_on = ui.get_agents_network();
+    press(&ui, Key::Space);
+    settle(time);
+    check(
+        ui.get_agents_network() != was_on,
+        "Space on the network page doesn't turn the switch",
+    );
+    press(&ui, Key::Space);
+    settle(time);
     press(&ui, Key::Escape);
     settle(time);
     check(
@@ -366,6 +401,15 @@ fn agents_keyboard_moves_between_pages(
         ui.get_agents_focused_part() == "network-button",
         &format!("back on {:?}, not Set Up…", ui.get_agents_focused_part()),
     );
+    // Set Up… really has the keyboard: Enter opens the page again
+    press(&ui, Key::Return);
+    settle(time);
+    check(
+        ui.get_agents_page() == 1,
+        "Enter after coming back doesn't open the network page again",
+    );
+    press(&ui, Key::Escape);
+    settle(time);
 
     // Another computer with the network off: Turn On… in the box
     ui.set_agents_where("there".into());
@@ -392,6 +436,19 @@ fn agents_keyboard_moves_between_pages(
             "back on {:?}, not the box's button",
             ui.get_agents_focused_part()
         ),
+    );
+    // Turn On… really has the keyboard: Enter opens the page again
+    press(&ui, Key::Return);
+    settle(time);
+    check(
+        ui.get_agents_page() == 1,
+        "Enter on Turn On… after coming back doesn't open the network page",
+    );
+    press(&ui, Key::Escape);
+    settle(time);
+    check(
+        ui.get_agents_page() == 0 && ui.get_dialog_open(),
+        "the second Esc from the network page doesn't come back",
     );
 
     press(&ui, Key::Escape);
