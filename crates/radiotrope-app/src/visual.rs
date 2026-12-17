@@ -401,7 +401,36 @@ fn backdrop(colors: &[[u8; 3]], dark: bool) -> Backdrop {
 /// `rgba` is the image's pixels in RGBA order; the result likewise, with
 /// its width and height.
 pub fn with_backdrop(rgba: Vec<u8>, width: u32, height: u32) -> (Vec<u8>, u32, u32) {
-    let Some(fog) = shown_backdrop(&rgba, width, height) else {
+    let fog = shown_backdrop(&rgba, width, height);
+    on_backdrop(fog, rgba, width, height)
+}
+
+/// [`with_backdrop`] for a logo shown smaller than logos are judged at
+/// (a Search row on a 1x screen): the fog is decided on `judge`, the same
+/// logo at the size the favorites list has it (`judge_width` wide), so
+/// it gets the same answer in both lists.
+pub fn with_backdrop_judged_on(
+    judge: &[u8],
+    judge_width: u32,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, u32, u32) {
+    let judge_height = (judge.len() / 4)
+        .checked_div(judge_width as usize)
+        .unwrap_or(0);
+    let fog = shown_backdrop(judge, judge_width, judge_height as u32);
+    on_backdrop(fog, rgba, width, height)
+}
+
+/// `rgba` painted over `fog`, or as it is with none
+fn on_backdrop(
+    fog: Option<Backdrop>,
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> (Vec<u8>, u32, u32) {
+    let Some(fog) = fog else {
         return (rgba, width, height);
     };
     let (w, h) = (width as usize, height as usize);

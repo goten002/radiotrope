@@ -1595,7 +1595,7 @@ thread_local! {
 }
 
 /// The list's clock: how fast it moves, when a page may be asked about
-fn clock() -> std::time::Duration {
+pub(crate) fn clock() -> std::time::Duration {
     #[cfg(test)]
     if let Some(time) = TEST_CLOCK.with_borrow(|c| c.as_ref().map(|c| c.get())) {
         return time;
