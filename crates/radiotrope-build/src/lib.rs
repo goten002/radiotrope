@@ -1,6 +1,6 @@
-//! Build-script helpers shared by the three Radiotrope programs
-//! (`radiotrope`, `radiotrope-cli`, `radiotrope-probe`). Used from their
-//! `build.rs` only; nothing here ends up in a program.
+//! Build-script helpers shared by the Radiotrope programs (`radiotrope`
+//! and `radiotrope-cli`). Used from their `build.rs` only;
+//! nothing here ends up in a program.
 
 use std::path::Path;
 
@@ -14,7 +14,7 @@ pub struct WindowsExe<'a> {
 
 /// The publisher name, as WinGet and the installer show it
 pub const COMPANY: &str = "Radiotrope";
-/// The product all three programs belong to
+/// The product both programs belong to
 pub const PRODUCT: &str = "Radiotrope";
 /// The copyright line in the version details
 pub const COPYRIGHT: &str = "\u{a9} 2026 George Alexiou. GPL-3.0-or-later";

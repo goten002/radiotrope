@@ -16,7 +16,7 @@ Play it yourself, from your phone, or let your AI assistant drive it over the
 - **Wakes you, sends you to sleep**: Scheduler for plays, recordings and stops, plus a sleep timer
 - **AI agents**: 24 MCP tools, shared by every agent on your computer or your network
 - **Phone remote**: pair the Radiotrope Remote app with a QR code
-- **Also**: a terminal player, a station checker for monitoring (a separate download), and an experimental Raspberry Pi kiosk image
+- **Also**: a terminal player and an experimental Raspberry Pi kiosk image
 
 ## Contents
 
@@ -25,7 +25,6 @@ Play it yourself, from your phone, or let your AI assistant drive it over the
 - [AI agents (MCP)](#ai-agents-mcp)
 - [Phone remote](#phone-remote)
 - [Terminal player](#terminal-player)
-- [Station checker (radiotrope-probe)](#station-checker-radiotrope-probe)
 - [Raspberry Pi appliance (experimental)](#raspberry-pi-appliance-experimental)
 - [Supported streams and formats](#supported-streams-and-formats)
 - [Command line and environment](#command-line-and-environment)
@@ -51,11 +50,9 @@ Windows. [macOS](#macos-experimental) is experimental. Or build from source with
 
 Every release has these files for `x86_64` and `aarch64` (64-bit ARM, such
 as a Raspberry Pi 4 or 5 on a 64-bit system). Each one holds the desktop app
-and the terminal player (see [the table below](#linux-build-from-source)); the
-[station checker](#station-checker-radiotrope-probe) is a download of its
-own. They are built on
-Ubuntu 22.04, so they need glibc 2.35 or newer: Debian 12, Ubuntu 22.04,
-Fedora 41, openSUSE Leap 15.6 / Tumbleweed or newer.
+and the terminal player (see [the table below](#linux-build-from-source)).
+They are built on Ubuntu 22.04, so they need glibc 2.35 or newer: Debian 12,
+Ubuntu 22.04, Fedora 41, openSUSE Leap 15.6 / Tumbleweed or newer.
 
 | Format | File | Install | Updates |
 |--------|------|---------|---------|
@@ -162,14 +159,9 @@ right icon), its AppStream entry for software centres, man pages, and bash,
 zsh and fish completions. Packagers can stage the same files with
 `make install DESTDIR=<dir> PREFIX=/usr`.
 
-The station checker is not installed by `make install`: build it with
-`make probe generated` and install it with `make install-probe` (same
-`PREFIX`; `make uninstall-probe` removes it).
-
-The terminal tools also install on their own with cargo:
-`cargo install --locked --git https://github.com/goten002/radiotrope radiotrope-cli`
-(or `radiotrope-probe`). For the desktop app use `make install`, which adds
-the launcher and icons.
+The terminal player also installs on its own with cargo:
+`cargo install --locked --git https://github.com/goten002/radiotrope radiotrope-cli`.
+For the desktop app use `make install`, which adds the launcher and icons.
 
 If you installed an earlier build by hand, remove its old launcher and icons,
 which used the name `radiotrope`:
@@ -255,7 +247,7 @@ error; one the variable doesn't know is a warning in the log.
 
 To build without any FDK code at all, turn the `system-fdk` feature off:
 `cargo build --release --no-default-features --features desktop` for the app,
-and `--no-default-features` for `radiotrope-cli` and `radiotrope-probe`.
+and `--no-default-features` for `radiotrope-cli`.
 Released binaries never contain or link FDK AAC either way.
 
 ### Windows
@@ -705,42 +697,6 @@ Radiotrope app. It reads the app's settings.
 
 ![Radiotrope terminal player](assets/radiotrope_cli.png)
 
-## Station checker (radiotrope-probe)
-
-`radiotrope-probe` connects to a station the way the player does, listens for
-a few seconds (no sound card needed) and reports whether it is on air, its
-format, its sound level and what is playing.
-
-It is a separate download from the
-[releases page](https://github.com/goten002/radiotrope/releases), not part of
-any package or installer: `radiotrope-probe-<version>-linux-x86_64.tar.gz`
-(`aarch64`) and `radiotrope-probe-<version>-windows-x64.zip` (`arm64`). Each
-holds the program, a short README and the licences; the Linux ones also have
-its man page and shell completions, under `bin/` and `share/` like the player's
-tarball (copy them into `~/.local`). Check it against the release's
-`SHA256SUMS` like any other download. To build it from source, see
-[Linux: build from source](#linux-build-from-source).
-
-```bash
-radiotrope-probe http://example.com/radio.pls       # readable report
-radiotrope-probe --json <URL>...                    # JSON for scripts
-radiotrope-probe --ndjson --input stations.txt      # one JSON line per station
-radiotrope-probe --quiet --listen 5 <URL>...        # one line per station
-```
-
-Run `radiotrope-probe --help` for the timeout, parallel jobs and silence level.
-
-| Exit status | Meaning |
-|-------------|---------|
-| 0 | Up |
-| 1 | Degraded: silent, slower than real time, stalling, many decode errors, or ended |
-| 2 | Down, with an error code such as `dns`, `connect`, `http_status`, `web_page` or `timeout` |
-| 3 | The check can't run |
-
-With several stations the worst one counts, which suits cron, systemd timers,
-Task Scheduler and Nagios-style monitors. On Linux it needs the ALSA runtime
-library (`libasound2`) even though it plays nothing.
-
 ## Raspberry Pi appliance (experimental)
 
 > [!NOTE]
@@ -775,9 +731,9 @@ a warning in the log, and the default is used.
 |--------|----------|----------|--------------|
 | `--renderer=auto\|femtovg\|software` | `RADIOTROPE_RENDERER` | radiotrope | How the window is drawn. `software` needs no graphics driver: use it when the window doesn't open (a VM, a remote session). `auto` is Slint's choice, as before. The Raspberry Pi build takes `auto` and `software` |
 | `--data-dir=<DIR>` | `RADIOTROPE_DATA_DIR` | radiotrope, radiotrope-cli | Everything in one folder (made if missing): `config`, `cache` and `local` (the log). It runs as a player of its own, beside the usual one; `--quit` and agents' lines with the same option reach it |
-| `--aac-decoder=<NAME>` | `RADIOTROPE_AAC_DECODER` | all three | `audiotoolbox`, `mediafoundation` (`mf`), `fdk` or `built-in` (`builtin`): see [AAC+ stations](#aac-stations-he-aac) |
+| `--aac-decoder=<NAME>` | `RADIOTROPE_AAC_DECODER` | both | `audiotoolbox`, `mediafoundation` (`mf`), `fdk` or `built-in` (`builtin`): see [AAC+ stations](#aac-stations-he-aac) |
 | `--updates=off\|notify\|self` | `RADIOTROPE_UPDATES` | radiotrope | Lowers the update mode for this start; it never raises it. See [Updates](#updates). A variable value it can't read means `off` |
-| `--log-level=<LEVEL>` | `RADIOTROPE_LOG_LEVEL` | all three | `error`, `warn`, `info`, `debug` or `trace`: how much Radiotrope logs on stderr (and in the app's log file); other libraries log their errors only |
+| `--log-level=<LEVEL>` | `RADIOTROPE_LOG_LEVEL` | both | `error`, `warn`, `info`, `debug` or `trace`: how much Radiotrope logs on stderr (and in the app's log file); other libraries log their errors only |
 
 Other variables:
 
@@ -785,7 +741,7 @@ Other variables:
 |----------|--------------|
 | `RUST_LOG` | A detailed log filter (env_logger's), for example `RUST_LOG=radiotrope=debug,reqwest=info`. `--log-level` and `RADIOTROPE_LOG_LEVEL` win over it |
 | `SLINT_BACKEND` | Slint's own choice of backend and renderer, for example `winit-software`. Its renderer is used when `--renderer` is `auto` |
-| `NO_COLOR` | No colors in `radiotrope-cli` and `radiotrope-probe` |
+| `NO_COLOR` | No colors in `radiotrope-cli` |
 | `RADIOTROPE_UPDATES` at build time | The most the build will ever do about updates (see [Updates](#updates)) |
 
 Actions, which do something and exit, have no variable: `--mcp`
@@ -840,7 +796,6 @@ A Cargo workspace; the main crates are:
 | [`radiotrope`](crates/radiotrope) | Library | The streaming engine: resolving, decoding, buffering, DSP, recording, health monitoring. Usable in any Rust program |
 | [`radiotrope-app`](crates/radiotrope-app) | Binary | The desktop app, MCP server and phone remote server |
 | [`radiotrope-cli`](crates/radiotrope-cli) | Binary | The terminal player, built with [ratatui](https://github.com/ratatui/ratatui) |
-| [`radiotrope-probe`](crates/radiotrope-probe) | Binary and library | The station checker |
 | [`radiotrope-library`](crates/radiotrope-library) | Library | The station directory and favorites storage the programs share |
 
 `crates/xtask` writes the man pages and shell completions

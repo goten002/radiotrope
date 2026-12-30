@@ -75,12 +75,11 @@ packaging/linux/dist.sh            # files in target/dist
 (It writes `target/` as root; use a copy of the checkout.)
 
 The smoke jobs install each file in clean containers and check that
-`radiotrope` and `radiotrope-cli` print their version and that
-`radiotrope-probe` is not there (it is a download of its own):
+`radiotrope` and `radiotrope-cli` print their version:
 
 | File | Tried on |
 |------|----------|
-| .deb, tarball, probe tarball | Debian 12, 13, Ubuntu 22.04, 24.04 (x86_64); Debian 12, Ubuntu 24.04 (aarch64) |
+| .deb, tarball | Debian 12, 13, Ubuntu 22.04, 24.04 (x86_64); Debian 12, Ubuntu 24.04 (aarch64) |
 | .rpm | Fedora (both), openSUSE Tumbleweed (x86_64) |
 | AppImage | Ubuntu 22.04 (both), Fedora, Arch, openSUSE Tumbleweed (x86_64), unpacked (`--appimage-extract-and-run`: no FUSE in containers) |
 | AUR | `PKGBUILD` built from the commit with makepkg, `PKGBUILD-bin` from the tarball, both through `namcap`, installed (Arch, x86_64) |
@@ -100,14 +99,7 @@ None of them opens a window or plays sound: that is for "Testing by hand".
 | `Radiotrope-<ver>-<arch>.flatpak` | Single-file Flatpak bundle (freedesktop 26.08), manifest in `packaging/flatpak/`. Not on Flathub |
 | Windows files | portable zips and the installer: see `packaging/windows/README.md` |
 | macOS files | not in releases yet: see "macOS" below and `packaging/macos/README.md` |
-| `radiotrope-probe-<ver>-linux-<arch>.tar.gz` | The station checker alone (`make install-probe` layout: `bin/radiotrope-probe`, `share/` with its man page and completions), `README.txt` from `packaging/probe/`, licences. Made by `dist.sh` (format `probe`) in the same container; artefact `dist-probe-linux-<arch>` |
-| `radiotrope-probe-<ver>-windows-<x64\|arm64>.zip` | The same for Windows: `radiotrope-probe.exe`, `README.txt`, licences (`stage.ps1 -Probe`, from the Windows build job); artefact `dist-probe-windows-<arch>` |
 | `SHA256SUMS` | SHA-256 of every file above |
-
-The probe is in none of the packages or installers (deb, rpm, tarball,
-AppImage, Flatpak, Snap, AUR, Windows zip and installer, WinGet, the macOS
-app): it ships only as the standalone archives above (macOS ones later).
-`release.yml` stops if one of the four is missing.
 
 A pre-release (`0.2.0-rc.1`) has not been through the workflow yet: check
 how cargo-deb and cargo-generate-rpm write its version (it must sort before
@@ -223,8 +215,7 @@ puts everything in place.
   only the usual one. The README's "Command line and environment" lists
   all options and variables.
 - **The programs.** `radiotrope` (the player) and `radiotrope-cli` (the
-  terminal player). Not `radiotrope-probe`: the station checker ships only
-  as its own download, and `make install` leaves it out on purpose.
+  terminal player).
 - **Names.** The app id is `app.radiotrope.Radiotrope`: the desktop file
   (`share/applications/app.radiotrope.Radiotrope.desktop`), the AppStream
   file (`share/metainfo/app.radiotrope.Radiotrope.metainfo.xml`), the icons
@@ -361,8 +352,8 @@ updates are notify-only.
 
 Built from `packaging/snap/snapcraft.yaml` by `package-snap.yml` (amd64 and
 arm64, with `snapcore/action-build`), which also installs it with snapd on
-the runner, runs the two programs confined and checks that the snap has no
-probe. To build one locally without LXD or Multipass:
+the runner and runs the two programs confined. To build one locally without
+LXD or Multipass:
 `packaging/snap/build-docker.sh` (Docker; the .snap lands in `target/dist`,
 and the volume `radiotrope-snap-cache` keeps rustup and the crates; remove it
 with `docker volume rm radiotrope-snap-cache`).

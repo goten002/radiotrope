@@ -159,7 +159,7 @@ pub fn aac_decoders() -> PossibleValuesParser {
 }
 
 /// Shown after the options in `--help`, in the same layout as the terminal
-/// player's and the station checker's
+/// player's
 const AFTER_HELP: &str = "\
 Run without options to open the player. A second start brings the open
 window forward.

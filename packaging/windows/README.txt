@@ -17,10 +17,6 @@ For a Start Menu entry, an uninstaller and updates through
 "winget upgrade Radiotrope.Radiotrope", use radiotrope-@VERSION@-setup.exe
 instead. This build never checks for updates by itself.
 
-The station checker, radiotrope-probe.exe, is not in this folder: it is a
-download of its own on the release page
-(radiotrope-probe-@VERSION@-windows-@ARCH@.zip).
-
 Where your settings go
 ----------------------
 

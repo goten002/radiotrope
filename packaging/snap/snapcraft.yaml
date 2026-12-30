@@ -1,5 +1,5 @@
 # Snap of Radiotrope: the player and the terminal player, strictly confined,
-# on core24. The station checker is not in it: it is a separate download.
+# on core24.
 #
 # snapcraft takes the project from the folder it runs in, and only finds this
 # file as snap/snapcraft.yaml there, so it is built from the repository's
