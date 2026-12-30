@@ -172,7 +172,9 @@ impl HlsRates {
     }
 
     /// What the master playlist advertises for the variant played, in kbps
-    /// (the whole stream, container included)
+    /// (the whole stream, container included).
+    ///
+    /// Used by the radiotrope-api probe: see `tests/probe_contract.rs`.
     pub fn advertised_kbps(&self) -> Option<u32> {
         let kbps = (self.bandwidth? as f64 / 1000.0).round();
         (MIN_KBPS..=MAX_KBPS).contains(&kbps).then_some(kbps as u32)

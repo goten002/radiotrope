@@ -215,7 +215,9 @@ impl DecoderStats {
 
     /// The bytes of the packets decoded (the audio alone, without its
     /// container), and the microseconds of audio decoded from them: the
-    /// same packets in both
+    /// same packets in both.
+    ///
+    /// Used by the radiotrope-api probe: see `tests/probe_contract.rs`.
     pub fn audio_totals(&self) -> (u64, u64) {
         self.audio.read()
     }
