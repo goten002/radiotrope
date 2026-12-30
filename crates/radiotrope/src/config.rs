@@ -60,7 +60,9 @@ pub mod network {
     use std::sync::OnceLock;
 
     /// The User-Agent HTTP requests send, unless the program sets its own
-    /// with [`set_user_agent`]
+    /// with [`set_user_agent`].
+    ///
+    /// Used by the radiotrope-api probe: see `tests/user_agent.rs`.
     pub const USER_AGENT: &str = concat!("Radiotrope/", env!("CARGO_PKG_VERSION"));
 
     static CUSTOM_USER_AGENT: OnceLock<String> = OnceLock::new();

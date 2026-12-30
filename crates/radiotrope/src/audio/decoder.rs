@@ -645,6 +645,7 @@ impl Source for SymphoniaSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     /// No mock station gets these errors, so `tests/probe_contract.rs`
     /// can't hold their words
@@ -654,7 +655,6 @@ mod tests {
         assert_eq!(UNSUPPORTED_CODEC, "Unsupported codec");
         assert_eq!(INVALID_AUDIO_FORMAT, "Invalid audio format");
     }
-    use std::io::Cursor;
 
     /// Build a minimal valid WAV file in memory
     fn make_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {

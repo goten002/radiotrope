@@ -103,7 +103,9 @@ impl Station {
         let started = Instant::now();
         while !done(self) {
             assert!(started.elapsed() < HANG, "still not done");
-            if self.source.by_ref().take(4096).count() < 4096 {
+            // The probe measures the level of the samples
+            let samples: Vec<f32> = self.source.by_ref().take(4096).collect();
+            if samples.len() < 4096 {
                 return;
             }
         }
@@ -379,6 +381,13 @@ fn a_closed_port_cannot_be_connected_to() {
     );
     assert_eq!(e.status(), None);
     assert_eq!(e.url().and_then(|url| url.port()), Some(port));
+}
+
+/// The probe's own tests wait as long as the engine does for a connection
+#[test]
+fn the_connect_timeout_is_public() {
+    let secs: u64 = radiotrope::config::timeouts::STREAM_CONNECT_TIMEOUT_SECS;
+    assert_ne!(Duration::from_secs(secs), Duration::ZERO);
 }
 
 /// These two take as long as the engine waits for a station to start

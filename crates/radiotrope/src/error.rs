@@ -12,8 +12,9 @@ use thiserror::Error;
 /// The radiotrope-api probe also reads the text, in any case, to tell what
 /// is wrong with a station: "web page", "No stream URL found", "No
 /// variants", "Encrypted", "Unsupported codec", "timed out", "Timeout", "did
-/// not start within", "Can't connect", "Probe error", "No audio track",
-/// "Invalid audio format", "before any audio", and a status as "HTTP 404".
+/// not start within", "Can't connect", "could not connect", "Probe error",
+/// "No audio track", "Invalid audio format", "before any audio", and a
+/// status as "HTTP 404".
 /// `tests/probe_contract.rs` holds those a mock station can cause. To
 /// change one, or a variant, tell the radiotrope-api side.
 #[derive(Error, Debug)]
