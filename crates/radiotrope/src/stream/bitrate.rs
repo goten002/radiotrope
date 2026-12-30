@@ -147,7 +147,7 @@ impl HlsRates {
         let segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
         let secs: f64 = segments.iter().map(|s| s.secs).sum();
         let bytes: u64 = segments.iter().map(bytes).sum();
-        (secs >= MIN_MEASURED_SECS && bytes > 0).then(|| bytes as f64 * 8.0 / 1000.0 / secs)
+        (secs >= MIN_MEASURED_SECS && bytes > 0).then_some(bytes as f64 * 8.0 / 1000.0 / secs)
     }
 
     /// What the stream costs to receive, in kbps: the segments' bytes, with
@@ -163,7 +163,7 @@ impl HlsRates {
     pub fn network_kbps_for(&self, audio_kbps: f64) -> Option<f64> {
         let network = self.network_bytes.load(Ordering::Relaxed);
         let audio = self.audio_bytes.load(Ordering::Relaxed);
-        (audio > 0 && network >= audio).then(|| audio_kbps * network as f64 / audio as f64)
+        (audio > 0 && network >= audio).then_some(audio_kbps * network as f64 / audio as f64)
     }
 
     /// The audio's own bitrate as measured, in kbps

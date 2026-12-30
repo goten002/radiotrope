@@ -184,7 +184,7 @@ fn fit_zoom_to_screen(ui: &App, clamp: bool) -> bool {
             let scale = monitor.scale_factor() as f32;
             let size = monitor.size();
             (scale.is_finite() && scale > 0.0 && size.width > 0 && size.height > 0)
-                .then(|| (size.width as f32 / scale, size.height as f32 / scale))
+                .then_some((size.width as f32 / scale, size.height as f32 / scale))
         })
         .flatten()
     else {
