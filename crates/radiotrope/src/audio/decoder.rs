@@ -31,6 +31,12 @@ use super::fmp4_restart::{Fmp4Restarts, FRAGMENTS_PER_DEMUXER};
 use super::stats::DecoderStats;
 use super::types::CodecInfo;
 
+// How these errors begin. The radiotrope-api probe reads the words to tell
+// what is wrong with a station (see `RadioError`).
+const NO_AUDIO_TRACK: &str = "No audio track found";
+const UNSUPPORTED_CODEC: &str = "Unsupported codec";
+const INVALID_AUDIO_FORMAT: &str = "Invalid audio format";
+
 /// The format reader produced by a successful probe
 pub type ProbedFormat = Box<dyn FormatReader>;
 
@@ -147,6 +153,9 @@ pub fn start_probe<R: Read + Seek + Send + Sync + 'static>(
 ///
 /// An endless fragmented MP4 stream (an HLS station with fMP4 segments) is
 /// read by one demuxer after another: see [`super::fmp4_restart`].
+///
+/// Also used by the radiotrope-api probe, as are the functions of
+/// [`SymphoniaSource`] it goes on with: see `tests/probe_contract.rs`.
 pub fn start_open<R: Read + Seek + Send + Sync + 'static>(
     reader: R,
     format_hint: Option<String>,
@@ -249,12 +258,12 @@ fn open_audio_track(
 ) -> Result<(u32, AudioCodecParameters, Box<dyn AudioDecoder>), RadioError> {
     let (track_id, codec_params) = audio_track(format)
         .map(|(id, params)| (id, params.clone()))
-        .ok_or_else(|| RadioError::Decode("No audio track found".to_string()))?;
+        .ok_or_else(|| RadioError::Decode(NO_AUDIO_TRACK.to_string()))?;
 
     let codec_name = codec_type_to_name(codec_params.codec);
     let decoder = create_codec_registry()
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
-        .map_err(|_| RadioError::Decode(format!("Unsupported codec: {codec_name}")))?;
+        .map_err(|_| RadioError::Decode(format!("{UNSUPPORTED_CODEC}: {codec_name}")))?;
     Ok((track_id, codec_params, decoder))
 }
 
@@ -339,7 +348,7 @@ impl SymphoniaSource {
         let bits_per_sample = codec_params.bits_per_sample;
         if channels == 0 || sample_rate == 0 {
             return Err(RadioError::Decode(format!(
-                "Invalid audio format: {sample_rate} Hz, {channels} channels"
+                "{INVALID_AUDIO_FORMAT}: {sample_rate} Hz, {channels} channels"
             )));
         }
 
@@ -520,7 +529,7 @@ impl SymphoniaSource {
                             let channels = spec.channels().count() as u16;
                             if rate == 0 || channels == 0 {
                                 return self.fail(format!(
-                                    "Invalid audio format: {rate} Hz, {channels} channels"
+                                    "{INVALID_AUDIO_FORMAT}: {rate} Hz, {channels} channels"
                                 ));
                             }
                             self.decoder_stats.record_frame();
@@ -637,6 +646,15 @@ impl Source for SymphoniaSource {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// No mock station gets these errors, so `tests/probe_contract.rs`
+    /// can't hold their words
+    #[test]
+    fn the_words_the_radiotrope_api_probe_reads() {
+        assert_eq!(NO_AUDIO_TRACK, "No audio track found");
+        assert_eq!(UNSUPPORTED_CODEC, "Unsupported codec");
+        assert_eq!(INVALID_AUDIO_FORMAT, "Invalid audio format");
+    }
 
     /// Build a minimal valid WAV file in memory
     fn make_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {

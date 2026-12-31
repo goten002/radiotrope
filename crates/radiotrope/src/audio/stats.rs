@@ -215,7 +215,9 @@ impl DecoderStats {
 
     /// The bytes of the packets decoded (the audio alone, without its
     /// container), and the microseconds of audio decoded from them: the
-    /// same packets in both
+    /// same packets in both.
+    ///
+    /// Used by the radiotrope-api probe: see `tests/probe_contract.rs`.
     pub fn audio_totals(&self) -> (u64, u64) {
         self.audio.read()
     }
@@ -224,7 +226,7 @@ impl DecoderStats {
     /// over the time they play for. `None` until enough is decoded.
     pub fn measured_kbps(&self) -> Option<f64> {
         let (bytes, micros) = self.audio_totals();
-        (micros >= BITRATE_MEASURED_MICROS).then(|| bytes as f64 * 8000.0 / micros as f64)
+        (micros >= BITRATE_MEASURED_MICROS).then_some(bytes as f64 * 8000.0 / micros as f64)
     }
 
     /// The bitrate to show for a station that doesn't give one: the

@@ -45,8 +45,7 @@ jobs:
       - run: cargo check --workspace --locked
 
   # The Linux install: desktop file and AppStream metainfo valid, and
-  # `make install` puts every file where packages expect it (and leaves the
-  # probe out: it is a separate download, installed by `make install-probe`)
+  # `make install` puts every file where packages expect it
   packaging:
     name: Linux install
     runs-on: ubuntu-latest
@@ -70,11 +69,6 @@ jobs:
             echo "$out"
             test "$out" = "$p $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "radiotrope") | .version')"
           done
-      - name: The probe is not installed
-        run: |
-          if find stage | grep radiotrope-probe; then
-            echo "::error::make install put the probe in place"; exit 1
-          fi
       - run: make uninstall DESTDIR="$PWD/stage" PREFIX=/usr
       - name: Nothing left after uninstall
         run: test -z "$(find stage -type f)"
@@ -87,15 +81,6 @@ jobs:
           if [ -n "$wrong" ]; then
             echo "$wrong"; echo "::error::make install followed the umask"; exit 1
           fi
-      - name: The probe on its own (make probe, install-probe, uninstall-probe)
-        run: |
-          set -eu
-          make probe PROFILE=dev
-          make install-probe PROFILE=dev DESTDIR="$PWD/stage-probe" PREFIX=
-          find stage-probe -type f | sort
-          test "$(stage-probe/bin/radiotrope-probe --version)" = "radiotrope-probe $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "radiotrope") | .version')"
-          make uninstall-probe DESTDIR="$PWD/stage-probe" PREFIX=
-          test -z "$(find stage-probe -type f)"
 
   # The Raspberry Pi build (linuxkms backend, no desktop crates): checked
   # here so a desktop change can't break it unnoticed until an image build
@@ -173,8 +158,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev
       - name: Without the system-fdk feature
         run: cargo test -p radiotrope --no-default-features
-      - name: The programs build without it
-        run: cargo check -p radiotrope-cli -p radiotrope-probe --no-default-features
+      - name: The terminal player builds without it
+        run: cargo check -p radiotrope-cli --no-default-features
       # Ubuntu's libfdk-aac2 is the build with HE-AAC taken out, so the
       # full library is built from the upstream source (test only; nothing
       # of it is shipped). The release's tarball, checked by its sum.
@@ -212,8 +197,8 @@ jobs:
             fi
           done
           # And not in a built program: no FDK symbols, no linked library
-          cargo build -p radiotrope-probe
-          bin=target/debug/radiotrope-probe
+          cargo build -p radiotrope-cli
+          bin=target/debug/radiotrope-cli
           if nm -a "$bin" | grep -E "aacDecoder_|aacEncoder_|sbrDecoder_|transportDec_|FDK"; then
             echo "::error::FDK symbols in $bin"
             exit 1
@@ -352,15 +337,15 @@ jobs:
       - name: Programs start
         shell: bash
         run: |
-          cargo build -p radiotrope-app -p radiotrope-cli -p radiotrope-probe
-          for p in radiotrope radiotrope-cli radiotrope-probe; do
+          cargo build -p radiotrope-app -p radiotrope-cli
+          for p in radiotrope radiotrope-cli; do
             target/debug/$p.exe --version
           done
       # The programs load Media Foundation at run time: one that imports it
       # would not start on Windows N without the Media Feature Pack
       - name: Programs don't import Media Foundation
         shell: pwsh
-        run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe, target\debug\radiotrope-probe.exe
+        run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe
       # The same tests with libfdk-aac in Media Foundation's place, and the
       # two compared (media_foundation_and_fdk_play_the_same). The library
       # is built from the same tarball as the Linux "AAC decoders" job, and

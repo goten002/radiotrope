@@ -234,7 +234,7 @@ impl Window {
                 .iter()
                 .filter(|&&e| lufs(e) > gate)
                 .fold((0.0, 0usize), |(s, n), &e| (s + e, n + 1));
-            (n > 0).then(|| sum / n as f64)
+            (n > 0).then_some(sum / n as f64)
         };
         let ungated = mean_above(-70.0)?;
         mean_above(lufs(ungated) - 10.0).map(lufs)

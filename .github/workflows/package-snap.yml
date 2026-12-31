@@ -61,9 +61,6 @@ jobs:
             echo "::error::The snap contains an FDK file"; exit 1
           fi
           unsquashfs -d prime "$SNAP_FILE" usr/bin
-          if [ -e prime/usr/bin/radiotrope-probe ]; then
-            echo "::error::The snap has the probe in it (a separate download)"; exit 1
-          fi
           for p in radiotrope radiotrope-cli; do
             if grep -q "libfdk-aac" "prime/usr/bin/$p"; then
               echo "::error::$p was built with the system-fdk loader"; exit 1
@@ -131,10 +128,6 @@ jobs:
           check /snap/bin/radiotrope.cli radiotrope-cli
           /snap/bin/radiotrope --help >/dev/null
           /snap/bin/radiotrope.cli --help >/dev/null
-          # The probe is a separate download, not an app of the snap
-          if [ -e /snap/bin/radiotrope.probe ]; then
-            echo "::error::The snap has a probe app"; exit 1
-          fi
       - name: Denials (AppArmor), if any
         if: always()
         run: sudo journalctl -k --no-pager | grep -i 'apparmor="DENIED"' | grep -i radiotrope || echo "none"

@@ -37,8 +37,6 @@ mkdir -p "${1:-target/dist}"
 OUT=$(cd "${1:-target/dist}" && pwd)
 ARCHS=${ARCHS:-aarch64 x86_64}
 FORMATS=${FORMATS:-dmg zip}
-# Not radiotrope-probe: it is a separate download, in no package (owner
-# decision)
 PROGRAMS="radiotrope radiotrope-cli"
 APP_ID=app.radiotrope.Radiotrope
 

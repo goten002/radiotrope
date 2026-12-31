@@ -1,11 +1,11 @@
 //! Project tasks, run with `cargo xtask <task>`.
 //!
 //! `cargo xtask man-and-completions [OUT_DIR]` writes the man pages and the
-//! bash, zsh and fish completions of the three programs, by default into
+//! bash, zsh and fish completions of the two programs, by default into
 //! `target/generated/`:
 //!
 //! ```text
-//! man/radiotrope.1  man/radiotrope-cli.1  man/radiotrope-probe.1
+//! man/radiotrope.1  man/radiotrope-cli.1
 //! completions/bash/<program>  completions/zsh/_<program>  completions/fish/<program>.fish
 //! ```
 //!
@@ -29,9 +29,6 @@ mod app_args;
 #[allow(dead_code)]
 #[path = "../../radiotrope-cli/src/args.rs"]
 mod cli_args;
-#[allow(dead_code)]
-#[path = "../../radiotrope-probe/src/args.rs"]
-mod probe_args;
 
 const USAGE: &str = "usage: cargo xtask man-and-completions [OUT_DIR]";
 
@@ -64,13 +61,9 @@ fn default_out_dir() -> PathBuf {
         .join("target/generated")
 }
 
-/// The three programs' command lines, as clap describes them
-fn commands() -> [clap::Command; 3] {
-    [
-        app_args::Args::command(),
-        cli_args::Cli::command(),
-        probe_args::Args::command(),
-    ]
+/// The two programs' command lines, as clap describes them
+fn commands() -> [clap::Command; 2] {
+    [app_args::Args::command(), cli_args::Cli::command()]
 }
 
 fn man_and_completions(out: &Path) -> io::Result<()> {
@@ -116,7 +109,7 @@ mod tests {
             .iter()
             .map(|c| c.get_name().to_string())
             .collect();
-        assert_eq!(names, ["radiotrope", "radiotrope-cli", "radiotrope-probe"]);
+        assert_eq!(names, ["radiotrope", "radiotrope-cli"]);
         for cmd in commands() {
             assert_eq!(cmd.get_version(), Some(env!("CARGO_PKG_VERSION")));
         }
@@ -126,7 +119,7 @@ mod tests {
     fn writes_every_file() {
         let out = std::env::temp_dir().join(format!("radiotrope-xtask-{}", std::process::id()));
         man_and_completions(&out).unwrap();
-        for name in ["radiotrope", "radiotrope-cli", "radiotrope-probe"] {
+        for name in ["radiotrope", "radiotrope-cli"] {
             for file in [
                 format!("man/{name}.1"),
                 format!("completions/bash/{name}"),
@@ -174,12 +167,12 @@ mod tests {
                 );
             }
         }
-        // The app has all five, the terminal player three, the checker two
-        assert_eq!(found, 10, "an option with a variable is missing");
+        // The app has all five, the terminal player three
+        assert_eq!(found, 8, "an option with a variable is missing");
     }
 
     #[test]
-    fn the_three_programs_take_the_same_aac_decoder_names() {
+    fn both_programs_take_the_same_aac_decoder_names() {
         let names = |cmd: &clap::Command| -> Vec<String> {
             let arg = cmd
                 .get_arguments()
@@ -194,9 +187,8 @@ mod tests {
                 })
                 .collect()
         };
-        let [app, cli, probe] = commands();
+        let [app, cli] = commands();
         assert_eq!(names(&app), names(&cli));
-        assert_eq!(names(&app), names(&probe));
         assert_eq!(
             names(&app),
             [
@@ -214,7 +206,7 @@ mod tests {
     fn the_man_pages_show_the_start_up_options() {
         let out = std::env::temp_dir().join(format!("radiotrope-xtask-man-{}", std::process::id()));
         man_and_completions(&out).unwrap();
-        for name in ["radiotrope", "radiotrope-cli", "radiotrope-probe"] {
+        for name in ["radiotrope", "radiotrope-cli"] {
             let page = fs::read_to_string(out.join(format!("man/{name}.1"))).unwrap();
             assert!(page.contains("aac\\-decoder"), "{name}: {page}");
             assert!(page.contains("RADIOTROPE_AAC_DECODER"), "{name}");

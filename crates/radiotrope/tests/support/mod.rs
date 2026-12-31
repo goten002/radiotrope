@@ -1,6 +1,7 @@
 //! Mock radio stations on 127.0.0.1 for the tests: no real station can be
-//! reached from CI, and these behave on cue (slow, silent, gone…)
+//! reached from CI, and these behave on cue (mute, gone, not audio…)
 
+// Each test program uses a part of this
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -14,10 +15,18 @@ use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, InterleavedPcm, Quality};
 
 pub type Handler = Arc<dyn Fn(&mut TcpStream) + Send + Sync>;
 
+/// A request as a station sees it
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub path: String,
+    pub user_agent: Option<String>,
+}
+
 /// An HTTP server answering each path with its handler
 pub struct Server {
     port: u16,
     routes: Arc<Mutex<HashMap<String, Handler>>>,
+    requests: Arc<Mutex<Vec<Request>>>,
 }
 
 impl Server {
@@ -25,16 +34,18 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let routes: Arc<Mutex<HashMap<String, Handler>>> = Arc::default();
-        let shared = routes.clone();
+        let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let shared = (routes.clone(), requests.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let routes = shared.clone();
+                let (routes, requests) = shared.clone();
                 thread::spawn(move || {
-                    let Some(path) = read_request(&stream) else {
+                    let Some(request) = read_request(&stream) else {
                         return;
                     };
-                    let handler = routes.lock().unwrap().get(&path).cloned();
+                    let handler = routes.lock().unwrap().get(&request.path).cloned();
+                    requests.lock().unwrap().push(request);
                     match handler {
                         Some(handler) => handler(&mut stream),
                         None => status(404, "Not Found")(&mut stream),
@@ -42,7 +53,11 @@ impl Server {
                 });
             }
         });
-        Self { port, routes }
+        Self {
+            port,
+            routes,
+            requests,
+        }
     }
 
     pub fn route(&self, path: &str, handler: Handler) -> String {
@@ -53,23 +68,35 @@ impl Server {
         self.url(path)
     }
 
+    /// The requests taken so far
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 }
 
-/// The request's path, once its headers are read
-fn read_request(stream: &TcpStream) -> Option<String> {
+/// The request, once its headers are read
+fn read_request(stream: &TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut first = String::new();
     reader.read_line(&mut first).ok()?;
+    let mut user_agent = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" {
             break;
         }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("user-agent") {
+                user_agent = Some(value.trim().to_string());
+            }
+        }
     }
-    first.split_whitespace().nth(1).map(str::to_string)
+    let path = first.split_whitespace().nth(1)?.to_string();
+    Some(Request { path, user_agent })
 }
 
 pub fn status(code: u16, reason: &'static str) -> Handler {
@@ -81,14 +108,16 @@ pub fn status(code: u16, reason: &'static str) -> Handler {
     })
 }
 
-pub fn page(content_type: &'static str, body: String) -> Handler {
+/// A whole reply: a page, a playlist or a file, with its length
+pub fn page(content_type: &'static str, body: impl Into<Vec<u8>>) -> Handler {
+    let body = body.into();
     Arc::new(move |stream| {
-        let _ = write!(
-            stream,
+        let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{body}",
+             Connection: close\r\n\r\n",
             body.len()
         );
+        let _ = stream.write_all(&[head.as_bytes(), &body[..]].concat());
     })
 }
 
@@ -110,7 +139,7 @@ pub fn gzipped_hls(server: &Server) -> String {
             let _ = stream.write_all(&[head.into_bytes(), body].concat());
         })
     };
-    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.34\"\n\
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS=\"mp4a.40.34\"\n\
                   chunklist.m3u8\n";
     let url = server.route("/hls/playlist.m3u8", gzipped(master.to_string()));
     // A live window of three segments, moving on every three seconds
@@ -131,20 +160,17 @@ pub fn gzipped_hls(server: &Server) -> String {
     );
     let tone = tone_mp3();
     for n in 0..40 {
-        let tone = tone.clone();
         server.route(
             &format!("/hls/seg{n}.mp3"),
-            Arc::new(move |stream| {
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n",
-                    tone.len()
-                );
-                let _ = stream.write_all(&[head.as_bytes(), &tone[..]].concat());
-            }),
+            page("audio/mpeg", tone.to_vec()),
         );
     }
     url
+}
+
+/// A request taken and never answered
+pub fn no_answer() -> Handler {
+    Arc::new(|_| thread::sleep(Duration::from_secs(60)))
 }
 
 /// Headers, then nothing at all
@@ -169,10 +195,6 @@ pub struct Live {
     pub title: &'static str,
     /// Seconds of audio sent at once before keeping time
     pub burst: f64,
-    /// Times real time
-    pub speed: f64,
-    /// Stop sending (keeping the connection open) after this many seconds
-    pub stop_after: Option<f64>,
 }
 
 impl Live {
@@ -184,15 +206,6 @@ impl Live {
             metaint: None,
             title: "",
             burst: 2.0,
-            speed: 1.0,
-            stop_after: None,
-        }
-    }
-
-    pub fn silence() -> Self {
-        Self {
-            audio: silent_mp3(),
-            ..Self::tone()
         }
     }
 
@@ -237,14 +250,10 @@ impl Live {
         let mut sent = 0;
         loop {
             let elapsed = start.elapsed().as_secs_f64();
-            if self.stop_after.is_some_and(|after| elapsed >= after) {
-                thread::sleep(Duration::from_secs(60));
-                return;
-            }
             // Keep time by the clock, not by counting ticks: on a busy
             // machine a 50 ms sleep can take far longer, and a station paced
-            // by ticks then falls behind the speed it is meant to have
-            let due = (bytes_per_sec * self.speed * elapsed) as usize;
+            // by ticks then falls behind real time
+            let due = (bytes_per_sec * elapsed) as usize;
             if !send(due - sent, stream) {
                 return;
             }
@@ -294,12 +303,6 @@ pub fn tone_mp3() -> Arc<Vec<u8>> {
         }))
     })
     .clone()
-}
-
-/// Three seconds of silence as 128 kbps MP3
-pub fn silent_mp3() -> Arc<Vec<u8>> {
-    static SILENCE: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
-    SILENCE.get_or_init(|| Arc::new(encode(|_| 0.0))).clone()
 }
 
 fn encode(sample: impl Fn(usize) -> f32) -> Vec<u8> {

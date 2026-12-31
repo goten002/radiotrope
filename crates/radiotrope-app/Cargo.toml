@@ -175,8 +175,7 @@ cfg_aliases = "0.2"
 radiotrope-build = { path = "../radiotrope-build" }
 
 # The Linux packages: one `radiotrope` package with the player and the
-# terminal player. The station checker (radiotrope-probe) is not packaged: it
-# is a download of its own.
+# terminal player.
 # packaging/linux/dist.sh builds the programs, installs everything else into
 # dist-stage (`make install`, PREFIX=/usr) and then runs
 # `cargo deb --no-build` and `cargo generate-rpm`, which read these tables.

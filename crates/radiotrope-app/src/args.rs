@@ -79,9 +79,12 @@ pub struct Actions {
 #[command(next_help_heading = "Start-up options")]
 pub struct StartUp {
     /// The AAC decoder: audiotoolbox (macOS), mediafoundation (Windows),
-    /// fdk (the system's libfdk-aac) or built-in (AAC-LC only). One this
-    /// system lacks gives way to the usual choice.
+    /// fdk (the system's FDK AAC library) or built-in (AAC-LC only). One
+    /// this system lacks gives way to the usual choice.
     /// Also: RADIOTROPE_AAC_DECODER.
+    // The library's file name is left out of this help on purpose: a build
+    // without `system-fdk` (the snap) must not hold it, and
+    // package-snap.yml looks for it in the programs.
     #[arg(long, value_name = "NAME", ignore_case = true, value_parser = aac_decoders())]
     pub aac_decoder: Option<String>,
 
@@ -159,7 +162,7 @@ pub fn aac_decoders() -> PossibleValuesParser {
 }
 
 /// Shown after the options in `--help`, in the same layout as the terminal
-/// player's and the station checker's
+/// player's
 const AFTER_HELP: &str = "\
 Run without options to open the player. A second start brings the open
 window forward.

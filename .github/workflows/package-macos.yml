@@ -178,8 +178,6 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${VERSION%%-*}"
           test "$(cat "$app/Contents/Resources/update-mode")" = notify
           test -s "$app/Contents/Resources/Radiotrope.icns"
-          # The probe is a separate download, in no package
-          test ! -e "$app/Contents/MacOS/radiotrope-probe"
 
       - name: Programs report their version
         run: |

@@ -60,15 +60,19 @@ pub mod network {
     use std::sync::OnceLock;
 
     /// The User-Agent HTTP requests send, unless the program sets its own
-    /// with [`set_user_agent`]
+    /// with [`set_user_agent`].
+    ///
+    /// Used by the radiotrope-api probe: see `tests/user_agent.rs`.
     pub const USER_AGENT: &str = concat!("Radiotrope/", env!("CARGO_PKG_VERSION"));
 
     static CUSTOM_USER_AGENT: OnceLock<String> = OnceLock::new();
 
     /// Set the User-Agent every request sends, for a program that isn't the
-    /// player (a station checker should say so). Only the first call counts,
-    /// so call it at start, before any stream opens. Returns false if one was
-    /// already set or `agent` isn't a valid header value.
+    /// player. Only the first call counts, so call it at start, before any
+    /// stream opens. Returns false if one was already set or `agent` isn't a
+    /// valid header value.
+    ///
+    /// Used by the radiotrope-api probe: see `tests/user_agent.rs`.
     pub fn set_user_agent(agent: impl Into<String>) -> bool {
         let agent = agent.into();
         valid_user_agent(&agent) && CUSTOM_USER_AGENT.set(agent).is_ok()

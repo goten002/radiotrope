@@ -83,15 +83,15 @@ jobs:
       - name: Programs start
         shell: bash
         run: |
-          cargo build -p radiotrope-app -p radiotrope-cli -p radiotrope-probe
-          for p in radiotrope radiotrope-cli radiotrope-probe; do
+          cargo build -p radiotrope-app -p radiotrope-cli
+          for p in radiotrope radiotrope-cli; do
             target/debug/$p.exe --version
           done
       # The programs load Media Foundation at run time: one that imports it
       # would not start on Windows N without the Media Feature Pack
       - name: Programs don't import Media Foundation
         shell: pwsh
-        run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe, target\debug\radiotrope-probe.exe
+        run: packaging\windows\imports.ps1 target\debug\radiotrope.exe, target\debug\radiotrope-cli.exe
       # Media Foundation is compared with libfdk-aac on x64 only (ci.yml):
       # FDK's header doesn't know MSVC's ARM64 macro, so it isn't built here
       - name: AAC decoders (libfdk-aac, compared)

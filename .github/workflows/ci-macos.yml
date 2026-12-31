@@ -78,7 +78,7 @@ jobs:
       - name: Programs start
         if: success() || failure()
         run: |
-          for p in radiotrope radiotrope-cli radiotrope-probe; do
+          for p in radiotrope radiotrope-cli; do
             target/debug/$p --version
           done
       # What the programs need from the system: the frameworks they link,
@@ -87,7 +87,7 @@ jobs:
       - name: Linked libraries, minimum macOS, signature
         if: success() || failure()
         run: |
-          for p in radiotrope radiotrope-cli radiotrope-probe; do
+          for p in radiotrope radiotrope-cli; do
             echo "== $p"
             file target/debug/$p
             otool -L target/debug/$p
@@ -231,7 +231,7 @@ jobs:
       - name: Pack the programs
         if: success() || failure()
         run: |
-          tar -C target/debug -czf radiotrope-macos-${{ matrix.arch }}.tar.gz radiotrope radiotrope-cli radiotrope-probe
+          tar -C target/debug -czf radiotrope-macos-${{ matrix.arch }}.tar.gz radiotrope radiotrope-cli
       - uses: actions/upload-artifact@v7
         if: success() || failure()
         with:

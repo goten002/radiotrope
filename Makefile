@@ -9,18 +9,11 @@
 #   make install DESTDIR=pkg PREFIX=/usr   stage for a package (AUR, AppImage, ...)
 #   make uninstall                remove what `install` put in place (same PREFIX)
 #
-# The station checker, radiotrope-probe, is not part of any package: it is a
-# separate download from the release page. To build and install it from here:
-#
-#   make probe generated && make install-probe PREFIX=~/.local
-#   make uninstall-probe PREFIX=~/.local
-#
 # `install` doesn't build: run `make` first, as yourself, so cargo never runs
 # as root.
 
 APP_ID   := app.radiotrope.Radiotrope
 PROGRAMS := radiotrope radiotrope-cli
-PROBE    := radiotrope-probe
 ICON_SIZES := 16 32 48 64 128 256 512
 
 PREFIX  ?= /usr/local
@@ -90,19 +83,15 @@ for p in $(1); do \
 done
 endef
 
-.PHONY: all build probe generated install uninstall install-probe uninstall-probe clean
+.PHONY: all build generated install uninstall clean
 
 all: build generated
 
 build:
 	$(CARGO) build $(CARGO_FLAGS) --profile $(PROFILE) -p radiotrope-app -p radiotrope-cli
 
-# The station checker alone (not part of `all`)
-probe:
-	$(CARGO) build $(CARGO_FLAGS) --profile $(PROFILE) -p radiotrope-probe
-
-# Man pages and bash, zsh and fish completions of all three programs, the
-# probe's too (see crates/xtask)
+# Man pages and bash, zsh and fish completions of both programs (see
+# crates/xtask)
 generated:
 	$(CARGO) run $(CARGO_FLAGS) --quiet -p xtask -- man-and-completions $(GENERATED)
 
@@ -126,15 +115,6 @@ uninstall:
 		rm -f "$(DESTDIR)$(DATADIR)/icons/hicolor/$${s}x$${s}/apps/$(APP_ID).png"; \
 	done
 	$(refresh_caches)
-
-# The station checker on its own, never by `install` (packages leave it out).
-# Also lays out its standalone download (packaging/linux/dist.sh).
-install-probe:
-	@$(call check_built,$(PROBE),make probe generated)
-	$(call install_programs,$(PROBE))
-
-uninstall-probe:
-	$(call uninstall_programs,$(PROBE))
 
 clean:
 	rm -rf $(GENERATED)

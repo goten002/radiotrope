@@ -53,8 +53,7 @@ fn init_logging(level: Option<&str>) {
 }
 
 /// Shown when stdin or stdout is not a terminal (a pipe, cron, a script)
-const NEEDS_TERMINAL: &str =
-    "radiotrope-cli needs a terminal. To check stations from a script, use radiotrope-probe.";
+const NEEDS_TERMINAL: &str = "radiotrope-cli needs a terminal.";
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
